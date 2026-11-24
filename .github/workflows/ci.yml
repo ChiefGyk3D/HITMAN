@@ -1,0 +1,58 @@
+# Stdlib-only Python project, unittest tests. The checks live in
+# ChiefGyk3D/git-your-ship-together (GYST): lint, the test matrix, workflow
+# lint, the security scans, and the `CI green` gate that branch protection
+# watches (required check: `gate / CI green`). The repository is private; if
+# GitHub Advanced Security is not enabled, advanced-security stays "false":
+# CodeQL and dependency review are skipped, gitleaks and Semgrep still run.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  python:
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@ff658b7c11a55eea1394af5fd1a3a1b4b09d9cd0 # v1.36.0
+    permissions:
+      contents: read
+      id-token: write          # the reusable workflow declares it (Codecov, Doppler OIDC); GitHub refuses the call without it
+    with:
+      python-versions: '["3.11", "3.12", "3.13", "3.14"]'
+      install-command: python -m pip --version   # stdlib only: nothing to install
+      test-command: python -I -m unittest discover -s tests -t .
+      docker-build: false      # no Dockerfile
+      egress-policy: block
+
+  security:
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/security.yml@ff658b7c11a55eea1394af5fd1a3a1b4b09d9cd0 # v1.36.0
+    permissions:
+      contents: read
+      security-events: write   # the reusable workflow declares it; GitHub refuses to start the call without it
+      pull-requests: write     # same: dependency-review's summary comment
+      id-token: write          # same: Doppler OIDC and Scorecard publishing; nothing here uses either
+    with:
+      advanced-security: "false"
+      codeql-languages: python
+      gitleaks-upload-sarif: false
+      pip-audit-requirements: ""   # no third-party dependencies
+      scorecard: false
+      egress-policy: block
+
+  gate:
+    if: always()
+    needs: [python, security]
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/ci-gate.yml@ff658b7c11a55eea1394af5fd1a3a1b4b09d9cd0 # v1.36.0
+    permissions: {}
+    with:
+      needs-json: ${{ toJSON(needs) }}
