@@ -30,7 +30,7 @@ jobs:
     with:
       python-versions: '["3.11", "3.12", "3.13", "3.14"]'
       install-command: python -m pip --version   # stdlib only: nothing to install
-      test-command: python -I -m unittest discover -s tests -t .
+      test-command: python -I -m unittest discover -s tests
       docker-build: false      # no Dockerfile
       egress-policy: block
 

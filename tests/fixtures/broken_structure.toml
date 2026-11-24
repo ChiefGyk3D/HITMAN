@@ -1,0 +1,6 @@
+[box]
+name = "agentbox-example"
+typo_key = 1
+
+[github]
+repos = ["*"]

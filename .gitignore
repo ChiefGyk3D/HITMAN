@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+tests/_work/
+*.egg-info/
+build/
+dist/
+# real profiles are private and never committed
+*.profile.toml
+!examples/*.example.toml
