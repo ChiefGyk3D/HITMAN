@@ -1,0 +1,1154 @@
+{
+  "version": "2.0.0",
+  "summary": {
+    "title": "Agent box threat model",
+    "owner": "ChiefGyk3D",
+    "description": "Threat model for the always-on Claude agent box. Draft 2 (Daybreak Round 1 folded in), 2026-11-24. Issue ChiefGyk3D/Reach-Around#832. Same threat IDs as docs/threat-model.md.",
+    "id": 0
+  },
+  "detail": {
+    "contributors": [
+      {
+        "name": "ChiefGyk3D"
+      }
+    ],
+    "diagrams": [
+      {
+        "id": 0,
+        "title": "Agent box trust boundaries",
+        "diagramType": "STRIDE",
+        "placeholder": "",
+        "thumbnail": "./public/content/images/thumbnail.stride.jpg",
+        "version": "2.0",
+        "cells": [
+          {
+            "id": "c-b-box",
+            "shape": "trust-boundary-box",
+            "position": {
+              "x": 240,
+              "y": 40
+            },
+            "size": {
+              "width": 700,
+              "height": 560
+            },
+            "attrs": {
+              "text": {
+                "text": "Box (B4, B6): host guard files and nftables"
+              }
+            },
+            "visible": true,
+            "zIndex": 0,
+            "data": {
+              "type": "tm.Boundary",
+              "name": "Box (B4, B6): host guard files and nftables",
+              "description": "",
+              "isTrustBoundary": true,
+              "hasOpenThreats": false
+            }
+          },
+          {
+            "id": "c-b-vlan",
+            "shape": "trust-boundary-box",
+            "position": {
+              "x": 200,
+              "y": 10
+            },
+            "size": {
+              "width": 780,
+              "height": 620
+            },
+            "attrs": {
+              "text": {
+                "text": "Shared VLAN (D10): nftables is the only network boundary"
+              }
+            },
+            "visible": true,
+            "zIndex": 0,
+            "data": {
+              "type": "tm.Boundary",
+              "name": "Shared VLAN (D10): nftables is the only network boundary",
+              "description": "",
+              "isTrustBoundary": true,
+              "hasOpenThreats": false
+            }
+          },
+          {
+            "id": "c-injected",
+            "shape": "actor",
+            "position": {
+              "x": 20,
+              "y": 60
+            },
+            "size": {
+              "width": 160,
+              "height": 70
+            },
+            "attrs": {
+              "text": {
+                "text": "Untrusted text and dependencies (X1, X2)"
+              }
+            },
+            "visible": true,
+            "zIndex": 1,
+            "data": {
+              "type": "tm.Actor",
+              "name": "Untrusted text and dependencies (X1, X2)",
+              "description": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": false,
+              "threats": [],
+              "providesAuthentication": false
+            }
+          },
+          {
+            "id": "c-owner",
+            "shape": "actor",
+            "position": {
+              "x": 20,
+              "y": 300
+            },
+            "size": {
+              "width": 160,
+              "height": 70
+            },
+            "attrs": {
+              "text": {
+                "text": "Owner via connector (X7)"
+              }
+            },
+            "visible": true,
+            "zIndex": 1,
+            "data": {
+              "type": "tm.Actor",
+              "name": "Owner via connector (X7)",
+              "description": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": false,
+              "threats": [],
+              "providesAuthentication": false
+            }
+          },
+          {
+            "id": "c-github",
+            "shape": "actor",
+            "position": {
+              "x": 1020,
+              "y": 60
+            },
+            "size": {
+              "width": 160,
+              "height": 70
+            },
+            "attrs": {
+              "text": {
+                "text": "GitHub (B3)"
+              }
+            },
+            "visible": true,
+            "zIndex": 1,
+            "data": {
+              "type": "tm.Actor",
+              "name": "GitHub (B3)",
+              "description": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": false,
+              "threats": [],
+              "providesAuthentication": false
+            }
+          },
+          {
+            "id": "c-cloud",
+            "shape": "actor",
+            "position": {
+              "x": 1020,
+              "y": 200
+            },
+            "size": {
+              "width": 160,
+              "height": 70
+            },
+            "attrs": {
+              "text": {
+                "text": "Cloud scheduled tasks (B8, D8)"
+              }
+            },
+            "visible": true,
+            "zIndex": 1,
+            "data": {
+              "type": "tm.Actor",
+              "name": "Cloud scheduled tasks (B8, D8)",
+              "description": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "tm-t17",
+                  "title": "T17: Cloud scheduled task widens GitHub access",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Elevation of privilege",
+                  "description": "D8 allows cloud tasks for light jobs. Their GitHub access path is an OPEN question (Q1), not guessed.",
+                  "mitigation": "No cloud task until Q1 is answered with source and date; no box secrets in cloud tasks; only repos on the installation list; comments only, no pushes. Verify: written Q1 answer and a per-task repo inventory.",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "number": 17,
+                  "score": ""
+                }
+              ],
+              "providesAuthentication": false
+            }
+          },
+          {
+            "id": "c-main",
+            "shape": "actor",
+            "position": {
+              "x": 1020,
+              "y": 400
+            },
+            "size": {
+              "width": 160,
+              "height": 70
+            },
+            "attrs": {
+              "text": {
+                "text": "Main machine and LAN (A6)"
+              }
+            },
+            "visible": true,
+            "zIndex": 1,
+            "data": {
+              "type": "tm.Actor",
+              "name": "Main machine and LAN (A6)",
+              "description": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": false,
+              "threats": [],
+              "providesAuthentication": false
+            }
+          },
+          {
+            "id": "c-ai",
+            "shape": "process",
+            "position": {
+              "x": 1020,
+              "y": 520
+            },
+            "size": {
+              "width": 160,
+              "height": 70
+            },
+            "attrs": {
+              "text": {
+                "text": "AI server model endpoint (optional)"
+              }
+            },
+            "visible": true,
+            "zIndex": 1,
+            "data": {
+              "type": "tm.Process",
+              "name": "AI server model endpoint (optional)",
+              "description": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "tm-t6",
+                  "title": "T6: Abuse of the AI server model endpoint",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Denial of service",
+                  "description": "Agent or neighbor uses the unauthenticated model endpoint for resource abuse or as a pivot.",
+                  "mitigation": "One host one port exception, endpoint bound to one address and allowed from the box only. Verify: authorized scan shows only the one allowed port.",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "number": 6,
+                  "score": ""
+                }
+              ],
+              "handlesCardPayment": false,
+              "handlesGoodsOrServices": false,
+              "isWebApplication": false,
+              "privilegeLevel": ""
+            }
+          },
+          {
+            "id": "c-supply",
+            "shape": "actor",
+            "position": {
+              "x": 20,
+              "y": 480
+            },
+            "size": {
+              "width": 160,
+              "height": 70
+            },
+            "attrs": {
+              "text": {
+                "text": "Upstream packages, images, CLI (X2)"
+              }
+            },
+            "visible": true,
+            "zIndex": 1,
+            "data": {
+              "type": "tm.Actor",
+              "name": "Upstream packages, images, CLI (X2)",
+              "description": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "tm-t11",
+                  "title": "T11: Supply chain of the box itself",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "description": "Backdoored package, image or Claude Code CLI update installed on the box.",
+                  "mitigation": "Inspection records before install, pins with hashes and digests, 7-day hold, Daybreak review. Verify: record exists for every component; unpinned entry fails the parser.",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "number": 11,
+                  "score": ""
+                }
+              ],
+              "providesAuthentication": false
+            }
+          },
+          {
+            "id": "c-nft",
+            "shape": "process",
+            "position": {
+              "x": 270,
+              "y": 240
+            },
+            "size": {
+              "width": 200,
+              "height": 80
+            },
+            "attrs": {
+              "text": {
+                "text": "nftables uid-keyed egress filter and forward proxy"
+              }
+            },
+            "visible": true,
+            "zIndex": 1,
+            "data": {
+              "type": "tm.Process",
+              "name": "nftables uid-keyed egress filter and forward proxy",
+              "description": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "tm-t5",
+                  "title": "T5: Lateral movement over the shared VLAN",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Elevation of privilege",
+                  "description": "Compromised agent or runner reaches the main machine, AI server or neighbors. Shared VLAN (D10): nftables is the only network boundary. A neighbor can also reach the box inbound. R1 F6: uid matching can be bypassed by the rootless network helper (socket not attributed to the runner uid) or by IPv6 (link-local, unique-local, router-advertised routes) when only IPv4 is filtered.",
+                  "mitigation": "One inet table with default-drop output and input; workloads identified by a namespace or cgroup match or helper-specific rules, not uid inheritance alone; accept_ra off; ssh inbound only from the connector; no agent forwarding or login keys. Gate G-B blocks P4. Verify (R): packet-level matrix with capture and nft counters for agent, runner, phase-one container, rootless helper (its own socket, uid and cgroup recorded with ss -pe), and proxy, each over IPv4 and IPv6, against private, link-local, unique-local and a neighbor box; proxy path to one allowlisted name succeeds (negative control); inbound from a second host dropped on IPv4 and IPv6. Revert proof: remove the deny rule, then the IPv6 half; each turns its own cell red.",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "number": 5,
+                  "score": ""
+                }
+              ],
+              "handlesCardPayment": false,
+              "handlesGoodsOrServices": false,
+              "isWebApplication": false,
+              "privilegeLevel": ""
+            }
+          },
+          {
+            "id": "c-agent",
+            "shape": "process",
+            "position": {
+              "x": 520,
+              "y": 80
+            },
+            "size": {
+              "width": 190,
+              "height": 80
+            },
+            "attrs": {
+              "text": {
+                "text": "Agent sessions (AGENT_USER)"
+              }
+            },
+            "visible": true,
+            "zIndex": 1,
+            "data": {
+              "type": "tm.Process",
+              "name": "Agent sessions (AGENT_USER)",
+              "description": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "tm-t1",
+                  "title": "T1: Main claude.ai login stolen or misused",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Information disclosure",
+                  "description": "CRITICAL in docs/threat-model.md (the Threat Dragon severity picker is INFERRED to top out at High, so this field says High). Credential file on the agent account is a login for the owner's MAIN subscription (D6). Theft gives model requests and session control on the whole account. INFERRED account-wide reach. R1 F1: a same-uid process (hook, MCP server, shell) outside the sandbox can read and exfiltrate it through an allowlisted GitHub channel or DNS; mode 0600 and the Read deny do not stop that.",
+                  "mitigation": "MANDATORY (gate G-A): the main login is for ATTENDED sessions only; no unattended timer (P6) until the box has a dedicated seat or a revocable spend-capped API credential. Also: file mode 0600, no sudo, nftables egress allowlist, managed deny rule, Remote Control off, login end-date health check. Revocation: isolate box, claude auth logout, sign out all sessions in claude.ai (location INFERRED), rotate any setup-token or API key, review usage, rebuild. Verify (R): F-T1a same-uid hook and MCP read of a disposable credential sent to an allowlisted GitHub test repo (red today, which is why G-A exists); F-T1b DNS path; F-T1c encoded exfil without counting the scanner; F-T1d script fails if any unattended unit can read the login. Residual: allowlisted-host exfil; owner accepts for attended pilot use only.",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "number": 1,
+                  "score": ""
+                },
+                {
+                  "id": "tm-t18",
+                  "title": "T18: A ready card is treated as authorization",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Elevation of privilege",
+                  "description": "R1 F2. No trusted approval boundary: anyone who can edit an issue or mark a card ready can steer an unattended job, and the agent could mark its own follow-up ready. Budget caps limit cost, not authority. Prerequisite: none for a public repo.",
+                  "mitigation": "Owner-only approval event the App and agent cannot create, stored on a host the agent cannot write; immutable job record binding repository, issue revision hash, base commit SHA, allowed actions and budget; any issue edit voids the grant; single use, expiring. Verify (R): F-T18a one-character issue edit after approval refuses to start; F-T18b agent-side tokens cannot create or modify a grant or mark a card ready; F-T18c label without a grant does not start; F-T18d approved unedited grant runs and out-of-grant actions are refused. Gate G-E blocks P6.",
+                  "modelType": "STRIDE",
+                  "new": true,
+                  "number": 18,
+                  "score": ""
+                },
+                {
+                  "id": "tm-t19",
+                  "title": "T19: DNS exfiltration through the allowed resolver",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Information disclosure",
+                  "description": "R1 F5. A process as the agent uid encodes a credential into DNS labels and queries an unapproved domain through the permitted resolver; nftables accepts it because only the resolver is addressed and the proxy is bypassed. The HTTP-host fixture passes while this works.",
+                  "mitigation": "No direct general DNS for agent and runner uids; resolution only through a local root-controlled resolver or the proxy, exact approved names only, A and AAAA only, no recursion for other names; drop direct UDP and TCP 53, DoT and QUIC DNS (853), IPv4 and IPv6; no DoH host on the allowlist. Verify (R): F-T19a unique unapproved marker domain tried by system resolver, public resolver, raw UDP 53, TCP 53, DoT, over IPv4 and IPv6: refused and no packet carrying the marker leaves the box; F-T19b approved name still resolves; F-T19c long label and TXT refused.",
+                  "modelType": "STRIDE",
+                  "new": true,
+                  "number": 19,
+                  "score": ""
+                },
+                {
+                  "id": "tm-t2",
+                  "title": "T2: Malicious branch or PR with a backdoor",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "description": "Prompt-injected agent pushes a backdoored branch or PR.",
+                  "mitigation": "Token scoped to named repos, branch protection with CI green, no bypass for the App, agent cannot merge, human review. Verify: direct push to main is refused.",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "number": 2,
+                  "score": ""
+                },
+                {
+                  "id": "tm-t3",
+                  "title": "T3: Reuse of the one-hour GitHub token",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Elevation of privilege",
+                  "description": "Compromised agent reuses the installation token on other repos.",
+                  "mitigation": "Token narrowed per job with repositories and permissions; one hour life. Verify: call to another repo returns 404.",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "number": 3,
+                  "score": ""
+                },
+                {
+                  "id": "tm-t12",
+                  "title": "T12: Untrusted checkout runs hooks and mcp config",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Elevation of privilege",
+                  "description": "Project hooks and .mcp.json run under -p without a trust prompt (VERIFIED behavior). R1 F3: a fork PR ref checked out under an allowlisted remote carries a hostile .mcp.json or .claude/settings.json; the remote check passes and the hook runs with the agent's credentials.",
+                  "mitigation": "Pre-run check of the exact checked-out tree before Claude or any repo command: reject any project hook, .mcp.json or .claude config file unless its blob hash matches an owner-approved manifest read from the protected base branch (never from the tree). Remote allowlist is defense in depth only. Verify (R), all on an ALLOWED remote: F-T12a PR-ref .mcp.json with marker-writing command is rejected and no marker exists; F-T12b settings hook, also nested; F-T12c one-byte change from manifest rejected; F-T12d matching tree passes (negative control). Revert proof: restore the remote-only check and F-T12a and F-T12b must go red. The old unlisted-remote fixture is replaced.",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "number": 12,
+                  "score": ""
+                },
+                {
+                  "id": "tm-t10",
+                  "title": "T10: Runaway spend or disk fill",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Denial of service",
+                  "description": "Loop or hostile prompt burns budget or fills the disk.",
+                  "mitigation": "max-budget-usd, timeouts, disk floor, daily cap and alert. Verify: dry run with a tiny cap stops at the cap.",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "number": 10,
+                  "score": ""
+                },
+                {
+                  "id": "tm-t14",
+                  "title": "T14: Remote Control transcript stored remotely",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Information disclosure",
+                  "description": "If Remote Control is turned on, the session transcript is stored on vendor servers while connected (VERIFIED). Off for the pilot (D7).",
+                  "mitigation": "Remote Control off; tmux plus plain claude over ssh. Verify: setting off in managed config and no remote-control process under the agent user.",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "number": 14,
+                  "score": ""
+                }
+              ],
+              "handlesCardPayment": false,
+              "handlesGoodsOrServices": false,
+              "isWebApplication": false,
+              "privilegeLevel": ""
+            }
+          },
+          {
+            "id": "c-runner",
+            "shape": "process",
+            "position": {
+              "x": 520,
+              "y": 240
+            },
+            "size": {
+              "width": 190,
+              "height": 80
+            },
+            "attrs": {
+              "text": {
+                "text": "Runner containers (RUNNER_USER)"
+              }
+            },
+            "visible": true,
+            "zIndex": 1,
+            "data": {
+              "type": "tm.Process",
+              "name": "Runner containers (RUNNER_USER)",
+              "description": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "tm-t9",
+                  "title": "T9: Container escape from the runner",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Elevation of privilege",
+                  "description": "Hostile dependency or test escapes the rootless container.",
+                  "mitigation": "Rootless, no network in test phase, caps dropped, read-only root, VM not LXC, separate account, nftables (T5). Verify: selftest plus canary file unreadable from the runner account.",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "number": 9,
+                  "score": ""
+                },
+                {
+                  "id": "tm-t16",
+                  "title": "T16: Runner toolkit reused before its inspection record is cleared",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "description": "A private inspection record gates reuse of the runner scripts. Reuse or publication before it clears carries unresolved weaknesses into the box. Findings are not listed here.",
+                  "mitigation": "No script enters the image, profile or a public repo until the private record shows the gate cleared. Verify: image build fails for any reused script with no gate marker; negative case proves the guard bites.",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "number": 16,
+                  "score": ""
+                }
+              ],
+              "handlesCardPayment": false,
+              "handlesGoodsOrServices": false,
+              "isWebApplication": false,
+              "privilegeLevel": ""
+            }
+          },
+          {
+            "id": "c-creds",
+            "shape": "store",
+            "position": {
+              "x": 760,
+              "y": 80
+            },
+            "size": {
+              "width": 160,
+              "height": 70
+            },
+            "attrs": {
+              "text": {
+                "text": "Claude login and one-hour token"
+              }
+            },
+            "visible": true,
+            "zIndex": 1,
+            "data": {
+              "type": "tm.Store",
+              "name": "Claude login and one-hour token",
+              "description": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": true,
+              "isALog": false,
+              "isEncrypted": false,
+              "isSigned": false,
+              "storesCredentials": true,
+              "storesInventory": false,
+              "isPublic": false,
+              "threats": [
+                {
+                  "id": "tm-t4",
+                  "title": "T4: Token broker authorization and GitHub App private key theft",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Elevation of privilege",
+                  "description": "Key mints tokens for every installed repo (Critical if stolen). Off the box by D5; the risk moves to the broker (design OPEN, Q2). R1 F4: if the broker forwards caller-chosen repositories and permissions, a compromised agent picks its own scope; authenticating the box proves only which box asked, not which job was authorized.",
+                  "mitigation": "Key never on the box (D5). Broker derives scope from a server-side owner-approved job grant (T18) keyed by job id; caller scope fields ignored or rejected; fixed maximum policy (no Workflows, no Administration); single-use expiring grants; tamper-resistant mint log. P4 and App creation do not start while Q2 is open (gate G-B). Verify (R) as the agent user: other installed repo refused, full permissions refused or token limited to grant (out-of-grant repo 404, permission 403), consumed, expired and ungranted job ids refused, in-grant request succeeds (negative control); box scan finds no key header. Revert proof: forward caller scope and the out-of-grant fixtures go red.",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "number": 4,
+                  "score": ""
+                },
+                {
+                  "id": "tm-t13",
+                  "title": "T13: Private repo or personal data reaches the box",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Information disclosure",
+                  "description": "Owner mistake or agent copies private data onto the box.",
+                  "mitigation": "never_on_box list, root box-deny scanner, installation list review, runner deny gate. Verify: canary file with a fake token shape is found and health check fails.",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "number": 13,
+                  "score": ""
+                }
+              ]
+            }
+          },
+          {
+            "id": "c-doppler",
+            "shape": "store",
+            "position": {
+              "x": 760,
+              "y": 180
+            },
+            "size": {
+              "width": 160,
+              "height": 70
+            },
+            "attrs": {
+              "text": {
+                "text": "Doppler dev token file"
+              }
+            },
+            "visible": true,
+            "zIndex": 1,
+            "data": {
+              "type": "tm.Store",
+              "name": "Doppler dev token file",
+              "description": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": true,
+              "isALog": false,
+              "isEncrypted": false,
+              "isSigned": false,
+              "storesCredentials": true,
+              "storesInventory": false,
+              "isPublic": false,
+              "threats": [
+                {
+                  "id": "tm-t8",
+                  "title": "T8: Doppler dev config read and exfiltrated",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Information disclosure",
+                  "description": "Service token and cached fallback read by injection or compromise. New Doppler project, dev only (D4).",
+                  "mitigation": "Read-only token for one dev config, max-age, root-owned 0400 env file, placeholders only, never prd, never the App key. Verify: token cannot read another project or prd; revoked token fails.",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "number": 8,
+                  "score": ""
+                },
+                {
+                  "id": "tm-t20",
+                  "title": "T20: Doppler token delivery incompatible with a user unit",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Information disclosure",
+                  "description": "R1 F7. A root-owned 0400 token file cannot be read by an agent-user systemd USER unit (INFERRED); an implementer loosens the mode, copies it into the agent home or embeds it in unit environment, where the ownership control no longer applies.",
+                  "mitigation": "System service with User=AGENT_USER and LoadCredential from a root-owned 0400 source; a user unit never carries the token. Verify (R): F-T20a real service start, placeholder token absent from systemctl cat and show, every process cmdline, environ dump, journal and all agent-owned files; F-T20b root:root 0400 source and a successful credential read in the same test; F-T20c planting the placeholder in the agent home turns the check red. Revert proof: switch to Environment= and F-T20a goes red.",
+                  "modelType": "STRIDE",
+                  "new": true,
+                  "number": 20,
+                  "score": ""
+                }
+              ]
+            }
+          },
+          {
+            "id": "c-guards",
+            "shape": "store",
+            "position": {
+              "x": 760,
+              "y": 280
+            },
+            "size": {
+              "width": 160,
+              "height": 70
+            },
+            "attrs": {
+              "text": {
+                "text": "Guard files: SAFO bundle, managed settings"
+              }
+            },
+            "visible": true,
+            "zIndex": 1,
+            "data": {
+              "type": "tm.Store",
+              "name": "Guard files: SAFO bundle, managed settings",
+              "description": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": true,
+              "isALog": false,
+              "isEncrypted": false,
+              "isSigned": false,
+              "storesCredentials": false,
+              "storesInventory": false,
+              "isPublic": false,
+              "threats": [
+                {
+                  "id": "tm-t7",
+                  "title": "T7: Agent edits its own guards",
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "description": "Agent rewrites SAFO config, managed settings, hooks or nftables to widen permissions.",
+                  "mitigation": "Root-owned guard files, managed settings at top precedence, no sudo, box-tailored SAFO (D9), hash check in health. Verify: write attempt as the agent is refused.",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "number": 7,
+                  "score": ""
+                }
+              ]
+            }
+          },
+          {
+            "id": "c-disk",
+            "shape": "store",
+            "position": {
+              "x": 760,
+              "y": 400
+            },
+            "size": {
+              "width": 160,
+              "height": 70
+            },
+            "attrs": {
+              "text": {
+                "text": "Box disk"
+              }
+            },
+            "visible": true,
+            "zIndex": 1,
+            "data": {
+              "type": "tm.Store",
+              "name": "Box disk",
+              "description": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": true,
+              "isALog": false,
+              "isEncrypted": false,
+              "isSigned": false,
+              "storesCredentials": false,
+              "storesInventory": false,
+              "isPublic": false,
+              "threats": [
+                {
+                  "id": "tm-t15",
+                  "title": "T15: Stolen box, disk read",
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Information disclosure",
+                  "description": "Thief takes the machine and reads the disk.",
+                  "mitigation": "Encrypted disk or VM host control. Verify: cold-boot check, disk unreadable without unlock.",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "number": 15,
+                  "score": ""
+                }
+              ]
+            }
+          },
+          {
+            "id": "f-1",
+            "shape": "flow",
+            "source": {
+              "cell": "c-injected"
+            },
+            "target": {
+              "cell": "c-nft"
+            },
+            "labels": [
+              "issue text, PR, web page (B1)"
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333"
+              }
+            },
+            "visible": true,
+            "zIndex": 2,
+            "data": {
+              "type": "tm.Flow",
+              "name": "issue text, PR, web page (B1)",
+              "description": "",
+              "isBidirectional": false,
+              "isEncrypted": true,
+              "isPublic": false,
+              "protocol": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "f-2",
+            "shape": "flow",
+            "source": {
+              "cell": "c-owner"
+            },
+            "target": {
+              "cell": "c-agent"
+            },
+            "labels": [
+              "ssh from connector"
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333"
+              }
+            },
+            "visible": true,
+            "zIndex": 2,
+            "data": {
+              "type": "tm.Flow",
+              "name": "ssh from connector",
+              "description": "",
+              "isBidirectional": false,
+              "isEncrypted": true,
+              "isPublic": false,
+              "protocol": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "f-3",
+            "shape": "flow",
+            "source": {
+              "cell": "c-nft"
+            },
+            "target": {
+              "cell": "c-github"
+            },
+            "labels": [
+              "allowlisted hostnames via proxy"
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333"
+              }
+            },
+            "visible": true,
+            "zIndex": 2,
+            "data": {
+              "type": "tm.Flow",
+              "name": "allowlisted hostnames via proxy",
+              "description": "",
+              "isBidirectional": false,
+              "isEncrypted": true,
+              "isPublic": false,
+              "protocol": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "f-4",
+            "shape": "flow",
+            "source": {
+              "cell": "c-agent"
+            },
+            "target": {
+              "cell": "c-runner"
+            },
+            "labels": [
+              "loopback forced command (B2)"
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333"
+              }
+            },
+            "visible": true,
+            "zIndex": 2,
+            "data": {
+              "type": "tm.Flow",
+              "name": "loopback forced command (B2)",
+              "description": "",
+              "isBidirectional": false,
+              "isEncrypted": true,
+              "isPublic": false,
+              "protocol": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "f-5",
+            "shape": "flow",
+            "source": {
+              "cell": "c-agent"
+            },
+            "target": {
+              "cell": "c-creds"
+            },
+            "labels": [
+              "read credentials"
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333"
+              }
+            },
+            "visible": true,
+            "zIndex": 2,
+            "data": {
+              "type": "tm.Flow",
+              "name": "read credentials",
+              "description": "",
+              "isBidirectional": false,
+              "isEncrypted": true,
+              "isPublic": false,
+              "protocol": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "f-6",
+            "shape": "flow",
+            "source": {
+              "cell": "c-agent"
+            },
+            "target": {
+              "cell": "c-doppler"
+            },
+            "labels": [
+              "read env file (B7)"
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333"
+              }
+            },
+            "visible": true,
+            "zIndex": 2,
+            "data": {
+              "type": "tm.Flow",
+              "name": "read env file (B7)",
+              "description": "",
+              "isBidirectional": false,
+              "isEncrypted": true,
+              "isPublic": false,
+              "protocol": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "f-7",
+            "shape": "flow",
+            "source": {
+              "cell": "c-agent"
+            },
+            "target": {
+              "cell": "c-guards"
+            },
+            "labels": [
+              "read-only guards"
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333"
+              }
+            },
+            "visible": true,
+            "zIndex": 2,
+            "data": {
+              "type": "tm.Flow",
+              "name": "read-only guards",
+              "description": "",
+              "isBidirectional": false,
+              "isEncrypted": true,
+              "isPublic": false,
+              "protocol": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "f-8",
+            "shape": "flow",
+            "source": {
+              "cell": "c-nft"
+            },
+            "target": {
+              "cell": "c-main"
+            },
+            "labels": [
+              "denied by default (B4, B5)"
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333"
+              }
+            },
+            "visible": true,
+            "zIndex": 2,
+            "data": {
+              "type": "tm.Flow",
+              "name": "denied by default (B4, B5)",
+              "description": "",
+              "isBidirectional": false,
+              "isEncrypted": true,
+              "isPublic": false,
+              "protocol": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "f-9",
+            "shape": "flow",
+            "source": {
+              "cell": "c-nft"
+            },
+            "target": {
+              "cell": "c-ai"
+            },
+            "labels": [
+              "one host one port"
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333"
+              }
+            },
+            "visible": true,
+            "zIndex": 2,
+            "data": {
+              "type": "tm.Flow",
+              "name": "one host one port",
+              "description": "",
+              "isBidirectional": false,
+              "isEncrypted": true,
+              "isPublic": false,
+              "protocol": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "f-10",
+            "shape": "flow",
+            "source": {
+              "cell": "c-cloud"
+            },
+            "target": {
+              "cell": "c-github"
+            },
+            "labels": [
+              "cloud task to repos (path OPEN, Q1)"
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333"
+              }
+            },
+            "visible": true,
+            "zIndex": 2,
+            "data": {
+              "type": "tm.Flow",
+              "name": "cloud task to repos (path OPEN, Q1)",
+              "description": "",
+              "isBidirectional": false,
+              "isEncrypted": true,
+              "isPublic": false,
+              "protocol": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": false,
+              "threats": []
+            }
+          },
+          {
+            "id": "f-11",
+            "shape": "flow",
+            "source": {
+              "cell": "c-supply"
+            },
+            "target": {
+              "cell": "c-agent"
+            },
+            "labels": [
+              "installs"
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333"
+              }
+            },
+            "visible": true,
+            "zIndex": 2,
+            "data": {
+              "type": "tm.Flow",
+              "name": "installs",
+              "description": "",
+              "isBidirectional": false,
+              "isEncrypted": true,
+              "isPublic": false,
+              "protocol": "",
+              "outOfScope": false,
+              "reasonOutOfScope": "",
+              "hasOpenThreats": false,
+              "threats": []
+            }
+          }
+        ]
+      }
+    ],
+    "diagramTop": 0,
+    "reviewer": "",
+    "threatTop": 20
+  }
+}
