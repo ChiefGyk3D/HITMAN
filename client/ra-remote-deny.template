@@ -1,0 +1,41 @@
+# ra-remote-deny.template: what ra-remote must NEVER send to the runner.
+#
+# Install as /etc/ra-remote/deny (the fixed system path; the per-user file
+# ~/.config/ra-remote/deny is a fallback only while that system file is absent).
+# Edit it, and keep it private. ra-remote REFUSES to run without this file.
+#
+# Why: the runner laptop is not trusted with private work. Private repositories
+# and the private security work folders must NOT be synced to it unless you
+# decide the runner is encrypted and trusted (then edit this file on purpose).
+#
+# One entry per line. Blank lines and # comments are ignored. Keys:
+#
+#   path  FOLDER        refuse any worktree under this folder (absolute, or ~/...),
+#                       and any worktree whose main repository lives under it
+#   repo  OWNER/NAME    refuse any worktree with this GitHub repository as a remote
+#   owner OWNER         refuse every repository of this GitHub owner or organization
+#
+# To permit one private repository intentionally, put its exact owner/repo slug
+# on a line in /etc/ra-remote/allow (fallback ~/.config/ra-remote/allow-private
+# while the system file is absent). A worktree with no git remote is sent only
+# when its exact absolute path is on a line of that file. Blank lines and #
+# comments are allowed. Wildcards and globs are not allowed. The slug comparison
+# is case-insensitive.
+#
+# The allow file must be a regular file, not a symlink, owned by the current
+# user, mode 0600 or narrower, in a directory that is not group or world
+# writable. An unsafe file is ignored with a notice. An allow entry skips only
+# GitHub's public-visibility call. This deny file always wins, and all path,
+# remote-host, transfer-limit, filtering, and runner sandbox checks still run.
+# Each allowed use is recorded in the state directory's allow-private.log.
+#
+# Beyond this list, the fixed visibility mode (strict) also refuses
+# any worktree whose remote is not a github.com URL, or that GitHub's anonymous
+# API does not report as public. Private, missing and unreachable all refuse.
+#
+# Examples (replace with your real entries; keep this template free of them):
+#
+# path  ~/private-work
+# path  ~/.local/share/example-security-research
+# repo  example-owner/example-private-repo
+# owner example-private-org

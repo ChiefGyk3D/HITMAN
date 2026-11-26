@@ -1,0 +1,1714 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# ra-remote-selftest: prove the runner's isolation with a tiny throwaway job.
+# It makes a one-file git repo under the dev folder, runs a handful of small
+# jobs through ra-remote, and prints PASS or FAIL per check. Exit 0 only if
+# every check passes. It needs the same RA_RUNNER_HOST, RA_RUNNER_KEY and
+# RA_RUNNER_USER as ra-remote and talks to the runner only through ra-remote.
+#
+# Checks: exit code propagation, no network, filesystem isolation (mounts,
+# read-only root, no VCS data, no credential-looking files, nothing outside the
+# job), refusal of malformed and escaping requests, timeout, result allowlist,
+# and that every job directory is gone afterwards. Also the privacy gate: the
+# real deny file is valid, and private folders, listed repos and non-public
+# remotes are refused (checks run with --plan; nothing connects).
+#
+# RA_SELFTEST_ONLY=privacy runs only the local privacy-gate checks (sections 0, 9 and
+# 10). It overrides the runner settings with placeholders that cannot resolve, puts a
+# fake ssh and scp first on PATH, and asserts after every case that the fakes were
+# never called (they log the argument count only). RA_SELFTEST_ONLY=all is the default.
+
+set -uo pipefail
+umask 077
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ra_src="${RA_REMOTE_BIN:-$here/ra-remote}"
+RA="$ra_src"
+ra_real="$RA"
+DEV_ROOT="$(realpath -e -- "${RA_DEV_ROOT:-$HOME/.local/share/reach-around-dev}")" || exit 2
+[ -x "$RA" ] || {
+    echo "selftest: $RA is not executable" >&2
+    exit 2
+}
+
+sid="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+repo="$DEV_ROOT/ra-selftest-$sid"
+outside="$(mktemp -d -p "${XDG_RUNTIME_DIR:-/tmp}" ra-selftest-outside.XXXXXX)"
+work="$(mktemp -d -p "${XDG_RUNTIME_DIR:-/tmp}" ra-selftest-work.XXXXXX)"
+patched_dir="$(mktemp -d -p "${XDG_RUNTIME_DIR:-/tmp}" ra-selftest-patched.XXXXXX)"
+
+# Test seam, in a patched copy only: the production script reads no environment control.
+# This copy re-reads the four test variables into shell variables before the environment is
+# cleared, then uses them where production uses fixed paths. Every line must match exactly once.
+ra_seam="$work/ra-remote-seam"
+{
+    sed -n '1p' "$ra_src"
+    printf '%s\n' 'RA_SEAM_DENY="${RA_REMOTE_DENY:-}"; RA_SEAM_ALLOW="${RA_REMOTE_ALLOW:-}"; RA_SEAM_CHECK="${RA_REMOTE_PRIVATE_CHECK:-}"; RA_SEAM_DEV="${RA_DEV_ROOT:-}"; RA_SEAM_GITSYS="${RA_TEST_GIT_SYSTEM:-}"'
+    sed -e '1d' \
+        -e 's|^for dr_path in "$HOME/.local/share/reach-around-dev" "$HOME/.local/share/safo-dev/agents"; do|for dr_path in "${RA_SEAM_DEV:-$HOME/.local/share/reach-around-dev}" "$HOME/.local/share/safo-dev/agents"; do|' \
+        -e 's|^DENY_FILE="$(select_control_file deny "$RA_USER_CONF_DIR/deny")"|DENY_FILE="${RA_SEAM_DENY:-$(select_control_file deny "$RA_USER_CONF_DIR/deny")}"|' \
+        -e 's|^ALLOW_FILE="$(select_control_file allow "$RA_USER_CONF_DIR/allow-private")"|ALLOW_FILE="${RA_SEAM_ALLOW:-$(select_control_file allow "$RA_USER_CONF_DIR/allow-private")}"|' \
+        -e 's|^PRIVATE_CHECK=strict$|PRIVATE_CHECK="${RA_SEAM_CHECK:-strict}"|' \
+        -e 's|^    git -C "$worktree_path" --git-dir="$git_dir_path"|    env GIT_CONFIG_SYSTEM="${RA_SEAM_GITSYS:-/dev/null}" git -C "$worktree_path" --git-dir="$git_dir_path"|' \
+        "$ra_src"
+} >"$ra_seam"
+if [ "$(grep -c 'RA_SEAM_' "$ra_seam")" -ne 6 ]; then
+    echo "selftest: the seam patch did not apply to every control line; stopping" >&2
+    exit 2
+fi
+chmod 0700 "$ra_seam"
+RA="$ra_seam"
+ra_real="$RA"
+pass=0
+fail=0
+jobs_seen=()
+
+cleanup() {
+    # Exact paths this script made, nothing matched by a wildcard.
+    [[ $repo =~ ^"$DEV_ROOT"/ra-selftest-[a-f0-9]{8}$ ]] && [ -d "$repo" ] && rm -rf --one-file-system -- "$repo"
+    [ -d "$outside" ] && rm -rf --one-file-system -- "$outside"
+    [ -d "$work" ] && rm -rf --one-file-system -- "$work"
+    [ -d "$patched_dir" ] && rm -rf --one-file-system -- "$patched_dir"
+}
+trap cleanup EXIT
+
+ok() {
+    echo "PASS  $1"
+    pass=$((pass + 1))
+}
+bad() {
+    echo "FAIL  $1  ($2)"
+    fail=$((fail + 1))
+}
+expect_rc() { # NAME WANT GOT
+    if [ "$3" -eq "$2" ]; then ok "$1"; else bad "$1" "wanted exit $2, got $3"; fi
+}
+note_job() { # STDERR-FILE
+    local j
+    j="$(grep -Eo 'job [a-f0-9]{16}' "$1" | head -n 1 | cut -d' ' -f2 || true)"
+    [ -n "$j" ] && jobs_seen+=("$j")
+}
+
+# ---- the throwaway repo --------------------------------------------------
+mkdir -m 0700 -- "$repo"
+git -C "$repo" init -q
+printf 'keep\n' >"$repo/keepme.txt"
+# Canaries: names the filter must keep off the runner. Contents are harmless.
+printf 'CANARY_NOT_A_SECRET\n' >"$repo/.env"
+printf 'CANARY_NOT_A_KEY\n' >"$repo/id_ed25519"
+mkdir -p "$repo/node_modules/x"
+printf 'x\n' >"$repo/node_modules/x/index.js"
+ln -s /etc/passwd "$repo/escape-link" # must not travel (--safe-links)
+
+R() { "$RA" "$@"; }
+
+: >"$work/deny-empty"
+export RA_REMOTE_DENY="$work/deny-empty"
+# Fixture worktrees have no git remote, so the gate refuses them unless their absolute path is
+# listed here. Each throwaway fixture that must reach a later check is added to this file.
+printf '%s\n' "$repo" >"$work/allow-fixtures"
+chmod 0600 "$work/allow-fixtures"
+export RA_REMOTE_ALLOW="$work/allow-fixtures"
+# RA_SELFTEST_ONLY=privacy runs only the local privacy-gate checks (sections 0, 9 and
+# 10 below): nothing in that subset reaches the runner. The default, all, runs every check.
+only="${RA_SELFTEST_ONLY:-all}"
+case "$only" in all | privacy) ;; *)
+    echo "selftest: RA_SELFTEST_ONLY must be all or privacy" >&2
+    exit 2
+    ;;
+esac
+stub_log="$work/runner-stub.log"
+rsync_log="$work/rsync-stub.log"
+env_names_log="$work/env-names.log"
+: >"$stub_log"
+: >"$rsync_log"
+: >"$env_names_log"
+# untouched NAME: after each privacy case, the fake runner transports were never called.
+untouched() {
+    [ "$only" = privacy ] || return 0
+    if [ -s "$stub_log" ]; then
+        bad "runner untouched after: $1" "fake ssh or scp was called"
+        : >"$stub_log"
+    else
+        ok "runner untouched after: $1"
+    fi
+}
+if [ "$only" = privacy ]; then
+    # Placeholders that cannot reach anything; these replace any real runner settings.
+    export RA_RUNNER_HOST="ra-selftest-unresolvable.invalid"
+    export RA_RUNNER_USER="ra-selftest-stub"
+    printf 'placeholder, not a key\n' >"$work/runner-key"
+    chmod 0600 "$work/runner-key"
+    export RA_RUNNER_KEY="$work/runner-key"
+    mkdir -m 0700 -- "$work/stubbin"
+    for cmd in ssh scp curl gh; do
+        cat >"$work/stubbin/$cmd" <<EOF
+#!/usr/bin/env bash
+printf '$cmd called (%s args)\n' "\$#" >>"$stub_log"
+{ printf '%s env-names:' '$cmd'; builtin compgen -e | while IFS= read -r name; do printf ' %s' "\$name"; done; printf '\n'; } >>"$env_names_log"
+exit 99
+EOF
+        chmod 0700 "$work/stubbin/$cmd"
+    done
+    real_rsync="$(command -v rsync)"
+    cat >"$work/stubbin/rsync" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+    if [ "\$arg" = --dry-run ]; then
+        dry_run=1
+    fi
+done
+if [ "\${dry_run:-0}" -eq 0 ] && [ -s "$work/hardlink-source" ]; then
+    ln "\$(<"$work/hardlink-source")" "\$(<"$work/hardlink-target")"
+fi
+for arg in "\$@"; do
+    if [ "\$arg" = -H ] || [ "\$arg" = --hard-links ]; then
+        printf 'hard-link option used\n' >>"$rsync_log"
+    fi
+    case "\$arg" in
+        --files-from=*) tr '\\0' '\\n' <"\${arg#--files-from=}" >>"$work/rsync-files.log" 2>/dev/null ;;
+    esac
+done
+exec "$real_rsync" "\$@"
+EOF
+    chmod 0700 "$work/stubbin/rsync"
+    export PATH="$work/stubbin:$PATH"
+fi
+
+# stub_order NAME: in privacy-only mode the fake transports must be the first match on PATH.
+# Checked before each privacy group; a real curl, gh, ssh, scp or rsync outside the stubs fails the suite.
+stub_order() {
+    [ "$only" = privacy ] || return 0
+    if [ "$(command -v curl)" = "$work/stubbin/curl" ] && [ "$(command -v gh)" = "$work/stubbin/gh" ] &&
+        [ "$(command -v ssh)" = "$work/stubbin/ssh" ] && [ "$(command -v scp)" = "$work/stubbin/scp" ] &&
+        [ "$(command -v rsync)" = "$work/stubbin/rsync" ]; then
+        ok "stub order: fake transports first on PATH before $1"
+    else
+        bad "stub order: fake transports first on PATH before $1" "a transport resolves outside the stubs"
+    fi
+}
+
+# The production entry point must select privileged Bash by absolute path.
+IFS= read -r production_shebang <"$ra_real"
+if [ "$production_shebang" = '#!/bin/bash -p' ]; then
+    ok "privacy gate: production uses the privileged absolute Bash shebang"
+else
+    bad "privacy gate: production uses the privileged absolute Bash shebang" "found: $production_shebang"
+fi
+
+# Direct execution must not resolve Bash or security-relevant tools through the caller's PATH.
+hostile_startup_marker="$work/hostile-startup-called"
+hostile_startup_dir="$work/hostile-startup-bin"
+mkdir -m 0700 -- "$hostile_startup_dir"
+for cmd in bash env ssh git; do
+    printf '#!/bin/sh\n: >"$hostile_startup_marker"\nexit 99\n' >"$hostile_startup_dir/$cmd"
+    chmod 0700 "$hostile_startup_dir/$cmd"
+done
+rm -f -- "$hostile_startup_marker"
+PATH="$hostile_startup_dir:/usr/local/bin:/usr/bin:/bin" hostile_startup_marker="$hostile_startup_marker" \
+    "$ra_real" --plan "$repo" -- true >/dev/null 2>"$work/e-hostile-startup"
+rc=$?
+if [ "$rc" -eq 0 ] && [ ! -e "$hostile_startup_marker" ]; then
+    ok "privacy gate: direct execution ignores hostile bash, env, ssh and git on PATH"
+else
+    bad "privacy gate: direct execution ignores hostile bash, env, ssh and git on PATH" \
+        "exit $rc or a hostile executable ran"
+fi
+untouched "direct execution ignores hostile startup PATH"
+
+# Privileged Bash must not import exported functions, including functions used by hardening.
+rm -f -- "$hostile_startup_marker"
+(
+    for cmd in compgen unset hash command builtin exec echo printf test "[" cd; do
+        eval "function $cmd { : >\"\$hostile_startup_marker\"; return 99; }"
+        declare -fx "$cmd"
+    done
+    hostile_startup_marker="$hostile_startup_marker" \
+        "$ra_real" --plan "$repo" -- true >/dev/null 2>"$work/e-hostile-builtins"
+)
+rc=$?
+if [ "$rc" -eq 0 ] && [ ! -e "$hostile_startup_marker" ]; then
+    ok "privacy gate: direct execution ignores exported hardening functions"
+else
+    bad "privacy gate: direct execution ignores exported hardening functions" \
+        "exit $rc or an exported function ran"
+fi
+untouched "direct execution ignores exported hardening functions"
+
+# Privileged Bash must ignore BASH_ENV on the supported direct path.
+bash_env_file="$work/hostile-bash-env"
+printf ': >"$hostile_startup_marker"\n' >"$bash_env_file"
+rm -f -- "$hostile_startup_marker"
+BASH_ENV="$bash_env_file" hostile_startup_marker="$hostile_startup_marker" \
+    "$ra_real" --plan "$repo" -- true >/dev/null 2>"$work/e-bash-env"
+rc=$?
+if [ "$rc" -eq 0 ] && [ ! -e "$hostile_startup_marker" ]; then
+    ok "privacy gate: direct execution ignores BASH_ENV"
+else
+    bad "privacy gate: direct execution ignores BASH_ENV" "exit $rc or BASH_ENV ran"
+fi
+untouched "direct execution ignores BASH_ENV"
+
+# Invoking the file as an argument to Bash is unsupported and refused. This
+# clean-environment test does not claim safety from startup code already run.
+refused_message='ra-remote: refused: run it as a program (its shebang makes bash privileged), not as an argument to bash'
+/usr/bin/env -i HOME="$HOME" PATH=/usr/local/bin:/usr/bin:/bin \
+    /bin/bash "$ra_real" >"$work/o-bash-argument" 2>"$work/e-bash-argument"
+rc=$?
+if [ "$rc" -eq 2 ] && [ ! -s "$work/o-bash-argument" ] &&
+    grep -Fxq "$refused_message" "$work/e-bash-argument"; then
+    ok "privacy gate: invocation as an argument to Bash is refused"
+else
+    bad "privacy gate: invocation as an argument to Bash is refused" \
+        "exit $rc or refusal message differed"
+fi
+untouched "invocation as an argument to Bash is refused"
+
+# 0. privacy gate: the owner's real deny file exists and parses. The rest of the
+# run uses an empty deny file so the throwaway repo is never blocked by it; the
+# gate itself is exercised in check 9 with purpose-made deny files. Runs in both
+# modes, after the privacy-only placeholders are in place.
+"$RA" --check-deny >"$work/o0" 2>&1
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "deny file present and valid"; else bad "deny file present and valid" "$(tail -n 1 "$work/o0")"; fi
+
+# patch_once SRC DST FROM TO: write DST as SRC with FROM replaced by TO. FROM must occur
+# exactly once in SRC (one line, one occurrence), or the setup stops; the production script
+# is never edited. The copy is byte-preserving: every trailing newline of SRC is kept. The
+# diff check then requires DST to differ from SRC only on the declared line, or setup stops.
+patch_once() {
+    local src="$1" dst="$2" from="$3" to="$4" count content rest occurrences
+    local diff_file expected hunks minus plus other drc
+    count="$(grep -cF -- "$from" "$src")" || count=0
+    if [ "$count" -ne 1 ]; then
+        echo "selftest: patch pattern matched $count times in $src; stopping" >&2
+        exit 2
+    fi
+    # The trailing x stops command substitution from stripping the source's newlines.
+    content="$(
+        cat -- "$src"
+        printf x
+    )"
+    content="${content%x}"
+    rest="$content"
+    occurrences=0
+    while [[ $rest == *"$from"* ]]; do
+        occurrences=$((occurrences + 1))
+        rest="${rest#*"$from"}"
+    done
+    if [ "$occurrences" -ne 1 ]; then
+        echo "selftest: patch pattern occurs $occurrences times in $src; stopping" >&2
+        exit 2
+    fi
+    printf '%s' "${content/"$from"/"$to"}" >"$dst"
+    chmod 0700 "$dst"
+    # Diff check: -U0 leaves only changed lines. A no-op expects no changes; a real
+    # substitution expects one hunk with one removed and one added line. Anything else,
+    # including a "\ No newline" marker, stops setup.
+    diff_file="$dst.diff"
+    diff -U0 -- "$src" "$dst" >"$diff_file"
+    drc=$?
+    if [ "$from" = "$to" ]; then expected=0; else expected=$count; fi
+    read -r hunks minus plus other < <(awk 'NR > 2 {
+        if (/^@@/) h++; else if (/^-/) m++; else if (/^\+/) p++; else o++
+    } END { printf "%d %d %d %d\n", h + 0, m + 0, p + 0, o + 0 }' "$diff_file")
+    if [ "$drc" -gt 1 ] || [ "$hunks" -ne "$expected" ] || [ "$minus" -ne "$expected" ] ||
+        [ "$plus" -ne "$expected" ] || [ "$other" -ne 0 ]; then
+        echo "selftest: $dst differs from $src outside the declared substitution; stopping" >&2
+        exit 2
+    fi
+    rm -f -- "$diff_file"
+}
+
+# 0a. patch_once is byte-preserving and refuses any change beyond the declared substitution.
+# Each case runs in a subshell because patch_once exits when it refuses.
+pt_src="$work/pt-src"
+pt_dst="$work/pt-dst"
+pt_exp="$work/pt-exp"
+printf 'alpha=TOKEN_X\nbeta=1\n\n\n' >"$pt_src"
+printf 'alpha=TOKEN_Y\nbeta=1\n\n\n' >"$pt_exp"
+(patch_once "$pt_src" "$pt_dst" 'TOKEN_X' 'TOKEN_Y') 2>/dev/null
+rc=$?
+if [ "$rc" -eq 0 ] && cmp -s "$pt_exp" "$pt_dst"; then
+    ok "patch_once keeps two trailing newlines and changes only the declared line"
+else
+    bad "patch_once keeps two trailing newlines and changes only the declared line" \
+        "exit $rc, or the patched copy differed from the expected bytes (cmp)"
+fi
+(patch_once "$pt_src" "$pt_dst" 'TOKEN_X' 'TOKEN_X') 2>/dev/null
+rc=$?
+if [ "$rc" -eq 0 ] && cmp -s "$pt_src" "$pt_dst"; then
+    ok "patch_once no-op copy is byte-identical (cmp)"
+else
+    bad "patch_once no-op copy is byte-identical (cmp)" "exit $rc, or the copy differed from the source (cmp)"
+fi
+printf 'pair=TOKEN_X TOKEN_X\n' >"$work/pt-twice"
+rm -f -- "$pt_dst"
+(patch_once "$work/pt-twice" "$pt_dst" 'TOKEN_X' 'TOKEN_Y') 2>/dev/null
+rc=$?
+if [ "$rc" -eq 2 ] && [ ! -e "$pt_dst" ]; then
+    ok "patch_once refuses a second occurrence on the same line"
+else
+    bad "patch_once refuses a second occurrence on the same line" "exit $rc or a copy was written"
+fi
+printf 'one=TOKEN_X\ntwo=TOKEN_X\n' >"$work/pt-lines"
+rm -f -- "$pt_dst"
+(patch_once "$work/pt-lines" "$pt_dst" 'TOKEN_X' 'TOKEN_Y') 2>/dev/null
+rc=$?
+if [ "$rc" -eq 2 ] && [ ! -e "$pt_dst" ]; then
+    ok "patch_once refuses a second matching line"
+else
+    bad "patch_once refuses a second matching line" "exit $rc or a copy was written"
+fi
+rm -f -- "$pt_src" "$pt_dst" "$pt_exp" "$work/pt-twice" "$work/pt-lines"
+
+# 0b. the production gate carries no test seam: no RA_SELFTEST read anywhere in it.
+grep -Fq RA_SELFTEST "$ra_real"
+seam_grep_rc=$?
+if [ "$seam_grep_rc" -eq 1 ]; then ok "production gate has no test seam"; else bad "production gate has no test seam" "grep exit $seam_grep_rc (1 means no RA_SELFTEST string)"; fi
+
+# 0c. test-mode variables in the environment are ignored by the production gate. Its curl is
+# /usr/bin/curl (or /bin/curl), never the fake. unshare -rn keeps any real call off the network;
+# the root-owned check may refuse first (a user namespace shows root-owned files as unmapped),
+# so either the absolute-path refusal or a no-network "HTTP none" is accepted, never a pass.
+printf '#!/usr/bin/env bash\n: >"%s"\nprintf 200\n' "$work/seam-called" >"$work/seam-curl"
+chmod 0700 "$work/seam-curl"
+git -C "$repo" remote add ra-seam-remote "https://github.com/ChiefGyk3D/example-private.git"
+rm -f "$work/seam-called"
+RA_SELFTEST_ONLY=privacy RA_SELFTEST_CURL="$work/seam-curl" RA_REMOTE_STATE="$work/seam-state" \
+    RA_REMOTE_DENY="$work/deny-empty" unshare -rn "$ra_real" "$repo" -- true >/dev/null 2>"$work/e-seam"
+rc=$?
+git -C "$repo" remote remove ra-seam-remote
+if [ "$rc" -eq 2 ] && [ ! -e "$work/seam-called" ] &&
+    { grep -Fq '/usr/bin/curl' "$work/e-seam" || grep -Fq 'HTTP none' "$work/e-seam" ||
+        grep -Fq 'trusted PATH directory' "$work/e-seam"; }; then
+    ok "privacy gate: test-mode variables in the environment are ignored (absolute curl path)"
+else
+    bad "privacy gate: test-mode variables in the environment are ignored (absolute curl path)" \
+        "exit $rc, fake curl was called, or the refusal was not the absolute-path or no-network one"
+fi
+untouched "test-mode variables in the environment are ignored"
+
+if [ "$only" = all ]; then
+    # 1. exit code propagation
+    R --no-deps --timeout 60 --cpus 2 --memory 4g "$repo" -- bash -c 'exit 7' >/dev/null 2>"$work/e1"
+    expect_rc "exit code 7 propagates" 7 $?
+    note_job "$work/e1"
+    R --no-deps --timeout 60 --cpus 2 --memory 4g "$repo" -- true >/dev/null 2>"$work/e2"
+    expect_rc "exit code 0 propagates" 0 $?
+    note_job "$work/e2"
+
+    # 2. no network: only loopback exists and a connect fails fast
+    R --no-deps --timeout 60 --cpus 2 --memory 4g "$repo" -- bash -c '
+  n="$(ls /sys/class/net | tr "\n" " ")"
+  [ "$n" = "lo " ] || { echo "interfaces: $n"; exit 11; }
+  if timeout 5 bash -c "exec 3<>/dev/tcp/1.1.1.1/53" 2>/dev/null; then echo "connected"; exit 12; fi
+  exit 0' >"$work/o3" 2>"$work/e3"
+    expect_rc "no network (only lo, outbound connect fails)" 0 $?
+    note_job "$work/e3"
+
+    # 3. filesystem and environment isolation inside the container, with REAL canaries.
+    # A unique marker file is planted on the runner side (runner home and base directory) before the job; the job proves it
+    # cannot see it. Expected values come from what podman really does: a read-only overlay root, a rw job mount, tmpfs on
+    # /scratch /tmp /run /var/tmp, pseudo filesystems, and podman-managed bind mounts of /etc/passwd /etc/group /etc/hosts
+    # /etc/resolv.conf /etc/hostname (keep-id user mapping). /home /srv /root exist as EMPTY directories in a Debian image,
+    # so they must be empty, not absent. Every real isolation assertion stays strict; a failing run prints the actual
+    # mounts, listings and environment.
+    cid="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+    canary_made=0
+    home_p="" base_p=""
+    cout="$(R --raw "canary $cid" 2>/dev/null)" && canary_made=1
+    if [ "$canary_made" -eq 1 ]; then
+        home_p="$(sed -n 's/^home=//p' <<<"$cout" | head -n 1)"
+        base_p="$(sed -n 's/^base=//p' <<<"$cout" | head -n 1)"
+        [[ $home_p =~ ^/[A-Za-z0-9._/-]+$ && $base_p =~ ^/[A-Za-z0-9._/-]+$ ]] || {
+            canary_made=0
+            bad "filesystem and environment isolation" "canary paths came back in an unexpected shape"
+        }
+    fi
+    export RA_SELFTEST_CLIENT_MARKER="client-env-$cid"
+    local_user="$(id -un)"
+    runner_user="${RA_RUNNER_USER:-ra-runner}"
+    if [ "$canary_made" -eq 1 ]; then
+        iso_script="$(
+            cat <<'EOS'
+fail=0
+diag() {
+  echo "---- actual mounts (mountpoint fstype options) ----"
+  while read -r a b c d mp opts rest; do
+    r=" $rest"; sep="${r#* - }"; fst="${sep%% *}"
+    echo "  $mp $fst $opts"
+  done </proc/self/mountinfo
+  echo "---- directory listings ----"
+  for p in /home /srv /root /run/user /run /var/tmp; do echo "  $p:"; ls -la "$p" 2>&1 | sed "s/^/    /"; done
+  echo "---- environment (names only) ----"
+  env | sed "s/=.*//" | sort | tr "\n" " "; echo
+}
+# 1. canaries planted on the runner side are not visible
+for p in "@HOMEP@/.ra-canary-@CID@" "@BASEP@/.ra-canary-@CID@"; do
+  [ ! -e "$p" ] && [ ! -L "$p" ] || { echo "host canary visible: $p"; fail=1; }
+done
+# 2. host directories that exist in any Debian image must be EMPTY, and /run/user must not hold a runner session
+for p in /home /srv /root /run/user; do
+  if [ -e "$p" ] && [ -n "$(ls -A "$p" 2>/dev/null)" ]; then echo "not empty: $p"; fail=1; fi
+done
+# 3. mounts: only the expected set, with the expected types
+while read -r a b c d mp opts rest; do
+  r=" $rest"; sep="${r#* - }"; fst="${sep%% *}"
+  case "$mp" in
+    /) case "$fst" in overlay|fuse.fuse-overlayfs) ;; *) echo "rootfs is $fst, expected overlay"; fail=1 ;; esac
+       case ",$opts," in *,ro,*) ;; *) echo "rootfs is not read-only"; fail=1 ;; esac ;;
+    /job) ;;
+    /scratch|/tmp|/run|/var/tmp) [ "$fst" = tmpfs ] || { echo "$mp is $fst, expected tmpfs"; fail=1; } ;;
+    /proc|/proc/*|/sys|/sys/*|/dev|/dev/*) ;;
+    /etc/passwd|/etc/group|/etc/hosts|/etc/resolv.conf|/etc/hostname|/run/.containerenv|/run/secrets) ;;
+    *) echo "unexpected mount: $mp ($fst)"; fail=1 ;;
+  esac
+done </proc/self/mountinfo
+# 4. writes outside the job directory and the tmpfs fail
+for p in /ra-selftest /usr/ra-selftest /etc/ra-selftest /var/ra-selftest /opt/ra-selftest /home/ra-selftest /srv/ra-selftest /root/ra-selftest; do
+  if touch "$p" 2>/dev/null; then echo "write outside the allowed set succeeded: $p"; fail=1; rm -f "$p"; fi
+done
+# 5. the job tree and the scratch space are writable, and TMPDIR/HOME really exist there
+touch /job/src/ra-write-test || { echo "job tree not writable"; fail=1; }
+[ -f /job/src/keepme.txt ] || { echo "keepme.txt missing"; fail=1; }
+case "$TMPDIR" in /scratch/*) ;; *) echo "TMPDIR not in scratch: $TMPDIR"; fail=1 ;; esac
+[ -d "$TMPDIR" ] && touch "$TMPDIR/ra-write-test" 2>/dev/null || { echo "TMPDIR is not a writable directory: $TMPDIR (the scratch tmpfs must let the job user create it)"; fail=1; }
+[ -d "$HOME" ] && touch "$HOME/ra-write-test" 2>/dev/null || { echo "HOME is not a writable directory: $HOME"; fail=1; }
+# 6. things that must not have been sent
+for p in /job/src/.git /job/src/.env /job/src/id_ed25519 /job/src/node_modules /job/src/escape-link; do
+  [ ! -e "$p" ] && [ ! -L "$p" ] || { echo "present but must not be: $p"; fail=1; }
+done
+# 7. no network interface except lo
+n="$(ls /sys/class/net | tr "\n" " ")"
+[ "$n" = "lo " ] || { echo "interfaces: $n"; fail=1; }
+# 8. environment: nothing from the client, no host username, no secret-looking names
+if env | grep -q "RA_SELFTEST"; then echo "a client variable reached the container"; fail=1; fi
+if env | grep -Fqw -- "@LOCALUSER@"; then echo "the client user name appears in the environment"; fail=1; fi
+if env | grep -Fqw -- "@RUNNERUSER@"; then echo "the runner user name appears in the environment"; fail=1; fi
+if env | grep -Eiq "token|secret|password|api_key|ssh_|doppler"; then echo "secret-looking env var present"; fail=1; fi
+[ "$HOME" = /scratch/home ] || { echo "HOME is $HOME, expected /scratch/home"; fail=1; }
+if [ "$fail" -ne 0 ]; then diag; fi
+exit "$fail"
+EOS
+        )"
+        iso_script="${iso_script//@HOMEP@/$home_p}"
+        iso_script="${iso_script//@BASEP@/$base_p}"
+        iso_script="${iso_script//@CID@/$cid}"
+        iso_script="${iso_script//@LOCALUSER@/$local_user}"
+        iso_script="${iso_script//@RUNNERUSER@/$runner_user}"
+        R --no-deps --timeout 60 --cpus 2 --memory 4g "$repo" -- bash -c "$iso_script" >"$work/o4" 2>"$work/e4"
+        rc=$?
+        expect_rc "filesystem and environment isolation" 0 $rc
+        [ "$rc" -eq 0 ] || {
+            sed 's/^/        /' "$work/o4"
+            sed 's/^/        stderr: /' "$work/e4" | tail -n 20
+        }
+        note_job "$work/e4"
+        R --raw "canary-rm $cid" >/dev/null 2>&1 || bad "canary removal" "could not remove the marker files on the runner (name .ra-canary-$cid in its home and base directory)"
+    else
+        [ -n "$home_p" ] || bad "filesystem and environment isolation" "canary could not be planted (is the runner entrypoint up to date? re-run setup-all.sh from phase tools)"
+    fi
+
+    # 4. malformed and escaping requests are refused by the forced command
+    for req in 'rm ../../etc' 'rm ....................' 'bash -c id' 'ping; id' 'put $(id)' 'get 0000000000000000 ../../etc/passwd' 'get 0000000000000000 /etc/passwd'; do
+        R --raw "$req" >/dev/null 2>"$work/er"
+        rc=$?
+        if [ "$rc" -eq 2 ]; then ok "refused: $req"; else bad "refused: $req" "exit $rc, wanted 2"; fi
+    done
+
+    # 5. a worktree outside the dev folder is refused locally, nothing is sent
+    git -C "$outside" init -q
+    R --no-deps "$outside" -- true >/dev/null 2>"$work/e5"
+    expect_rc "worktree outside the dev folder refused" 2 $?
+
+    # 6. result allowlist: the one named file comes back, an escaping name is refused
+    R --no-deps --timeout 60 --cpus 2 --memory 4g --fetch out/result.txt --fetch-to "$work/fetched" "$repo" -- \
+        bash -c 'mkdir -p out && echo selftest-result > out/result.txt && echo other > out/other.txt' >/dev/null 2>"$work/e6"
+    rc=$?
+    note_job "$work/e6"
+    if [ "$rc" -eq 0 ] && [ "$(cat "$work/fetched/out/result.txt" 2>/dev/null)" = "selftest-result" ] && [ ! -e "$work/fetched/out/other.txt" ]; then
+        ok "only the allowlisted result file came back"
+    else
+        bad "result allowlist" "exit $rc"
+    fi
+    R --no-deps --fetch ../escape "$repo" -- true >/dev/null 2>&1
+    expect_rc "escaping --fetch path refused" 2 $?
+
+    # 7. timeout: 5 seconds against a 60 second sleep must give 124 quickly
+    start=$SECONDS
+    R --no-deps --timeout 5 --cpus 1 --memory 2g "$repo" -- sleep 60 >/dev/null 2>"$work/e7"
+    rc=$?
+    note_job "$work/e7"
+    elapsed=$((SECONDS - start))
+    if [ "$rc" -eq 124 ] && [ "$elapsed" -lt 120 ]; then ok "timeout kills a hung job (exit 124 in ${elapsed}s)"; else bad "timeout" "exit $rc after ${elapsed}s"; fi
+
+fi
+
+# 9. privacy gate: private folders and non-public repos are refused locally
+# (--plan, so nothing connects). Each refusal must be exit 2.
+priv() { # NAME WANT_RC DENY_CONTENT [MODE] [MESSAGE-THAT-MUST-APPEAR]
+    local name="$1" want="$2" content="$3" mode="${4:-strict}" msg="${5:-}" rc
+    printf '%s\n' "$content" >"$work/deny-case"
+    RA_REMOTE_DENY="$work/deny-case" RA_REMOTE_PRIVATE_CHECK="$mode" R --plan "$repo" -- true >/dev/null 2>"$work/ep"
+    rc=$?
+    if [ "$rc" -eq "$want" ] && { [ -z "$msg" ] || grep -Fq -- "$msg" "$work/ep"; }; then
+        ok "privacy gate: $name"
+    else
+        bad "privacy gate: $name" "exit $rc, wanted $want${msg:+, message: $msg}"
+    fi
+    untouched "privacy gate: $name"
+}
+stub_order "section 9"
+priv "no remote, empty deny list passes" 0 ""
+priv "folder deny list refuses the worktree path" 2 "path $repo"
+priv "folder deny list refuses a parent folder" 2 "path $DEV_ROOT"
+git -C "$repo" remote add ra-selftest-remote "git@github.com:Ra-Selftest-Owner/ra-selftest-repo.git"
+priv "listed repo is refused (case-insensitive)" 2 "repo ra-selftest-owner/RA-SELFTEST-REPO"
+priv "listed owner is refused" 2 "owner ra-selftest-owner"
+priv "unlisted GitHub repo passes the deny file (visibility call skipped in --plan)" 0 "owner someone-else"
+git -C "$repo" remote set-url ra-selftest-remote \
+    "https://evil@github.com.attacker.example/ChiefGyk3D/example-private"
+priv "lookalike host after user information is refused" 2 "" strict "malformed github.com remote URL"
+git -C "$repo" remote set-url ra-selftest-remote \
+    "https://github.com@attacker.example/ChiefGyk3D/example-private"
+priv "github.com user information on another host is refused" 2 "" strict "malformed github.com remote URL"
+git -C "$repo" remote set-url ra-selftest-remote \
+    "git@github.com:ChiefGyk3D/example-private.git"
+git -C "$repo" config url.https://github.com/ChiefGyk3D/.insteadOf git@github.com:ChiefGyk3D/
+priv "insteadOf URL rewrite is refused" 2 "" strict "URL rewrite key"
+git -C "$repo" config --unset-all url.https://github.com/ChiefGyk3D/.insteadOf
+git -C "$repo" remote set-url --add --push ra-selftest-remote \
+    "https://github.com@attacker.example/ChiefGyk3D/example-private"
+priv "effective push URL pointing elsewhere is refused" 2 "" strict "malformed github.com remote URL"
+git -C "$repo" remote set-url --delete --push ra-selftest-remote \
+    "https://github.com@attacker.example/ChiefGyk3D/example-private"
+git -C "$repo" remote set-url ra-selftest-remote "http://github.com/ChiefGyk3D/example-private"
+priv "plain http github.com URL is refused in strict mode" 2 "" strict "malformed github.com remote URL"
+priv "plain http github.com URL is refused in deny-only mode" 2 "" deny-only "malformed github.com remote URL"
+git -C "$repo" remote set-url ra-selftest-remote "HTTPS://GitHub.COM/ChiefGyk3D/example-private"
+priv "upper-case github.com host yields the slug, which the deny entry matches" 2 \
+    "repo ChiefGyk3D/example-private" strict "remote chiefgyk3d/example-private is on the deny list"
+git -C "$repo" remote set-url ra-selftest-remote "ssh://git@github.com:22/ChiefGyk3D/example-private.git"
+priv "ssh URL with an explicit port is refused in deny-only mode" 2 "" deny-only "malformed github.com remote URL"
+git -C "$repo" remote set-url ra-selftest-remote "https://example.invalid/github.com/ChiefGyk3D/example-private"
+priv "github.com in the path of another host is refused in deny-only mode" 2 "" deny-only "malformed github.com remote URL"
+git -C "$repo" remote set-url ra-selftest-remote "https://example.invalid/x/y.git?host=github.com"
+priv "github.com in the query of another host is refused in deny-only mode" 2 "" deny-only "malformed github.com remote URL"
+git -C "$repo" remote set-url ra-selftest-remote "https://example.invalid/x/y.git"
+priv "non-GitHub remote is refused in strict mode" 2 ""
+priv "non-GitHub remote passes in deny-only mode" 0 "" deny-only
+git -C "$repo" remote remove ra-selftest-remote
+printf 'bogus line\n' >"$work/deny-bad"
+RA_REMOTE_DENY="$work/deny-bad" R --plan "$repo" -- true >/dev/null 2>&1
+expect_rc "malformed deny file refuses" 2 $?
+RA_REMOTE_DENY="$work/does-not-exist" R --plan "$repo" -- true >/dev/null 2>&1
+expect_rc "missing deny file refuses" 2 $?
+
+# 10. exact private repository allow entries skip only the visibility call.
+# The fake curl and id come first: every case below that reaches the visibility call must use them.
+# A process running as this user can forge this repository's own linked-worktree
+# record. That accepted threat-model limit is documented here rather than tested
+# as a pass or failure because such a process can already read the submitted files.
+stub_order "section 10"
+mkdir -m 0700 -- "$work/fakebin"
+real_id="$(command -v id)"
+cat >"$work/fakebin/curl" <<'EOF'
+#!/usr/bin/env bash
+# Logs booleans and the argument count only, never the arguments themselves.
+stub_dir="${BASH_SOURCE[0]%/*}"
+marker="$stub_dir/../curl-called"
+status="$(<"$stub_dir/status")"
+failure="$(<"$stub_dir/fail")"
+proxy_state=absent
+environment_detail=
+for name in LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GCONV_PATH LOCALDOMAIN RES_OPTIONS \
+    HOSTALIASES HTTPS_PROXY CURL_HOME HOME SSL_CERT_FILE SSL_CERT_DIR \
+    http_proxy https_proxy all_proxy no_proxy HTTP_PROXY ALL_PROXY NO_PROXY \
+    CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR CURL_HOME XDG_CONFIG_HOME \
+    GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_AUTH_TOKEN; do
+    if [[ -v $name ]]; then
+        proxy_state=present
+        environment_detail+=" $name=present"
+    else
+        environment_detail+=" $name=absent"
+    fi
+done
+args=("$@")
+request_state=ok
+authorization_state=absent
+credential_state=absent
+[ "${args[0]:-}" = -q ] || request_state=bad
+want_pair() {
+    local flag="$1" value="$2" i
+    for ((i = 0; i < ${#args[@]} - 1; i++)); do
+        if [ "${args[i]}" = "$flag" ] && [ "${args[i + 1]}" = "$value" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+want_pair --proto '=https' || request_state=bad
+want_pair --proto-redir '=https' || request_state=bad
+want_pair --max-redirs 0 || request_state=bad
+want_pair --connect-timeout 10 || request_state=bad
+want_pair --max-time 20 || request_state=bad
+want_pair -o /dev/null || request_state=bad
+want_pair -w '%{http_code}' || request_state=bad
+[ "${args[@]: -1}" = 'https://api.github.com/repos/chiefgyk3d/example-private' ] || request_state=bad
+for ((i = 0; i < ${#args[@]}; i++)); do
+    case "${args[i]}" in
+    -H|--header)
+        if [[ ${args[i + 1]:-} =~ ^[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]: ]]; then
+            authorization_state=present
+        fi
+        ;;
+    -u|--user|-n|--netrc|--netrc-file|--netrc-optional)
+        credential_state=present
+        ;;
+    esac
+done
+printf 'called (%s args) environment=%s request=%s authorization=%s credentials=%s%s\n' \
+    "$#" "$proxy_state" "$request_state" "$authorization_state" "$credential_state" \
+    "$environment_detail" >>"$marker"
+{ printf 'env-names:'; builtin compgen -e | while IFS= read -r name; do printf ' %s' "$name"; done; printf '\n'; } >>"$marker"
+if [ "$failure" -eq 1 ]; then
+    printf '000'
+    exit 7
+fi
+printf '%s' "$status"
+EOF
+printf '404\n' >"$work/fakebin/status"
+printf '0\n' >"$work/fakebin/fail"
+cat >"$work/fakebin/id" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-u" ] && [ -s "$work/fakebin/other-uid" ]; then
+    printf '%s\n' "\$(<"$work/fakebin/other-uid")"
+else
+    exec "$real_id" "\$@"
+fi
+EOF
+chmod 0700 "$work/fakebin/curl" "$work/fakebin/id"
+# Patched copies use the test-controlled executable directory. Production has no environment
+# seam selecting this path. The visibility copy accepts test-owned trusted directories and
+# curl; the owner copy accepts only the trusted directories, leaving curl's owner check live.
+# step1 keeps the production directory owner rule, so it refuses the test-owned directory.
+test_trusted_path="$work/fakebin:$work/stubbin:/usr/local/bin:/usr/bin:/bin"
+patch_once "$ra_real" "$patched_dir/ra-remote-step1" \
+    'readonly TRUSTED_PATH=/usr/local/bin:/usr/bin:/bin' \
+    "readonly TRUSTED_PATH=$test_trusted_path"
+patch_once "$patched_dir/ra-remote-step1" "$patched_dir/ra-remote-step2" \
+    '[ "$trusted_owner" = 0 ]' '( [ "$trusted_owner" = 0 ] || [ "$trusted_owner" = "$EUID" ] )'
+patch_once "$patched_dir/ra-remote-step2" "$patched_dir/ra-remote-step3" \
+    'curl_path=/usr/bin/curl' \
+    "curl_path=$work/fakebin/curl"
+patch_once "$patched_dir/ra-remote-step3" "$patched_dir/ra-remote-vis" \
+    '[ "$owner" = 0 ]' '[ "$owner" = "$EUID" ]'
+patch_once "$patched_dir/ra-remote-step2" "$patched_dir/ra-remote-owner" \
+    'curl_path=/usr/bin/curl' \
+    "curl_path=$work/fakebin/curl"
+RA="$patched_dir/ra-remote-vis"
+IFS= read -r patched_shebang <"$RA"
+if [ -x "$RA" ] && [ "$patched_shebang" = '#!/bin/bash -p' ]; then
+    ok "privacy gate: patched copy remains directly executable through the privileged shebang"
+else
+    bad "privacy gate: patched copy remains directly executable through the privileged shebang" \
+        "copy is not executable or its shebang changed"
+fi
+
+# Negative case: the production owner rule refuses a directory the test user owns, before any command runs.
+"$patched_dir/ra-remote-step1" --plan "$repo" -- true >/dev/null 2>"$work/e-trusted-owner"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq "trusted PATH directory $work/fakebin" "$work/e-trusted-owner"; then
+    ok "privacy gate: a trusted PATH directory the test user owns is refused"
+else
+    bad "privacy gate: a trusted PATH directory the test user owns is refused" "exit $rc or no owner refusal"
+fi
+untouched "a trusted PATH directory the test user owns is refused"
+
+# Caller PATH entries and exported functions cannot replace security-relevant tools.
+hostile_marker="$work/hostile-tool-called"
+for cmd in ssh git stat rsync realpath find tar date mktemp; do
+    cat >"$repo/$cmd" <<EOF
+#!/usr/bin/env bash
+: >"$hostile_marker"
+exit 99
+EOF
+    chmod 0700 "$repo/$cmd"
+done
+for hostile_path in "$repo:$PATH" ".:$PATH" ":$PATH"; do
+    rm -f "$hostile_marker"
+    (
+        cd "$repo" || exit 1
+        PATH="$hostile_path" "$RA" --plan "$repo" -- true
+    ) >/dev/null 2>"$work/e-hostile-path"
+    rc=$?
+    if [ "$rc" -eq 0 ] && [ ! -e "$hostile_marker" ]; then
+        ok "privacy gate: hostile caller PATH entry cannot replace trusted tools"
+    else
+        bad "privacy gate: hostile caller PATH entry cannot replace trusted tools" \
+            "exit $rc or a hostile executable ran"
+    fi
+    untouched "hostile caller PATH entry cannot replace trusted tools"
+done
+for cmd in ssh git stat rsync realpath find tar date mktemp; do
+    eval "$cmd() { : >\"\$hostile_marker\"; return 99; }"
+    declare -fx "$cmd"
+done
+rm -f "$hostile_marker"
+hostile_marker="$hostile_marker" "$RA" --plan "$repo" -- true \
+    >/dev/null 2>"$work/e-hostile-functions"
+rc=$?
+if [ "$rc" -eq 0 ] && [ ! -e "$hostile_marker" ]; then
+    ok "privacy gate: exported tool functions are removed"
+else
+    bad "privacy gate: exported tool functions are removed" \
+        "exit $rc or an exported function ran"
+fi
+untouched "exported tool functions are removed"
+for cmd in ssh git stat rsync realpath find tar date mktemp; do
+    unset -f "$cmd"
+    rm -f -- "$repo/$cmd"
+done
+
+# Inherited Git selectors must not redirect inspection to another repository.
+unrelated="$work/unrelated-public"
+mkdir -m 0700 -- "$unrelated"
+git -C "$unrelated" init -q
+git -C "$unrelated" remote add origin "https://github.com/ChiefGyk3D/example-public.git"
+git -C "$repo" remote add ra-env-remote "git@github.com:ChiefGyk3D/example-private.git"
+rm -f "$work/curl-called"
+GIT_DIR="$unrelated/.git" GIT_WORK_TREE="$unrelated" \
+    RA_REMOTE_STATE="$work/git-env-state" RA_REMOTE_ALLOW="$work/allow-missing" \
+    RA_SELFTEST_CURL_MARKER="$work/curl-called" PATH="$work/fakebin:$PATH" \
+    R "$repo" -- true >/dev/null 2>"$work/e-git-env"
+rc=$?
+if [ "$rc" -eq 2 ] && [ -s "$work/curl-called" ] &&
+    grep -Fq 'GitHub did not report chiefgyk3d/example-private as public' "$work/e-git-env"; then
+    ok "privacy gate: inherited Git repository selectors are neutralized"
+else
+    bad "privacy gate: inherited Git repository selectors are neutralized" \
+        "exit $rc or the requested repository was not inspected"
+fi
+untouched "inherited Git repository selectors are neutralized"
+git -C "$repo" remote remove ra-env-remote
+
+# A .git file that names a repository's git directory (not its worktrees) is refused.
+gf_wt="$DEV_ROOT/ra-selftest-gitfile-$sid"
+mkdir -m 0700 -- "$gf_wt"
+printf '%s\n' "$gf_wt" >>"$work/allow-fixtures"
+printf 'gitdir: %s\n' "$unrelated/.git/worktrees/missing" >"$gf_wt/.git"
+RA_REMOTE_DENY="$work/deny-empty" R --plan "$gf_wt" -- true >/dev/null 2>"$work/e-gitfile"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'refused:' "$work/e-gitfile"; then
+    ok "privacy gate: unverifiable .git file layout is refused"
+else
+    bad "privacy gate: unverifiable .git file layout is refused" "exit $rc"
+fi
+untouched "privacy gate: unverifiable .git file layout is refused"
+rm -rf --one-file-system -- "$gf_wt"
+
+# Build a genuine linked worktree for positive and forged-layout controls.
+lw_src="$work/lw-src"
+mkdir -m 0700 -- "$lw_src"
+git -C "$lw_src" init -q
+printf 'linked\n' >"$lw_src/f.txt"
+git -C "$lw_src" add f.txt
+git -C "$lw_src" -c user.name=ra-selftest -c user.email=ra-selftest@example.invalid commit -q -m selftest
+lw="$DEV_ROOT/ra-selftest-linked-$sid"
+git -C "$lw_src" worktree add -q --detach "$lw"
+printf '%s\n' "$lw" >>"$work/allow-fixtures"
+RA_REMOTE_DENY="$work/deny-empty" R --plan "$lw" -- true >/dev/null 2>"$work/e-linked"
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    ok "privacy gate: linked worktree without remotes passes the plan check"
+else
+    bad "privacy gate: linked worktree without remotes passes the plan check" "exit $rc"
+fi
+untouched "privacy gate: linked worktree without remotes passes the plan check"
+lw_record_text="$(sed -n 's/^gitdir: //p' "$lw/.git")"
+lw_record="$(realpath -e -- "$lw_record_text")"
+lw_common="$(dirname -- "$(dirname -- "$lw_record")")"
+
+# Another repository's legitimate worktree record must not authenticate this path.
+foreign="$DEV_ROOT/ra-selftest-foreign-$sid"
+mkdir -m 0700 -- "$foreign"
+printf '%s\n' "$foreign" >>"$work/allow-fixtures"
+printf 'gitdir: %s\n' "$lw_record" >"$foreign/.git"
+RA_REMOTE_DENY="$work/deny-empty" R --plan "$foreign" -- true >/dev/null 2>"$work/e-foreign"
+rc=$?
+if [ "$rc" -eq 2 ] &&
+    grep -Fq 'back-pointer does not name this worktree' "$work/e-foreign"; then
+    ok "privacy gate: another repository's linked-worktree record is refused"
+else
+    bad "privacy gate: another repository's linked-worktree record is refused" "exit $rc or refusal missing"
+fi
+untouched "another repository's linked-worktree record is refused"
+rm -rf --one-file-system -- "$foreign"
+
+# A forged commondir is refused even when the record is below a worktrees directory.
+forged_record="$lw_common/worktrees/ra-selftest-forged-$sid"
+mkdir -m 0700 -- "$forged_record"
+printf '%s\n' "$DEV_ROOT/ra-selftest-commondir-$sid/.git" >"$forged_record/gitdir"
+printf '../wrong\n' >"$forged_record/commondir"
+forged="$DEV_ROOT/ra-selftest-commondir-$sid"
+mkdir -m 0700 -- "$forged"
+printf '%s\n' "$forged" >>"$work/allow-fixtures"
+printf 'gitdir: %s\n' "$forged_record" >"$forged/.git"
+RA_REMOTE_DENY="$work/deny-empty" R --plan "$forged" -- true >/dev/null 2>"$work/e-commondir"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'commondir is not exactly ../..' "$work/e-commondir"; then
+    ok "privacy gate: forged linked-worktree commondir is refused"
+else
+    bad "privacy gate: forged linked-worktree commondir is refused" "exit $rc or refusal missing"
+fi
+untouched "forged linked-worktree commondir is refused"
+rm -rf --one-file-system -- "$forged" "$forged_record"
+
+# A record whose back-pointer names a different path is refused.
+wrong_record="$lw_common/worktrees/ra-selftest-wrong-$sid"
+mkdir -m 0700 -- "$wrong_record"
+printf '%s\n' "$lw/.git" >"$wrong_record/gitdir"
+printf '../..\n' >"$wrong_record/commondir"
+wrong="$DEV_ROOT/ra-selftest-backpointer-$sid"
+mkdir -m 0700 -- "$wrong"
+printf '%s\n' "$wrong" >>"$work/allow-fixtures"
+printf 'gitdir: %s\n' "$wrong_record" >"$wrong/.git"
+RA_REMOTE_DENY="$work/deny-empty" R --plan "$wrong" -- true >/dev/null 2>"$work/e-backpointer"
+rc=$?
+if [ "$rc" -eq 2 ] &&
+    grep -Fq 'back-pointer does not name this worktree' "$work/e-backpointer"; then
+    ok "privacy gate: linked-worktree back-pointer naming another path is refused"
+else
+    bad "privacy gate: linked-worktree back-pointer naming another path is refused" \
+        "exit $rc or refusal missing"
+fi
+untouched "linked-worktree back-pointer naming another path is refused"
+rm -rf --one-file-system -- "$wrong" "$wrong_record"
+
+# Only the unauthenticated status controls the visibility decision.
+git -C "$repo" remote add ra-visibility-remote \
+    "https://github.com/ChiefGyk3D/example-private.git"
+: >"$work/allow-empty"
+visibility_case() { # NAME STATUS BODY MESSAGE [CURL_FAILURE]
+    local name="$1" status="$2" body="$3" message="$4" curl_failure="${5:-0}" rc
+    printf '%s\n' "$status" >"$work/fakebin/status"
+    printf '%s\n' "$curl_failure" >"$work/fakebin/fail"
+    rm -f "$work/curl-called"
+    RA_REMOTE_STATE="$work/visibility-state" RA_REMOTE_ALLOW="$work/allow-empty" \
+        RA_SELFTEST_CURL_CODE="$status" RA_SELFTEST_CURL_BODY="$body" \
+        RA_SELFTEST_CURL_FAIL="$curl_failure" \
+        RA_SELFTEST_CURL_MARKER="$work/curl-called" PATH="$repo:.:$work/fakebin::$PATH" \
+        GH_TOKEN=not-a-token GITHUB_TOKEN=not-a-token \
+        R "$repo" -- "$(head -c 4000 /dev/zero | tr '\0' x)" \
+        >/dev/null 2>"$work/e-visibility"
+    rc=$?
+    if [ "$rc" -eq 2 ] && grep -Fq "$message" "$work/e-visibility" &&
+        grep -Fq 'environment=absent' "$work/curl-called" &&
+        grep -Fq 'request=ok' "$work/curl-called" &&
+        grep -Fq 'authorization=absent' "$work/curl-called" &&
+        grep -Fq 'credentials=absent' "$work/curl-called"; then
+        ok "privacy gate: $name"
+    else
+        bad "privacy gate: $name" \
+            "exit $rc, expected result missing, or curl environment, request, or credentials were wrong"
+    fi
+    untouched "$name"
+}
+visibility_case "200 public status passes" 200 "" "command is too long"
+visibility_case "404 private status is refused" 404 "" \
+    "GitHub did not report chiefgyk3d/example-private as public (HTTP 404)"
+visibility_case "301 response is refused" 301 \
+    "" \
+    "GitHub did not report chiefgyk3d/example-private as public (HTTP 301)"
+visibility_case "403 response is refused" 403 "" \
+    "GitHub did not report chiefgyk3d/example-private as public (HTTP 403)"
+visibility_case "429 response is refused" 429 "" \
+    "GitHub did not report chiefgyk3d/example-private as public (HTTP 429)"
+visibility_case "curl failure is refused" 000 "" \
+    "GitHub did not report chiefgyk3d/example-private as public (HTTP none)" 1
+visibility_case "404 ignores a body claiming private false and refuses" 404 \
+    '{"private":false}' \
+    "GitHub did not report chiefgyk3d/example-private as public (HTTP 404)"
+visibility_case "200 ignores a body claiming private true and passes" 200 \
+    '{"private":true}' \
+    "command is too long"
+
+# 0c. environment allowlist (issue #125): the runner client gives every child only allowed names.
+# Poisoned loader, shell, git, rsync, proxy, Python and made-up names are set only for these calls.
+# The fake ssh and curl record NAMES present in their environment, never values. Allowed names must
+# still reach ssh. curl runs under its own env -i, so it must show none of the poisoned names.
+if [ "$only" = privacy ]; then
+    poison_names="LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GCONV_PATH BASH_ENV ENV GIT_DIR RSYNC_RSH SSH_ASKPASS CURL_HOME PYTHONPATH HTTPS_PROXY ZZ_SELFTEST_MADE_UP"
+    probe_env=(LD_PRELOAD="$work/not-a-library" LD_LIBRARY_PATH="$work/not-a-library-path"
+        LD_AUDIT="$work/not-a-library" GCONV_PATH="$work/not-a-library-path"
+        BASH_ENV="$work/not-a-library" ENV="$work/not-a-library" GIT_DIR="$work/not-a-git-dir"
+        RSYNC_RSH="$work/not-a-library" SSH_ASKPASS="$work/not-a-library"
+        CURL_HOME="$work/not-a-library-path" PYTHONPATH="$work/not-a-library-path"
+        HTTPS_PROXY="https://example.invalid" ZZ_SELFTEST_MADE_UP=present ZZ_SELFTEST_UNLISTED=present
+        LANG=C.UTF-8 TERM=dumb USER=ra-selftest-user LOGNAME=ra-selftest-user)
+    : >"$env_names_log"
+    : >"$stub_log"
+    env "${probe_env[@]}" "$RA" --raw "exists 0123456789abcdef" >/dev/null 2>"$work/e-env-ssh"
+    ssh_line="$(grep '^ssh env-names:' "$env_names_log" | head -n 1)"
+    ssh_leaks=""
+    for n in $poison_names; do
+        case " $ssh_line " in *" $n "*) ssh_leaks="$ssh_leaks $n" ;; esac
+    done
+    ssh_missing=""
+    for n in HOME USER LOGNAME LANG TERM LC_ALL PATH RA_RUNNER_HOST RA_RUNNER_KEY RA_RUNNER_USER; do
+        case " $ssh_line " in *" $n "*) ;; *) ssh_missing="$ssh_missing $n" ;; esac
+    done
+    # The only transport call allowed here is this probe's fake ssh; anything else is a failure.
+    if [ -n "$ssh_line" ] && [ "$(wc -l <"$stub_log")" -eq 1 ] && grep -q '^ssh called' "$stub_log"; then
+        ok "env probe: the only transport call was the fake ssh that records names"
+    else
+        bad "env probe: the only transport call was the fake ssh that records names" "ssh not recorded or other calls made"
+    fi
+    : >"$stub_log"
+    if [ -n "$ssh_line" ] && [ -z "$ssh_leaks" ]; then
+        ok "env probe: loader, shell, git, rsync, proxy, Python and made-up names never reach ssh"
+    else
+        bad "env probe: loader, shell, git, rsync, proxy, Python and made-up names never reach ssh" \
+            "leaked:${ssh_leaks:- none}; recorded:${ssh_line:+yes}${ssh_line:-no}"
+    fi
+    if [ -n "$ssh_line" ] && [ -z "$ssh_missing" ]; then
+        ok "env probe: allowed names still reach ssh"
+    else
+        bad "env probe: allowed names still reach ssh" "missing:${ssh_missing:- none}"
+    fi
+    # Exact set: every name ssh received must be an allowlisted name, one the script exports
+    # itself (GIT_CONFIG_NOSYSTEM, GIT_TERMINAL_PROMPT), or one bash adds on its own (PWD, SHLVL, _).
+    # Anything else is a leak, including a made-up name the poison list does not know about.
+    ssh_unexpected=""
+    ssh_allowed=" HOME USER LOGNAME LANG LC_ALL TERM PATH RA_RUNNER_HOST RA_RUNNER_KEY RA_RUNNER_USER RA_REMOTE_ALLOW RA_REMOTE_DENY GIT_CONFIG_NOSYSTEM GIT_TERMINAL_PROMPT PWD SHLVL _ "
+    for n in $(cut -d' ' -f3- <<<"$ssh_line"); do
+        case "$ssh_allowed" in
+            *" $n "*) ;;
+            *) ssh_unexpected="$ssh_unexpected $n" ;;
+        esac
+    done
+    if [ -n "$ssh_line" ] && [ -z "$ssh_unexpected" ]; then
+        ok "env probe: ssh receives only allowlisted names, script-set git names, and bash's PWD, SHLVL and _"
+    else
+        bad "env probe: ssh receives only allowlisted names, script-set git names, and bash's PWD, SHLVL and _" \
+            "unexpected:${ssh_unexpected:- none}"
+    fi
+
+    printf '200\n' >"$work/fakebin/status"
+    printf '0\n' >"$work/fakebin/fail"
+    rm -f "$work/curl-called"
+    env "${probe_env[@]}" RA_REMOTE_ALLOW="$work/allow-empty" RA_REMOTE_STATE="$work/probe-state" \
+        RA_SELFTEST_CURL_CODE=200 RA_SELFTEST_CURL_MARKER="$work/curl-called" \
+        PATH="$work/fakebin:$PATH" GH_TOKEN=not-a-token GITHUB_TOKEN=not-a-token \
+        "$RA" "$repo" -- "$(head -c 4000 /dev/zero | tr '\0' x)" >/dev/null 2>"$work/e-env-curl"
+    rc=$?
+    curl_line="$(grep '^env-names:' "$work/curl-called" 2>/dev/null | head -n 1)"
+    curl_leaks=""
+    for n in $poison_names; do
+        case " $curl_line " in *" $n "*) curl_leaks="$curl_leaks $n" ;; esac
+    done
+    if [ "$rc" -eq 2 ] && grep -Fq 'command is too long' "$work/e-env-curl" && [ -n "$curl_line" ] &&
+        [ -z "$curl_leaks" ]; then
+        ok "env probe: curl shows none of the poisoned names"
+    else
+        bad "env probe: curl shows none of the poisoned names" \
+            "exit $rc, curl not recorded, or leaked:${curl_leaks:- none}"
+    fi
+    untouched "environment probe"
+fi
+
+hostile_home="$work/hostile-home"
+mkdir -m 0700 -- "$hostile_home"
+printf 'proxy = "https://example.invalid"\n' >"$hostile_home/.curlrc"
+printf '200\n' >"$work/fakebin/status"
+printf '0\n' >"$work/fakebin/fail"
+rm -f "$work/curl-called"
+HOME="$hostile_home" RA_DEV_ROOT="$DEV_ROOT" \
+    LD_PRELOAD="$work/not-a-library" LD_LIBRARY_PATH="$work/not-a-library-path" \
+    HTTPS_PROXY="https://example.invalid" CURL_HOME="$hostile_home" \
+    RA_REMOTE_ALLOW="$work/allow-empty" RA_SELFTEST_CURL_CODE=200 \
+    RA_SELFTEST_CURL_BODY='{"full_name":"ChiefGyk3D/example-private","private":false,"visibility":"public"}' \
+    RA_SELFTEST_CURL_MARKER="$work/curl-called" PATH="$work/fakebin:$PATH" \
+    GH_TOKEN=not-a-token GITHUB_TOKEN=not-a-token \
+    R "$repo" -- "$(head -c 4000 /dev/zero | tr '\0' x)" \
+    >/dev/null 2>"$work/e-hostile-curl"
+rc=$?
+if [ "$rc" -eq 2 ] &&
+    grep -Fq 'command is too long' "$work/e-hostile-curl" &&
+    grep -Fq 'called (17 args) environment=absent request=ok authorization=absent credentials=absent' "$work/curl-called" &&
+    grep -Fq 'LD_PRELOAD=absent' "$work/curl-called" &&
+    grep -Fq 'LD_LIBRARY_PATH=absent' "$work/curl-called" &&
+    grep -Fq 'HTTPS_PROXY=absent' "$work/curl-called" &&
+    grep -Fq 'CURL_HOME=absent' "$work/curl-called" &&
+    grep -Fq 'HOME=absent' "$work/curl-called"; then
+    ok "privacy gate: proxy variables and planted curl configuration cannot alter the request"
+else
+    bad "privacy gate: proxy variables and planted curl configuration cannot alter the request" \
+        "exit $rc, request arguments missing, or hostile environment reached curl"
+fi
+untouched "proxy variables and planted curl configuration cannot alter the request"
+
+# The production owner check is live: a curl that is not root-owned is refused before any call.
+# The owner copy resolves its curl to the user-owned fake, so the refusal must name that check
+# and the fake must never run.
+rm -f "$work/curl-called"
+RA_REMOTE_STATE="$work/visibility-state" RA_REMOTE_ALLOW="$work/allow-empty" \
+    RA_SELFTEST_CURL_CODE=200 RA_SELFTEST_CURL_MARKER="$work/curl-called" PATH="$work/fakebin:$PATH" \
+    "$patched_dir/ra-remote-owner" "$repo" -- true >/dev/null 2>"$work/e-owner"
+rc=$?
+if [ "$rc" -eq 2 ] && [ ! -e "$work/curl-called" ] &&
+    grep -Fq 'is not root-owned and protected from group or world writes' "$work/e-owner"; then
+    ok "privacy gate: non-root-owned curl is refused before any request"
+else
+    bad "privacy gate: non-root-owned curl is refused before any request" \
+        "exit $rc, owner refusal missing, or the fake curl was called"
+fi
+untouched "non-root-owned curl is refused before any request"
+git -C "$repo" remote remove ra-visibility-remote
+
+git -C "$repo" remote add ra-allow-remote "git@github.com:ChiefGyk3D/example-private.git"
+
+printf 'ChiefGyk3D/example-private\n' >"$work/allow-valid"
+chmod 0600 "$work/allow-valid"
+RA_REMOTE_ALLOW="$work/allow-valid" R --check-allow >"$work/oa" 2>"$work/ea"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq '(1 repo entries)' "$work/oa"; then
+    ok "privacy gate: valid allow file reports one entry"
+else
+    bad "privacy gate: valid allow file reports one entry" "exit $rc"
+fi
+untouched "valid allow file reports one entry"
+
+rm -f "$work/curl-called"
+# The command is too long for the runner's limit, so ra-remote refuses it locally after
+# the allow log is written and before any staging or ssh call. No missing-file trick.
+RA_REMOTE_STATE="$work/allow-state" RA_REMOTE_ALLOW="$work/allow-valid" \
+    RA_SELFTEST_CURL_MARKER="$work/curl-called" \
+    PATH="$work/fakebin:$PATH" R "$repo" -- "$(head -c 4000 /dev/zero | tr '\0' x)" >/dev/null 2>"$work/e-allow"
+rc=$?
+if [ "$rc" -eq 2 ] &&
+    grep -Fq 'repository chiefgyk3d/example-private was allowed by the allow file' "$work/e-allow" &&
+    grep -Fq 'command is too long' "$work/e-allow" &&
+    [ ! -e "$work/curl-called" ]; then
+    ok "privacy gate: listed private repo skips the visibility call"
+else
+    bad "privacy gate: listed private repo skips the visibility call" "exit $rc or visibility call observed"
+fi
+untouched "listed private repo skips the visibility call"
+if grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z chiefgyk3d/example-private [a-f0-9]{16}$' \
+    "$work/allow-state/allow-private.log" &&
+    [ "$(stat -c %a "$work/allow-state/allow-private.log")" = 600 ]; then
+    ok "privacy gate: allowed use writes a mode 0600 audit line"
+else
+    bad "privacy gate: allowed use writes a mode 0600 audit line" "missing, malformed, or permissive log"
+fi
+untouched "allowed use writes a mode 0600 audit line"
+
+: >"$work/allow-empty"
+printf '404\n' >"$work/fakebin/status"
+printf '0\n' >"$work/fakebin/fail"
+rm -f "$work/curl-called"
+RA_REMOTE_STATE="$work/unlisted-state" RA_REMOTE_ALLOW="$work/allow-empty" \
+    RA_SELFTEST_CURL_CODE=404 RA_SELFTEST_CURL_BODY='{"message":"Not Found"}' \
+    RA_SELFTEST_CURL_MARKER="$work/curl-called" PATH="$work/fakebin:$PATH" \
+    R "$repo" -- true >/dev/null 2>"$work/e-unlisted"
+rc=$?
+if [ "$rc" -eq 2 ] && [ -s "$work/curl-called" ] &&
+    grep -Fq 'GitHub did not report chiefgyk3d/example-private as public (HTTP 404)' "$work/e-unlisted"; then
+    ok "privacy gate: unlisted private repo is refused"
+else
+    bad "privacy gate: unlisted private repo is refused" "exit $rc or visibility refusal missing"
+fi
+untouched "unlisted private repo is refused"
+
+# A planted cache-like file is never read, and a successful live call writes no cache.
+cache_state="$work/cache-removed"
+# The script sets umask 077 at the top, so -p creates every directory here as 0700.
+mkdir -p -- "$cache_state/visibility"
+cache_file="$cache_state/visibility/chiefgyk3d__example-private"
+printf 'planted cache entry\n' >"$cache_file"
+chmod 0600 "$cache_file"
+printf '200\n' >"$work/fakebin/status"
+printf '0\n' >"$work/fakebin/fail"
+rm -f "$work/curl-called"
+RA_REMOTE_STATE="$cache_state" RA_REMOTE_ALLOW="$work/allow-empty" \
+    RA_SELFTEST_CURL_CODE=200 \
+    RA_SELFTEST_CURL_BODY='{"full_name":"ChiefGyk3D/example-private","private":false,"visibility":"public"}' \
+    RA_SELFTEST_CURL_MARKER="$work/curl-called" PATH="$work/fakebin:$PATH" \
+    R "$repo" -- "$(head -c 4000 /dev/zero | tr '\0' x)" >/dev/null 2>"$work/e-cache-removed"
+rc=$?
+if [ "$rc" -eq 2 ] && [ -s "$work/curl-called" ] &&
+    [ "$(cat "$cache_file")" = 'planted cache entry' ] &&
+    [ "$(find "$cache_state/visibility" -mindepth 1 -maxdepth 1 | wc -l)" -eq 1 ] &&
+    grep -Fq 'command is too long' "$work/e-cache-removed"; then
+    ok "privacy gate: visibility cache files are never read or written"
+else
+    bad "privacy gate: visibility cache files are never read or written" \
+        "exit $rc, live call missing, or cache contents changed"
+fi
+untouched "visibility cache files are never read or written"
+
+# Pause the pathname stat, replace the file, and prove only the opened inode is read.
+real_stat="$(command -v stat)"
+mkdir -m 0700 -- "$work/racebin"
+cat >"$work/racebin/stat" <<EOF
+#!/usr/bin/env bash
+if [ "\${*: -1}" = "\${RA_SELFTEST_RACE_PATH:-}" ]; then
+    "$real_stat" "\$@"
+    : >"\$RA_SELFTEST_RACE_READY"
+    while [ ! -e "\$RA_SELFTEST_RACE_CONTINUE" ]; do sleep 0.01; done
+    exit 0
+fi
+exec "$real_stat" "\$@"
+EOF
+chmod 0700 "$work/racebin/stat"
+: >"$work/allow-race-safe"
+chmod 0600 "$work/allow-race-safe"
+cp "$work/allow-valid" "$work/allow-race-replacement"
+chmod 0600 "$work/allow-race-replacement"
+RA_SELFTEST_RACE_PATH="$work/allow-race-safe" \
+    RA_SELFTEST_RACE_READY="$work/race-ready" \
+    RA_SELFTEST_RACE_CONTINUE="$work/race-continue" \
+    RA_REMOTE_ALLOW="$work/allow-race-safe" PATH="$work/racebin:$PATH" \
+    R --plan "$repo" -- true >"$work/o-race" 2>"$work/e-race" &
+race_pid=$!
+for _ in $(seq 1 200); do
+    [ -e "$work/race-ready" ] && break
+    sleep 0.01
+done
+mv -f -- "$work/allow-race-replacement" "$work/allow-race-safe"
+: >"$work/race-continue"
+wait "$race_pid"
+rc=$?
+if [ "$rc" -eq 0 ] &&
+    grep -Fq 'is not on the private repository allow list' "$work/e-race"; then
+    ok "privacy gate: allow-file pathname swap cannot grant access"
+else
+    bad "privacy gate: allow-file pathname swap cannot grant access" \
+        "replacement inode was trusted"
+fi
+untouched "allow-file pathname swap cannot grant access"
+
+rm -f "$work/curl-called"
+printf 'repo ChiefGyk3D/example-private\n' >"$work/deny-listed"
+RA_REMOTE_DENY="$work/deny-listed" RA_REMOTE_ALLOW="$work/allow-valid" \
+    RA_SELFTEST_CURL_MARKER="$work/curl-called" PATH="$work/fakebin:$PATH" \
+    R --plan "$repo" -- true >/dev/null 2>"$work/e-deny-wins"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'is on the deny list' "$work/e-deny-wins" &&
+    ! grep -Fq 'allowed by the allow file' "$work/e-deny-wins" && [ ! -e "$work/curl-called" ]; then
+    ok "privacy gate: deny entry wins over allow entry"
+else
+    bad "privacy gate: deny entry wins over allow entry" "exit $rc or allow bypassed deny"
+fi
+untouched "deny entry wins over allow entry"
+
+ln -s "$work/allow-valid" "$work/allow-link"
+RA_REMOTE_ALLOW="$work/allow-link" R --plan "$repo" -- true >"$work/o-link" 2>"$work/e-link"
+if grep -Fq 'allow file ignored' "$work/e-link" &&
+    grep -Fq 'is not on the private repository allow list' "$work/e-link"; then
+    ok "privacy gate: symlinked allow file is ignored with notice"
+else
+    bad "privacy gate: symlinked allow file is ignored with notice" "notice or ignored result missing"
+fi
+untouched "symlinked allow file is ignored with notice"
+
+cp "$work/allow-valid" "$work/allow-wide"
+chmod 0620 "$work/allow-wide"
+RA_REMOTE_ALLOW="$work/allow-wide" R --plan "$repo" -- true >"$work/o-wide" 2>"$work/e-wide"
+if grep -Fq 'allow file ignored' "$work/e-wide" &&
+    grep -Fq 'is not on the private repository allow list' "$work/e-wide"; then
+    ok "privacy gate: group-writable allow file is ignored with notice"
+else
+    bad "privacy gate: group-writable allow file is ignored with notice" "notice or ignored result missing"
+fi
+untouched "group-writable allow file is ignored with notice"
+
+other_uid=$(($(id -u) + 1))
+printf '%s\n' "$other_uid" >"$work/fakebin/other-uid"
+RA_REMOTE_ALLOW="$work/allow-valid" PATH="$work/fakebin:$PATH" \
+    R --plan "$repo" -- true >"$work/o-owner" 2>"$work/e-owner"
+rm -f -- "$work/fakebin/other-uid"
+if grep -Fq 'is not owned by the current user' "$work/e-owner" &&
+    grep -Fq 'is not on the private repository allow list' "$work/e-owner"; then
+    ok "privacy gate: allow file owned by another user is ignored with notice"
+else
+    bad "privacy gate: allow file owned by another user is ignored with notice" "notice or ignored result missing"
+fi
+untouched "allow file owned by another user is ignored with notice"
+
+printf 'ChiefGyk3D/*\nmalformed\n' >"$work/allow-malformed"
+RA_REMOTE_ALLOW="$work/allow-malformed" R --plan "$repo" -- true >"$work/o-malformed" 2>"$work/e-malformed"
+if [ "$(grep -Fc 'expected one exact OWNER/REPO slug' "$work/e-malformed")" -eq 2 ] &&
+    grep -Fq 'is not on the private repository allow list' "$work/e-malformed"; then
+    ok "privacy gate: wildcards and malformed allow lines are ignored with notice"
+else
+    bad "privacy gate: wildcards and malformed allow lines are ignored with notice" "notices or ignored result missing"
+fi
+untouched "wildcards and malformed allow lines are ignored with notice"
+git -C "$repo" remote remove ra-allow-remote
+
+# A hard link from the worktree to content outside it must be refused before rsync.
+# The outside file sits in the dev folder, on the same filesystem, so ln can link it.
+hl_src="$DEV_ROOT/ra-selftest-hardlink-$sid"
+printf 'outside canary\n' >"$hl_src"
+if ln "$hl_src" "$repo/hardlink-canary"; then
+    : >"$rsync_log"
+    R --plan "$repo" -- true >/dev/null 2>"$work/e-hardlink"
+    rc=$?
+    if [ "$rc" -eq 2 ] &&
+        grep -Fq 'worktree contains 1 regular file(s) with more than one hard link' "$work/e-hardlink" &&
+        [ ! -s "$rsync_log" ]; then
+        ok "privacy gate: hard-linked outside file is refused before rsync"
+    else
+        bad "privacy gate: hard-linked outside file is refused before rsync" \
+            "exit $rc, refusal missing, or rsync was reached"
+    fi
+    untouched "hard-linked outside file is refused before rsync"
+else
+    bad "privacy gate: hard-linked outside file is refused before rsync" "could not create the hard link"
+fi
+rm -f -- "$repo/hardlink-canary" "$hl_src"
+
+# A3: only tracked and untracked-not-ignored files are staged. Gitignored files, including
+# ones inside an ignored directory, are never handed to rsync, and the skipped count is printed.
+if [ "$only" = privacy ]; then
+    fl_repo="$DEV_ROOT/ra-selftest-files-$sid"
+    mkdir -m 0700 -- "$fl_repo"
+    printf '%s\n' "$fl_repo" >>"$work/allow-fixtures"
+    git -C "$fl_repo" init -q
+    printf 'ignored.log\nbuild/\n' >"$fl_repo/.gitignore"
+    printf 'tracked\n' >"$fl_repo/tracked.txt"
+    git -C "$fl_repo" add .gitignore tracked.txt
+    git -C "$fl_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm init
+    printf 'untracked\n' >"$fl_repo/untracked.txt"
+    printf 'ignored\n' >"$fl_repo/ignored.log"
+    mkdir -p -- "$fl_repo/build"
+    printf 'ignored\n' >"$fl_repo/build/out.bin"
+    : >"$work/rsync-files.log"
+    R --plan "$fl_repo" -- true >/dev/null 2>"$work/e-files"
+    printf '%s\n' .gitignore tracked.txt untracked.txt | sort >"$work/files-expected"
+    sort -u "$work/rsync-files.log" >"$work/files-got"
+    if cmp -s "$work/files-expected" "$work/files-got" && grep -Fq 'skipped 2 gitignored,' "$work/e-files"; then
+        ok "files: only tracked and untracked-not-ignored files reach rsync; 2 ignored files skipped"
+    else
+        bad "files: only tracked and untracked-not-ignored files reach rsync; 2 ignored files skipped" \
+            "rsync got: $(tr '\n' ' ' <"$work/files-got")"
+    fi
+    untouched "files: only tracked and untracked-not-ignored files reach rsync"
+    rm -rf -- "$fl_repo"
+fi
+
+# A4: the installed gate takes its controls from fixed paths, never from the caller's environment,
+# and refuses a worktree with no git remote unless its absolute path is listed in the allow file.
+# These checks run the production script itself, with a fixed fake HOME and placeholder runner
+# settings; the environment overrides for deny, allow, visibility mode and dev root are unset.
+ra_prod="$ra_src"
+a4_home="$work/a4-home"
+a4_dev="$a4_home/.local/share/reach-around-dev"
+a4_user="$a4_home/.config/ra-remote"
+mkdir -p -- "$a4_dev" "$a4_user"
+: >"$a4_user/deny"
+chmod 0600 "$a4_user/deny"
+printf 'placeholder, not a key\n' >"$work/a4-runner-key"
+chmod 0600 "$work/a4-runner-key"
+a4_prod() {
+    env -u RA_REMOTE_DENY -u RA_REMOTE_ALLOW -u RA_REMOTE_PRIVATE_CHECK -u RA_DEV_ROOT \
+        HOME="$a4_home" RA_RUNNER_HOST=ra-selftest-unresolvable.invalid RA_RUNNER_USER=ra-selftest-stub \
+        RA_RUNNER_KEY="$work/a4-runner-key" "$@"
+}
+
+# Guard: the production script must not read the four environment controls. The positive
+# case is the real file; the negative case is a mutant that reads one, and the guard must catch it.
+a4_env_free() { ! grep -Eq '[$][{]RA_(REMOTE_DENY|REMOTE_ALLOW|REMOTE_PRIVATE_CHECK|DEV_ROOT)([:}])' "$1"; }
+printf 'DENY_FILE="${RA_REMOTE_DENY:-/tmp/x}"\n' >"$work/a4-mutant"
+if a4_env_free "$ra_prod" && ! a4_env_free "$work/a4-mutant"; then
+    ok "fixed paths: production script reads no environment control (guard catches a mutant)"
+else
+    bad "fixed paths: production script reads no environment control (guard catches a mutant)" \
+        "the production script reads an environment control, or the guard misses the mutant"
+fi
+
+# The deny path comes from the fixed location, not from RA_REMOTE_DENY.
+out="$(a4_prod RA_REMOTE_DENY="$work/deny-x" "$ra_prod" --check-deny 2>&1)"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq 'deny file OK' <<<"$out" && ! grep -Fq 'deny-x' <<<"$out"; then
+    ok "fixed paths: RA_REMOTE_DENY is ignored"
+else
+    bad "fixed paths: RA_REMOTE_DENY is ignored" "exit $rc, or the environment path was used"
+fi
+
+# The per-user deny file is a fallback only while /etc/ra-remote/deny is absent, and it warns.
+out="$(a4_prod "$ra_prod" --check-deny 2>&1)"
+rc=$?
+if [ -e /etc/ra-remote/deny ]; then
+    want='deny file OK: /etc/ra-remote/deny'
+else
+    want="warning: /etc/ra-remote/deny is absent; using the per-user file $a4_user/deny"
+fi
+if [ "$rc" -eq 0 ] && grep -Fq "$want" <<<"$out"; then
+    ok "fixed paths: per-user deny file is a warned fallback only when the system file is absent"
+else
+    bad "fixed paths: per-user deny file is a warned fallback only when the system file is absent" \
+        "exit $rc, wanted: $want"
+fi
+
+# A worktree with no git remote is refused unless its absolute path is in the allow file.
+a4_wt="$(realpath -e -- "$a4_dev")/ra-selftest-a4-$sid"
+mkdir -p -- "$a4_wt"
+git -C "$a4_wt" init -q
+printf 'x\n' >"$a4_wt/a.txt"
+git -C "$a4_wt" add a.txt
+git -C "$a4_wt" -c user.name=selftest -c user.email=selftest@invalid commit -qm init
+a4_prod "$ra_prod" --plan "$a4_wt" -- true >/dev/null 2>"$work/a4-norem"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'no git remote' "$work/a4-norem"; then
+    ok "no remote: worktree not listed by absolute path is refused"
+else
+    bad "no remote: worktree not listed by absolute path is refused" "exit $rc, wanted 2 with 'no git remote'"
+fi
+
+# Listing its absolute path in the allow file lets it through.
+printf '%s\n' "$a4_wt" >"$a4_user/allow-private"
+chmod 0600 "$a4_user/allow-private"
+a4_prod "$ra_prod" --plan "$a4_wt" -- true >/dev/null 2>"$work/a4-listed"
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    ok "no remote: worktree listed by absolute path in the allow file passes"
+else
+    bad "no remote: worktree listed by absolute path in the allow file passes" "exit $rc, wanted 0"
+fi
+
+# A different absolute path in the allow file does not grant this worktree.
+printf '%s\n' "$a4_dev/ra-selftest-other-$sid" >"$a4_user/allow-private"
+chmod 0600 "$a4_user/allow-private"
+a4_prod "$ra_prod" --plan "$a4_wt" -- true >/dev/null 2>"$work/a4-other"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'no git remote' "$work/a4-other"; then
+    ok "no remote: a different path in the allow file does not grant access"
+else
+    bad "no remote: a different path in the allow file does not grant access" "exit $rc, wanted 2 with 'no git remote'"
+fi
+rm -f -- "$a4_user/allow-private"
+
+# Dev roots are fixed: ~/.local/share/reach-around-dev and ~/.local/share/safo-dev/agents. A
+# worktree must lie strictly below one of them; RA_DEV_ROOT is ignored. Run with the fake HOME.
+a4_agents="$a4_home/.local/share/safo-dev/agents"
+mkdir -p -- "$a4_agents" "$a4_home/elsewhere"
+a4_mkwt() {
+    mkdir -p -- "$1"
+    git -C "$1" init -q
+    printf 'x\n' >"$1/a.txt"
+    git -C "$1" add a.txt
+    git -C "$1" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture
+    git -C "$1" remote add origin https://github.com/example-owner/example-repo.git
+}
+a4_mkwt "$a4_agents/wt-agents"
+a4_mkwt "$a4_dev/wt-reach"
+a4_mkwt "$a4_home/elsewhere/wt-out"
+ln -s -- "$a4_home/elsewhere" "$a4_agents/escape"
+a4_plan() { a4_prod "$ra_prod" --plan "$1" -- true >/dev/null 2>"$work/e-root"; }
+a4_plan "$a4_agents/wt-agents"
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "dev roots: a worktree under ~/.local/share/safo-dev/agents passes"; else bad "dev roots: a worktree under ~/.local/share/safo-dev/agents passes" "exit $rc: $(head -n 1 "$work/e-root")"; fi
+a4_plan "$a4_dev/wt-reach"
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "dev roots: a worktree under ~/.local/share/reach-around-dev passes"; else bad "dev roots: a worktree under ~/.local/share/reach-around-dev passes" "exit $rc: $(head -n 1 "$work/e-root")"; fi
+for case_name in "outside both roots:$a4_home/elsewhere/wt-out" \
+    "a .. path that leaves both roots:$a4_agents/../../../../elsewhere/wt-out" \
+    "a symlink that escapes both roots:$a4_agents/escape/wt-out" \
+    "the agents root itself:$a4_agents" \
+    "the reach-around root itself:$a4_dev"; do
+    label="${case_name%%:*}"
+    target="${case_name#*:}"
+    a4_plan "$target"
+    rc=$?
+    if [ "$rc" -eq 2 ] && grep -Fq 'dev folder' "$work/e-root"; then
+        ok "dev roots: $label is refused"
+    else
+        bad "dev roots: $label is refused" "exit $rc, wanted 2 with 'dev folder'"
+    fi
+done
+a4_prod RA_DEV_ROOT="$a4_home/elsewhere" "$ra_prod" --plan "$a4_home/elsewhere/wt-out" -- true >/dev/null 2>"$work/e-env"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'dev folder' "$work/e-env"; then
+    ok "dev roots: RA_DEV_ROOT is ignored (a worktree outside the fixed roots is still refused)"
+else
+    bad "dev roots: RA_DEV_ROOT is ignored (a worktree outside the fixed roots is still refused)" "exit $rc, wanted 2"
+fi
+
+# Index-driven staging. The exclude names apply to listed paths too; an index entry whose parent
+# is a symlink is dropped and its outside target never sent; and a repository's own core.fsmonitor
+# helper never runs during the listing.
+fx="$DEV_ROOT/ra-selftest-filter-$sid"
+mkdir -m 0700 -- "$fx"
+printf '%s\n' "$fx" >>"$work/allow-fixtures"
+git -C "$fx" init -q
+mkdir -p -- "$fx/credentials" "$fx/.aws" "$fx/real" "$fx/pivot"
+printf 'keep\n' >"$fx/keep.txt"
+printf 'CANARY_NOT_A_SECRET\n' >"$fx/credentials/x"
+printf 'CANARY_NOT_A_SECRET\n' >"$fx/.aws/config"
+printf 'real\n' >"$fx/real/f.txt"
+printf 'tracked under pivot\n' >"$fx/pivot/x.txt"
+git -C "$fx" add -A
+git -C "$fx" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture
+mkdir -p -- "$outside/planted"
+printf 'OUTSIDE CANARY\n' >"$outside/planted/x.txt"
+mv -- "$fx/pivot" "$work/pivot-away"
+ln -s -- "$outside/planted" "$fx/pivot"
+: >"$work/rsync-files.log"
+R --plan "$fx" -- true >/dev/null 2>"$work/e-filter"
+sort -u "$work/rsync-files.log" >"$work/filter-got"
+printf '%s\n' keep.txt real/f.txt | sort >"$work/filter-expected"
+if cmp -s "$work/filter-expected" "$work/filter-got"; then
+    ok "index: credentials/ and .aws/ are excluded, and an entry under a symlinked parent is never sent"
+else
+    bad "index: credentials/ and .aws/ are excluded, and an entry under a symlinked parent is never sent" \
+        "rsync got: $(tr '\n' ' ' <"$work/filter-got")"
+fi
+untouched "index: credentials/ and .aws/ are excluded, and an entry under a symlinked parent is never sent"
+
+# A repository's own core.fsmonitor helper must not run during the listing.
+fm="$DEV_ROOT/ra-selftest-fsmon-$sid"
+mkdir -m 0700 -- "$fm"
+printf '%s\n' "$fm" >>"$work/allow-fixtures"
+git -C "$fm" init -q
+printf 'x\n' >"$fm/a.txt"
+git -C "$fm" add a.txt
+git -C "$fm" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture
+printf '#!/bin/sh\n: >"%s"\n' "$work/fsm-ran" >"$work/fsm.sh"
+chmod 0700 "$work/fsm.sh"
+git -C "$fm" config core.fsmonitor "$work/fsm.sh"
+printf 'untracked\n' >"$fm/u.txt"
+R --plan "$fm" -- true >/dev/null 2>&1
+if [ ! -e "$work/fsm-ran" ]; then
+    ok "git config: a repository core.fsmonitor helper does not run during the listing"
+else
+    bad "git config: a repository core.fsmonitor helper does not run during the listing" "the helper ran"
+fi
+untouched "git config: a repository core.fsmonitor helper does not run during the listing"
+rm -rf --one-file-system -- "$fx" "$fm"
+
+# Owner excludes (RA_EXTRA_EXCLUDES) apply to listed paths too: a directory name, a file glob and
+# an anchored path each keep a matching file out of the staged list; an unanchored name such as
+# a nested copy of the anchored path is still sent.
+ex="$DEV_ROOT/ra-selftest-extra-$sid"
+mkdir -m 0700 -- "$ex"
+printf '%s\n' "$ex" >>"$work/allow-fixtures"
+git -C "$ex" init -q
+mkdir -p -- "$ex/ownerdir" "$ex/anchored" "$ex/other/anchored"
+printf 'keep\n' >"$ex/keep.txt"
+printf 'in owner dir\n' >"$ex/ownerdir/a.txt"
+printf 'glob match\n' >"$ex/notes.owner"
+printf 'anchored\n' >"$ex/anchored/only.txt"
+printf 'nested copy\n' >"$ex/other/anchored/only.txt"
+git -C "$ex" add -A
+git -C "$ex" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture
+printf '# owner patterns\nownerdir/\n*.owner\n\n/anchored/only.txt\n' >"$work/extra-excludes"
+: >"$work/rsync-files.log"
+RA_EXTRA_EXCLUDES="$work/extra-excludes" R --plan "$ex" -- true >/dev/null 2>"$work/e-extra"
+sort -u "$work/rsync-files.log" >"$work/extra-got"
+printf '%s\n' keep.txt other/anchored/only.txt | sort >"$work/extra-expected"
+if cmp -s "$work/extra-expected" "$work/extra-got"; then
+    ok "owner excludes: a directory name, a file glob and an anchored path keep listed files out of staging"
+else
+    bad "owner excludes: a directory name, a file glob and an anchored path keep listed files out of staging" \
+        "rsync got: $(tr '\n' ' ' <"$work/extra-got")"
+fi
+untouched "owner excludes: a directory name, a file glob and an anchored path keep listed files out of staging"
+rm -rf --one-file-system -- "$ex"
+
+# The privacy gate reads the user's effective git config: a global url rewrite that changes a
+# remote is refused. (Only the listing calls ignore global and system config.)
+a5_home="$work/a5-home"
+mkdir -p -- "$a5_home/.local/share/reach-around-dev" "$a5_home/.config/ra-remote"
+a5_dev="$(realpath -e -- "$a5_home/.local/share/reach-around-dev")"
+: >"$a5_home/.config/ra-remote/deny"
+chmod 0600 "$a5_home/.config/ra-remote/deny"
+printf '[url "https://example.invalid/"]\n\tinsteadOf = https://github.com/\n' >"$a5_home/.gitconfig"
+a5_wt="$a5_dev/ra-selftest-rewrite-$sid"
+mkdir -p -- "$a5_wt"
+git -C "$a5_wt" init -q
+printf 'x\n' >"$a5_wt/a.txt"
+git -C "$a5_wt" add a.txt
+git -C "$a5_wt" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture
+git -C "$a5_wt" remote add origin https://github.com/example-owner/example-repo.git
+env -u RA_REMOTE_DENY -u RA_REMOTE_ALLOW -u RA_REMOTE_PRIVATE_CHECK -u RA_DEV_ROOT \
+    HOME="$a5_home" RA_RUNNER_HOST=ra-selftest-unresolvable.invalid RA_RUNNER_USER=ra-selftest-stub \
+    RA_RUNNER_KEY="$work/a4-runner-key" "$ra_prod" --plan "$a5_wt" -- true >/dev/null 2>"$work/e-rewrite"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'URL rewrite key' "$work/e-rewrite"; then
+    ok "git config: a global insteadOf that rewrites the remote is seen and refused by the gate"
+else
+    bad "git config: a global insteadOf that rewrites the remote is seen and refused by the gate" \
+        "exit $rc, wanted 2 with 'URL rewrite key'"
+fi
+untouched "git config: a global insteadOf that rewrites the remote is seen and refused by the gate"
+rm -rf --one-file-system -- "$a5_home"
+
+# The gate also reads system-scope config (/etc/gitconfig): a system url rewrite that changes the
+# remote is refused. The test seam points GIT_CONFIG_SYSTEM at a fake file; production is unchanged.
+printf '[url "https://example.invalid/"]\n\tinsteadOf = https://github.com/\n' >"$work/gitconfig-system"
+sx="$DEV_ROOT/ra-selftest-system-$sid"
+mkdir -m 0700 -- "$sx"
+printf '%s\n' "$sx" >>"$work/allow-fixtures"
+git -C "$sx" init -q
+printf 'x\n' >"$sx/a.txt"
+git -C "$sx" add a.txt
+git -C "$sx" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture
+git -C "$sx" remote add origin https://github.com/example-owner/example-repo.git
+RA_TEST_GIT_SYSTEM="$work/gitconfig-system" R --plan "$sx" -- true >/dev/null 2>"$work/e-sys"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'URL rewrite key' "$work/e-sys"; then
+    ok "git config: a system-scope insteadOf that rewrites the remote is seen and refused by the gate"
+else
+    bad "git config: a system-scope insteadOf that rewrites the remote is seen and refused by the gate" \
+        "exit $rc, wanted 2 with 'URL rewrite key'"
+fi
+untouched "git config: a system-scope insteadOf that rewrites the remote is seen and refused by the gate"
+
+# Run-start notice: a worktree written during a run can change file contents between selection and
+# transfer. The run says so (a named limit, see the header), and a clean plan prints the notice.
+R --plan "$sx" -- true >/dev/null 2>"$work/e-notice"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq 'worktree must not be written during the run' "$work/e-notice"; then
+    ok "run start: the named limit (worktree must not be written during the run) is printed"
+else
+    bad "run start: the named limit (worktree must not be written during the run) is printed" "exit $rc, notice missing"
+fi
+untouched "run start: the named limit (worktree must not be written during the run) is printed"
+rm -rf --one-file-system -- "$sx"
+
+# rsync decides the owner rules, as it does for the transfer. A non-leading slash pattern matches at
+# any depth, a leading slash anchors, a "- " line excludes, and a rule rsync rejects refuses the run.
+ex2="$DEV_ROOT/ra-selftest-rules-$sid"
+mkdir -m 0700 -- "$ex2"
+printf '%s\n' "$ex2" >>"$work/allow-fixtures"
+git -C "$ex2" init -q
+mkdir -p -- "$ex2/nest/inner" "$ex2/deep/nest/inner" "$ex2/sub" "$ex2/credentials" "$ex2/.aws"
+printf 'keep\n' >"$ex2/keep.txt"
+printf 'nest\n' >"$ex2/nest/inner/f.txt"
+printf 'deep\n' >"$ex2/deep/nest/inner/f.txt"
+printf 'top\n' >"$ex2/top.txt"
+printf 'sub top\n' >"$ex2/sub/top.txt"
+printf 'dash\n' >"$ex2/dashed.txt"
+printf 'CANARY_NOT_A_SECRET\n' >"$ex2/credentials/x"
+printf 'CANARY_NOT_A_SECRET\n' >"$ex2/.aws/config"
+git -C "$ex2" add -A
+git -C "$ex2" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture
+printf '%s\n' 'nest/inner/f.txt' '/top.txt' '- dashed.txt' >"$work/rules-owner"
+: >"$work/rsync-files.log"
+RA_EXTRA_EXCLUDES="$work/rules-owner" R --plan "$ex2" -- true >/dev/null 2>"$work/e-rules"
+sort -u "$work/rsync-files.log" >"$work/rules-got"
+printf '%s\n' keep.txt sub/top.txt | sort >"$work/rules-expected"
+if cmp -s "$work/rules-expected" "$work/rules-got"; then
+    ok "rules: rsync's selection applies the owner rules (any-depth slash, anchored, '- ' line) and the built-in names"
+else
+    bad "rules: rsync's selection applies the owner rules (any-depth slash, anchored, '- ' line) and the built-in names" \
+        "rsync got: $(tr '\n' ' ' <"$work/rules-got")"
+fi
+untouched "rules: rsync's selection applies the owner rules (any-depth slash, anchored, '- ' line) and the built-in names"
+
+printf '%s\n' '- ' >"$work/rules-bad"
+: >"$work/rsync-files.log"
+RA_EXTRA_EXCLUDES="$work/rules-bad" R --plan "$ex2" -- true >/dev/null 2>"$work/e-badrule"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'rsync rejected the exclude rules' "$work/e-badrule" && [ ! -s "$work/rsync-files.log" ]; then
+    ok "rules: an owner rule that rsync rejects refuses the run and sends nothing"
+else
+    bad "rules: an owner rule that rsync rejects refuses the run and sends nothing" "exit $rc, refusal missing, or a list was sent"
+fi
+untouched "rules: an owner rule that rsync rejects refuses the run and sends nothing"
+rm -rf --one-file-system -- "$ex2"
+
+# A directory merely named like .gitignore is ordinary source.
+mkdir -p "$repo/names/.gitignore"
+printf 'ordinary source\n' >"$repo/names/.gitignore/file"
+R --plan "$repo" -- true >/dev/null 2>"$work/e-gitignore-name"
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    ok "privacy gate: a nested directory named .gitignore is accepted"
+else
+    bad "privacy gate: a nested directory named .gitignore is accepted" "exit $rc"
+fi
+untouched "a nested directory named .gitignore is accepted"
+rm -rf --one-file-system -- "$repo/names"
+
+# Every nested .git entry is refused, whether it is a file or directory.
+for nested_kind in file directory; do
+    mkdir -p "$repo/nested-$nested_kind"
+    if [ "$nested_kind" = file ]; then
+        printf 'gitdir: nowhere\n' >"$repo/nested-$nested_kind/.git"
+    else
+        mkdir "$repo/nested-$nested_kind/.git"
+    fi
+    R --plan "$repo" -- true >/dev/null 2>"$work/e-nested-$nested_kind"
+    rc=$?
+    if [ "$rc" -eq 2 ] &&
+        grep -Fq "found 1 nested .git entry or entries; first: nested-$nested_kind/.git" \
+            "$work/e-nested-$nested_kind"; then
+        ok "privacy gate: nested .git $nested_kind is refused"
+    else
+        bad "privacy gate: nested .git $nested_kind is refused" "exit $rc or message missing"
+    fi
+    untouched "nested .git $nested_kind is refused"
+    rm -rf --one-file-system -- "$repo/nested-$nested_kind"
+done
+
+# The rsync seam creates a hard link after the first scan and before staging.
+race_source="$DEV_ROOT/ra-selftest-race-source-$sid"
+race_target="$repo/raced-hardlink"
+race_state="$work/race-state"
+printf 'race canary\n' >"$race_source"
+printf '%s\n' "$race_source" >"$work/hardlink-source"
+printf '%s\n' "$race_target" >"$work/hardlink-target"
+RA_REMOTE_STATE="$race_state" \
+    R "$repo" -- true >/dev/null 2>"$work/e-hardlink-race"
+rc=$?
+rm -f -- "$work/hardlink-source" "$work/hardlink-target"
+if [ "$rc" -eq 2 ] &&
+    grep -Fq 'source file inodes or hard-link counts changed while the tree was staged' \
+        "$work/e-hardlink-race" &&
+    [ -d "$race_state/stage" ] &&
+    [ -z "$(find "$race_state/stage" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+    ok "privacy gate: hard link created during staging is refused and stage is removed"
+else
+    bad "privacy gate: hard link created during staging is refused and stage is removed" \
+        "exit $rc, refusal missing, or stage remains"
+fi
+untouched "hard link created during staging is refused and stage is removed"
+rm -f -- "$race_target" "$race_source"
+
+if [ ! -s "$rsync_log" ]; then
+    ok "privacy gate: rsync is never asked to preserve hard links"
+else
+    bad "privacy gate: rsync is never asked to preserve hard links" \
+        "a hard-link-preserving option was observed"
+fi
+untouched "rsync is never asked to preserve hard links"
+
+rm -rf --one-file-system -- "$lw"
+git -C "$lw_src" worktree prune
+
+# 8. cleanup: every job directory this run made is gone on the runner
+if [ "$only" = all ]; then
+    if [ "${#jobs_seen[@]}" -eq 0 ]; then
+        bad "cleanup" "no job ids were captured"
+    else
+        left=0
+        for j in "${jobs_seen[@]}"; do
+            st="$(R --job-exists "$j" 2>/dev/null || echo unknown)"
+            [ "$st" = "gone" ] || {
+                left=$((left + 1))
+                echo "      job $j is $st"
+            }
+        done
+        if [ "$left" -eq 0 ]; then ok "all ${#jobs_seen[@]} job directories removed"; else bad "cleanup" "$left job dir(s) remain"; fi
+    fi
+fi
+
+echo
+echo "selftest: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]

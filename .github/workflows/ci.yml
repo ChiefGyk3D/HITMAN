@@ -1,0 +1,50 @@
+# CI for bladerunner. The jobs live in ChiefGyk3D/git-your-ship-together; this file says only what is
+# specific to this repository.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 6 * * 1'   # weekly, so new advisories surface between commits
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  shell:
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/bash-ci.yml@0e0cef39590d96f7c10217b969ab413e88d72024 # v1.39.0
+    permissions:
+      contents: read
+    with:
+      paths: "client"
+      egress-policy: block
+
+  security:
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/security.yml@0e0cef39590d96f7c10217b969ab413e88d72024 # v1.39.0
+    permissions:
+      contents: read
+      security-events: write
+      pull-requests: write
+      id-token: write
+    with:
+      advanced-security: "false"        # private repository on a personal account: no code scanning
+      gitleaks-upload-sarif: false      # code scanning is unavailable, so the SARIF upload would fail
+      codeql-languages: actions
+      pip-audit-requirements: ""        # no Python dependencies
+      egress-policy: block
+
+  gate:
+    name: CI green
+    if: always()
+    needs: [shell, security]
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/ci-gate.yml@0e0cef39590d96f7c10217b969ab413e88d72024 # v1.39.0
+    permissions: {}
+    with:
+      needs-json: '{"shell": "${{ needs.shell.result }}", "security": "${{ needs.security.result }}"}'
