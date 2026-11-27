@@ -6,7 +6,8 @@
 #
 #   ra-remote [--timeout SECS] [--cpus N] [--memory Ng] [--visual]
 #             [--py 3.11|3.12|3.13] [--no-deps] [--fetch RELPATH]...
-#             [--fetch-to DIR] [--plan] WORKTREE -- COMMAND [ARG...]
+#             [--fetch-to DIR] [--with-uncommitted] [--snapshot-only] [--plan]
+#             WORKTREE -- COMMAND [ARG...]
 #
 #   ra-remote --timeout 3600 --cpus 8 --memory 32g ~/.local/share/reach-around-dev/agents/NNN-main \
 #       -- scripts/gate.sh
@@ -38,10 +39,29 @@
 #                    repository's own Git metadata. Such a process can already
 #                    read the submitted files. The owner accepts this limit.
 #
-# Named limit (not yet closed): the worktree must not be written during a run. Selection and
-# transfer read the live worktree at different times, and a concurrent writer can change file
-# contents between selection and transfer; the device, inode and link-count check does not see an
-# in-place rewrite. The real fix (stage from an immutable snapshot) is tracked as a design issue.
+# Staging: by default only committed content is sent. HEAD's tree is listed by object id; every
+# entry must be a regular file (mode 100644 or 100755), and each blob's bytes are written into a
+# private 0700 snapshot under the state directory by this script (git archive is not used, since it
+# applies export-subst and export-ignore attributes). Symlinks, submodules and paths with control
+# characters or ".." refuse the run. The live worktree is not read for that content.
+# --with-uncommitted adds the dirty and untracked files that pass the same rules. Selection opens
+# each candidate through a directory-descriptor walk and records its device, inode, size, mtime,
+# link count and sha256; staging reopens it, requires the same identity and hash, copies from that
+# descriptor, and refuses if identity changes while it is copied.
+# The staged tree also carries a manifest (sha256 of every staged file) under the reserved name
+# .ra-remote-manifest; a repository file with that name refuses the run. The client hashes the
+# staged tree against the manifest after writing it and again immediately before the upload, and
+# refuses on any changed, extra or missing path. The runner does not verify the manifest: that
+# needs a runner-side change, which is out of scope here.
+# The state directory and its ancestors are checked by name (no symbolic link, no group or world
+# write bit, owned by you under HOME), then held as a descriptor; snapshot and stage directories are
+# re-identified before each use.
+# --snapshot-only stages locally, prints the manifest and makes no connection.
+# Guarantee wording, exactly what the checks prove: the bytes sent for committed content are the
+# bytes of the committed blobs, and the bytes sent for uncommitted content are the bytes that were
+# selected and hashed, if they are unchanged when staged. Outside the proof: a same-user writer to
+# the snapshot or stage directories during a run, a same-user writer to Git metadata (refs, objects,
+# config), and the runner's own handling of what it receives.
 #
 # Control files are fixed, not environment-selectable: the deny file is
 # /etc/ra-remote/deny and the allow file is /etc/ra-remote/allow. Only while a system
@@ -186,9 +206,40 @@ for dr_path in "$HOME/.local/share/reach-around-dev" "$HOME/.local/share/safo-de
     fi
 done
 [ "${#DEV_ROOTS[@]}" -gt 0 ] || die "no dev folder exists (expected ~/.local/share/reach-around-dev or ~/.local/share/safo-dev/agents)"
-STATE="${RA_REMOTE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/ra-remote}"
+# ---- state chain ---------------------------------------------------------
+# The state directory and every ancestor are checked by lstat, by name, before anything is written
+# under them: no ancestor may be a symbolic link or be group- or world-writable; the state
+# directory and each ancestor under HOME must be owned by you. After the check the state directory
+# is opened once and every later state path goes through that descriptor (/proc/PID/fd/N), so a
+# later pathname swap of the state directory itself does not redirect the run.
+state_chain_check() {
+    local p="$1" owner mode
+    case "$p" in /*) ;; *) die "refused: the state directory must be an absolute path" ;; esac
+    while :; do
+        if [ -e "$p" ] || [ -L "$p" ]; then
+            [ ! -L "$p" ] || die "refused: a state directory ancestor is a symbolic link"
+            [ -d "$p" ] || die "refused: a state directory ancestor is not a directory"
+            read -r owner mode < <(stat -c '%u %a' -- "$p")
+            (((8#$mode & 022) == 0)) || die "refused: a state directory ancestor is group- or world-writable"
+            if [ "$p" = "$HOME" ] || [[ $p == "$HOME"/* ]] || [ "$p" = "$STATE_IN" ]; then
+                [ "$owner" = "$EUID" ] || die "refused: a state directory ancestor under HOME is not owned by you"
+            fi
+        fi
+        [ "$p" != / ] || break
+        p="${p%/*}"
+        [ -n "$p" ] || p=/
+    done
+}
+STATE_IN="${RA_REMOTE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/ra-remote}"
+state_chain_check "$STATE_IN"
+mkdir -p -- "$STATE_IN"
+state_chain_check "$STATE_IN"
+exec {STATE_FD}<"$STATE_IN" || die "state directory missing"
+# The descriptor must be the directory the chain check named (same device and inode).
+[ "$(stat -Lc '%d:%i' -- "/proc/$$/fd/$STATE_FD")" = "$(stat -c '%d:%i' -- "$STATE_IN")" ] ||
+    die "refused: the state directory was replaced while it was opened"
+STATE="/proc/$$/fd/$STATE_FD"
 mkdir -p -- "$STATE/stage" "$STATE/logs" "$STATE/results"
-STATE="$(realpath -e -- "$STATE")" || die "state directory missing"
 
 SSH=(ssh -i "$RA_RUNNER_KEY" -o IdentitiesOnly=yes -o BatchMode=yes
     -o "User=$RA_RUNNER_USER" -o ConnectTimeout=10
@@ -395,7 +446,7 @@ git_at() {
     shift 2
     # Repository reads: the effective config is kept, so the privacy gate sees global and system
     # url rewrites. The repository's own helpers do not run (fsmonitor, hooks).
-    git -C "$worktree_path" --git-dir="$git_dir_path" --work-tree="$worktree_path" \
+    git --no-replace-objects -C "$worktree_path" --git-dir="$git_dir_path" --work-tree="$worktree_path" \
         -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"
 }
 
@@ -406,7 +457,7 @@ git_list() {
     local worktree_path="$1" git_dir_path="$2"
     shift 2
     GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
-        git -C "$worktree_path" --git-dir="$git_dir_path" --work-tree="$worktree_path" \
+        git --no-replace-objects -C "$worktree_path" --git-dir="$git_dir_path" --work-tree="$worktree_path" \
         -c core.fsmonitor=false -c core.untrackedCache=false \
         -c core.excludesFile=/dev/null -c core.hooksPath=/dev/null "$@"
 }
@@ -555,6 +606,7 @@ esac
 
 # ---- options -------------------------------------------------------------
 secs=3600 cpus=8 mem=32g visual=0 py=3.13 deps=1 plan=0 fetch_to=""
+with_uncommitted=0 snapshot_only=0
 fetch=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -589,6 +641,14 @@ while [ $# -gt 0 ]; do
         --fetch-to)
             fetch_to="${2:?}"
             shift 2
+            ;;
+        --with-uncommitted)
+            with_uncommitted=1
+            shift
+            ;;
+        --snapshot-only)
+            snapshot_only=1
+            shift
             ;;
         --plan)
             plan=1
@@ -755,14 +815,13 @@ cmd_text="set -o pipefail"$'\n'"$(printf '%q ' "$@")"$'\n'
 cmd_b64="$(printf '%s' "$cmd_text" | base64 -w0)"
 [ "${#cmd_b64}" -le 5000 ] || die "command is too long"
 
-echo "ra-remote: notice: worktree must not be written during the run; a concurrent writer can change file contents between selection and transfer (named limit, see the header)" >&2
-
 # drop_list_files: remove every list and probe this run wrote, by exact name.
 drop_list_files() {
     [ -n "${id:-}" ] || return 0
     rm -f -- "$STATE/stage/$id.raw" "$STATE/stage/$id.safe" "$STATE/stage/$id.report" \
         "$STATE/stage/$id.report.err" "$STATE/stage/$id.selected" "$STATE/stage/$id.files"
-    rm -rf --one-file-system -- "$STATE/stage/$id.probe"
+    rm -rf --one-file-system -- "$STATE/stage/$id.probe" "$STATE/stage/$id.placeholder" "$STATE/stage/$id.placeholder.probe"
+    rm -f -- "$STATE/stage/$id.tree" "$STATE/stage/$id.dirty" "$STATE/stage/$id.manifest" "$STATE/stage/$id.verify"
     return 0
 }
 
@@ -859,7 +918,7 @@ if [ "$plan" -eq 1 ]; then
     echo "  limits      : cpus=$cpus memory=$mem timeout=${secs}s python=$py deps=$deps visual=$visual"
     echo "  command     : $*"
     echo "  fetch       : ${fetch[*]:-none}"
-    echo "  files sent  :"
+    echo "  files sent  : (names from the live worktree; a real run sends the committed snapshot unless --with-uncommitted)"
     rsync -a --no-H --dry-run --safe-links --no-specials --no-devices --no-implied-dirs --from0 --files-from="$send_list" --ignore-missing-args --out-format='%n' "${excludes[@]}" "$wt/" "$STATE/stage/" | wc -l
     drop_list_files
     exit 0
@@ -872,6 +931,9 @@ cleanup() {
     trap - EXIT
     if [ -n "${stage:-}" ] && [ -d "$stage" ] && [ "$(dirname -- "$stage")" = "$STATE/stage" ]; then
         rm -rf --one-file-system -- "$stage"
+    fi
+    if [ -n "${snap:-}" ] && [ -d "$snap" ] && [ "$(dirname -- "$snap")" = "${snap_root:-}" ]; then
+        rm -rf --one-file-system -- "$snap"
     fi
     drop_list_files
     if [ "$cleaned" -eq 0 ] && [ "${job_started:-0}" -eq 1 ]; then
@@ -892,8 +954,434 @@ trap cleanup EXIT
 job_started=0
 
 # ---- stage and send ------------------------------------------------------
+# The source is never the live worktree. Committed content is read from HEAD's tree object by
+# object id and written into a private snapshot by this script. git archive is not used: it applies
+# attributes (export-subst expands placeholders from commit metadata and notes, export-ignore drops
+# paths), so its bytes need not equal the committed blobs. Every tree entry must be a regular file
+# (mode 100644 or 100755); a symlink, a submodule or any other object type refuses the run.
+RESERVED_MANIFEST=".ra-remote-manifest"
+# Size cap for the staged tree, in bytes (2 GiB). It is checked from each blob header before the blob
+# is written, and from the selected sizes before any uncommitted file is read. The selftest seam sets
+# a smaller cap in a patched copy only.
+size_cap=2147483648
+placeholder_dir="$STATE/stage/$id.placeholder"
+# child_identity PATH: the device and inode of a real directory, checked by lstat.
+child_identity() {
+    [ ! -L "$1" ] && [ -d "$1" ] || return 1
+    stat -c '%d:%i' -- "$1"
+}
+# verify_child PATH IDENTITY WHAT: refuse unless PATH is still the directory that was created.
+verify_child() {
+    [ "$(child_identity "$1" 2>/dev/null || true)" = "$2" ] ||
+        die "refused: the $3 directory was replaced during the run; nothing is sent"
+}
+snap_root="$STATE/snapshot"
+mkdir -p -- "$snap_root"
+[ -d "$snap_root" ] && [ ! -L "$snap_root" ] && [ "$(stat -c '%u %a' -- "$snap_root")" = "$(id -u) 700" ] ||
+    die "refused: the snapshot directory must be a real directory owned by you with mode 0700: $snap_root"
+mkdir -m 0700 -- "$snap_root/$id" || die "refused: snapshot name already exists: $id"
+snap="$snap_root/$id"
+snap_id="$(child_identity "$snap")" || die "refused: the snapshot directory is not a plain directory"
+snap_tree="$snap/tree"
+mkdir -m 0700 -- "$snap_tree"
+tree_id="$(child_identity "$snap_tree")" || die "refused: the snapshot tree is not a plain directory"
+tree="$(git_at "$wt" "$git_dir" rev-parse --verify -q 'HEAD^{tree}')" ||
+    die "refused: nothing to stage, HEAD does not resolve (make a commit first)"
+tree_list="$STATE/stage/$id.tree"
+git_at "$wt" "$git_dir" ls-tree -r -z --full-tree "$tree" >"$tree_list" || die "refused: could not list the committed tree"
+# materialize_committed_tree: every entry is checked (path, object type, mode) and each blob is
+# written from its object id. Nothing is written for a refused entry; the run stops at the first.
+materialize_committed_tree() {
+    verify_child "$snap" "$snap_id" snapshot
+    verify_child "$snap_tree" "$tree_id" snapshot
+    materialized_bytes="$(
+        python3 -I - "$git_dir" "$wt" "$tree_list" "$snap_tree" "$RESERVED_MANIFEST" \
+            "$size_cap" "$placeholder_dir" "$placeholder_dir.probe" "${excludes[@]}" <<'PY'
+import os
+import shutil
+import subprocess
+import sys
+
+git_dir, wt, tree_file, out_root, reserved, cap_arg, placeholder, probe = (os.fsencode(a) for a in sys.argv[1:9])
+excludes = [os.fsencode(a) for a in sys.argv[9:]]
+cap = int(cap_arg)
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def refuse(msg):
+    sys.stderr.write("ra-remote: refused: " + msg + "\n")
+    sys.exit(1)
+
+
+def path_ok(rel):
+    if not rel or rel.startswith(b"/"):
+        return False
+    if any(c < 32 or c == 127 for c in rel):
+        return False
+    return all(p not in (b"", b".", b"..") for p in rel.split(b"/"))
+
+
+def open_dir_chain(root_fd, parts):
+    chain = [os.dup(root_fd)]
+    try:
+        for part in parts:
+            try:
+                nxt = os.open(part, DIR_FLAGS, dir_fd=chain[-1])
+            except FileNotFoundError:
+                os.mkdir(part, 0o700, dir_fd=chain[-1])
+                nxt = os.open(part, DIR_FLAGS, dir_fd=chain[-1])
+            chain.append(nxt)
+    except BaseException:
+        for fd in chain:
+            os.close(fd)
+        raise
+    return chain
+
+
+entries = []
+with open(tree_file, "rb") as f:
+    for rec in f.read().split(b"\0"):
+        if not rec:
+            continue
+        meta, sep, rel = rec.partition(b"\t")
+        fields = meta.split(b" ")
+        if not sep or len(fields) != 3:
+            refuse("the committed tree listing is malformed")
+        mode, kind, oid = fields
+        if kind != b"blob" or mode not in (b"100644", b"100755"):
+            refuse("the committed tree has an entry that is not a regular file (mode %s, type %s)"
+                   % (mode.decode(), kind.decode()))
+        if not path_ok(rel):
+            refuse("the committed tree has an unsafe path entry")
+        if rel == reserved:
+            refuse("a committed file uses the name reserved for the manifest")
+        entries.append((rel, mode, oid))
+
+# Selection, before any blob is read: a zero-byte placeholder for every committed path, then the
+# same rsync rules the stage copy uses decide which paths are sent. Excluded content is never expanded.
+os.mkdir(placeholder, 0o700)
+os.mkdir(probe, 0o700)
+root_fd = os.open(placeholder, DIR_FLAGS)
+try:
+    for rel, _mode, _oid in entries:
+        parts = rel.split(b"/")
+        chain = open_dir_chain(root_fd, parts[:-1])
+        try:
+            os.close(os.open(parts[-1], NEW_FILE, 0o600, dir_fd=chain[-1]))
+        finally:
+            for c in chain:
+                os.close(c)
+finally:
+    os.close(root_fd)
+cmd = [b"rsync", b"-a", b"--dry-run", b"-8", b"--no-H", b"--safe-links", b"--no-specials", b"--no-devices",
+       b"--no-implied-dirs"] + excludes + [b"--out-format=%n", placeholder + b"/", probe + b"/"]
+listed = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        timeout=300)
+if listed.returncode != 0:
+    refuse("rsync rejected the selection of the committed tree (exit %d)" % listed.returncode)
+allowed = set(line for line in listed.stdout.split(b"\n") if line)
+shutil.rmtree(placeholder)
+shutil.rmtree(probe)
+
+proc = subprocess.Popen([b"git", b"--git-dir=" + git_dir, b"--no-replace-objects", b"-c",
+                         b"core.hooksPath=/dev/null", b"cat-file", b"--batch"],
+                        cwd=wt, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+root_fd = os.open(out_root, DIR_FLAGS)
+written = 0
+try:
+    for rel, mode, oid in entries:
+        if rel not in allowed:
+            continue
+        parts = rel.split(b"/")
+        chain = open_dir_chain(root_fd, parts[:-1])
+        try:
+            fd = os.open(parts[-1], NEW_FILE, 0o600, dir_fd=chain[-1])
+            try:
+                proc.stdin.write(oid + b"\n")
+                proc.stdin.flush()
+                header = proc.stdout.readline().split()
+                if len(header) != 3 or header[0] != oid or header[1] != b"blob":
+                    refuse("git cat-file did not return a blob for a committed entry")
+                size = int(header[2])
+                # Checked from the header before the blob is written: the total is cumulative.
+                if written + size > cap:
+                    refuse("the committed tree would exceed the size cap before writing a blob (cap %d bytes); nothing is sent" % cap)
+                remaining = size
+                while remaining:
+                    chunk = proc.stdout.read(min(remaining, 1 << 20))
+                    if not chunk:
+                        refuse("git cat-file ended early")
+                    remaining -= len(chunk)
+                    view = memoryview(chunk)
+                    while view:
+                        view = view[os.write(fd, view):]
+                if proc.stdout.read(1) != b"\n":
+                    refuse("git cat-file output is malformed")
+                written += size
+                os.fchmod(fd, 0o755 if mode == b"100755" else 0o644)
+            finally:
+                os.close(fd)
+        finally:
+            for c in chain:
+                os.close(c)
+finally:
+    os.close(root_fd)
+    proc.stdin.close()
+    proc.stdout.close()
+    if proc.wait() != 0:
+        refuse("git cat-file exited with an error")
+sys.stdout.write("%d\n" % written)
+PY
+    )" || die "refused: could not materialize the committed tree; nothing is sent"
+}
+
 mkdir -m 0700 -- "$stage"
-rsync -a --no-H --safe-links --no-specials --no-devices --no-implied-dirs --from0 --files-from="$send_list" --ignore-missing-args "${excludes[@]}" "$wt/" "$stage/"
+stage_id="$(child_identity "$stage")" || die "refused: the stage directory is not a plain directory"
+materialize_committed_tree
+verify_child "$stage" "$stage_id" stage
+rsync -a --no-H --safe-links --no-specials --no-devices --no-implied-dirs "${excludes[@]}" "$snap_tree/" "$stage/"
+
+# --with-uncommitted: dirty, untracked and index-added files that pass the same rule set (the
+# names in send_list) are copied from one open descriptor each, by the helper below. Staged modes are
+# normalized (0755 when the file had an execute bit at selection, else 0644; setuid, setgid and sticky
+# are never kept). The manifest is sha256sum output and records content only, not modes.
+if [ "$with_uncommitted" -eq 1 ]; then
+    dirty_list="$STATE/stage/$id.dirty"
+    {
+        git_list "$wt" "$git_dir" ls-files -m -z
+        git_list "$wt" "$git_dir" ls-files -o --exclude-standard -z
+        git_list "$wt" "$git_dir" diff --cached --name-only -z HEAD
+    } >"$dirty_list" || die "could not list the uncommitted files with git"
+    python3 -I - "$wt" "$stage" "$dirty_list" "$send_list" "$materialized_bytes" "$size_cap" <<'PY' || die "refused: the uncommitted-file overlay failed; nothing is sent"
+import hashlib
+import os
+import stat
+import sys
+
+wt, stage, dirty_file, send_file = (os.fsencode(a) for a in sys.argv[1:5])
+committed_bytes = int(sys.argv[5])
+size_cap = int(sys.argv[6])
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def refuse(msg):
+    sys.stderr.write("ra-remote: refused: " + msg + "\n")
+    sys.exit(1)
+
+
+def read_names(path):
+    with open(path, "rb") as f:
+        return [n for n in f.read().split(b"\0") if n]
+
+
+def rel_ok(rel):
+    return not rel.startswith(b"/") and all(p not in (b"", b".", b"..") for p in rel.split(b"/"))
+
+
+def open_dirs(root_fd, parts, create):
+    """Walk parts from root_fd one component at a time, each relative to the previous directory
+    descriptor, never following a symlink. Returns the descriptor chain (root first); caller closes."""
+    chain = [os.dup(root_fd)]
+    try:
+        for part in parts:
+            try:
+                nxt = os.open(part, DIR_FLAGS, dir_fd=chain[-1])
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(part, 0o700, dir_fd=chain[-1])
+                nxt = os.open(part, DIR_FLAGS, dir_fd=chain[-1])
+            chain.append(nxt)
+    except BaseException:
+        for fd in chain:
+            os.close(fd)
+        raise
+    return chain
+
+
+def close_all(chain):
+    for fd in chain:
+        os.close(fd)
+
+
+def same_dir(a, b):
+    sa, sb = os.fstat(a), os.fstat(b)
+    return (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
+
+
+def live_absent(parts):
+    try:
+        chain = open_dirs(wt_fd, parts[:-1], False)
+    except FileNotFoundError:
+        return True
+    try:
+        try:
+            os.stat(parts[-1], dir_fd=chain[-1], follow_symlinks=False)
+            return False
+        except FileNotFoundError:
+            return True
+    finally:
+        close_all(chain)
+
+
+def copy_one(rel, parts, sel_ident, sel_sha, sel_exec, allowance):
+    live_chain = open_dirs(wt_fd, parts[:-1], False)
+    try:
+        leaf = os.open(parts[-1], FILE_FLAGS, dir_fd=live_chain[-1])
+        try:
+            before = os.fstat(leaf)
+            # Bound at selection: the object opened now must be the one whose bytes were hashed then.
+            if ident_rec_of(before) != sel_ident:
+                refuse("an uncommitted file changed after it was selected")
+            if ((before.st_mode & 0o111) != 0) != sel_exec:
+                refuse("an uncommitted file's execute bit changed after it was selected")
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_dev != root_dev:
+                refuse("an uncommitted file is not a single-link regular file on the worktree device")
+            digest = hashlib.sha256()
+            stage_chain = open_dirs(stage_fd, parts[:-1], True)
+            try:
+                parent = stage_chain[-1]
+                try:
+                    existing = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    existing = None
+                if existing is not None:
+                    if stat.S_ISDIR(existing.st_mode):
+                        refuse("a staged path is a directory")
+                    os.unlink(parts[-1], dir_fd=parent)
+                out = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              0o600, dir_fd=parent)
+                try:
+                    copied_bytes = 0
+                    while True:
+                        chunk = os.read(leaf, 1 << 20)
+                        if not chunk:
+                            break
+                        copied_bytes += len(chunk)
+                        if copied_bytes > allowance:
+                            refuse("an uncommitted file grew past the size cap while it was copied")
+                        digest.update(chunk)
+                        view = memoryview(chunk)
+                        while view:
+                            view = view[os.write(out, view):]
+                    # Normalized: 0755 if the file had any execute bit at selection, else 0644.
+                    # setuid, setgid and sticky are never set (the mode is set, not masked).
+                    os.fchmod(out, 0o755 if sel_exec else 0o644)
+                    os.fsync(out)
+                finally:
+                    os.close(out)
+                if digest.hexdigest() != sel_sha:
+                    refuse("an uncommitted file's content changed after it was selected")
+                if identity(os.fstat(leaf)) != identity(before):
+                    refuse("an uncommitted file changed while it was copied")
+            finally:
+                close_all(stage_chain)
+            # The parents must still be the directories that were walked: a swap during the copy refuses.
+            try:
+                again = open_dirs(wt_fd, parts[:-1], False)
+            except OSError:
+                refuse("a parent of an uncommitted file was replaced while it was copied")
+            try:
+                if len(again) != len(live_chain) or not all(same_dir(a, b) for a, b in zip(live_chain, again)):
+                    refuse("a parent of an uncommitted file was replaced while it was copied")
+            finally:
+                close_all(again)
+        finally:
+            os.close(leaf)
+    finally:
+        close_all(live_chain)
+
+
+def identity(s):
+    return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
+
+def ident_rec_of(s):
+    # Recorded at selection and compared at staging: device, inode, size, mtime and link count.
+    return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_nlink)
+
+
+def select_one(parts, budget):
+    """Selection: open the candidate through the descriptor walk, record its identity and the sha256
+    of its bytes. Staging must reopen the same object with that identity and hash it again."""
+    chain = open_dirs(wt_fd, parts[:-1], False)
+    try:
+        fd = os.open(parts[-1], FILE_FLAGS, dir_fd=chain[-1])
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_dev != root_dev:
+                refuse("an uncommitted file is not a single-link regular file on the worktree device")
+            if before.st_size > budget:
+                refuse("uncommitted files would exceed the size cap at selection (cap %d bytes); nothing is sent" % size_cap)
+            digest = hashlib.sha256()
+            while True:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    break
+                digest.update(chunk)
+            if identity(os.fstat(fd)) != identity(before):
+                refuse("an uncommitted file changed while it was selected")
+            return ident_rec_of(before), digest.hexdigest(), int((before.st_mode & 0o111) != 0)
+        finally:
+            os.close(fd)
+    finally:
+        close_all(chain)
+
+
+def main():
+    global wt_fd, stage_fd, root_dev
+    wt_fd = os.open(wt, DIR_FLAGS)
+    stage_fd = os.open(stage, DIR_FLAGS)
+    root_dev = os.fstat(wt_fd).st_dev
+    send_set = set(read_names(send_file))
+    names = read_names(dirty_file)
+    selected = {}
+    selected_total = 0
+    for rel in names:
+        if not rel_ok(rel):
+            refuse("an uncommitted path is unsafe")
+        if rel in send_set:
+            # The budget is what the cap leaves after the committed bytes and the files selected so far.
+            selected[rel] = select_one(rel.split(b"/"), size_cap - committed_bytes - selected_total)
+            selected_total += selected[rel][0][2]  # ident record: (dev, ino, size, mtime, nlink)
+    copied = removed = 0
+    for rel in names:
+        parts = rel.split(b"/")
+        if rel not in send_set:
+            # Deleted in the worktree: a committed copy must not stay staged.
+            if live_absent(parts):
+                try:
+                    schain = open_dirs(stage_fd, parts[:-1], False)
+                except FileNotFoundError:
+                    continue
+                try:
+                    try:
+                        st = os.stat(parts[-1], dir_fd=schain[-1], follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        refuse("a staged path is a directory")
+                    os.unlink(parts[-1], dir_fd=schain[-1])
+                    removed += 1
+                finally:
+                    close_all(schain)
+            continue
+        sel_ident, sel_sha, sel_exec = selected[rel]
+        # This file may grow to the cap less the committed bytes and every other selected file.
+        allowance = size_cap - committed_bytes - (selected_total - sel_ident[2])
+        copy_one(rel, parts, sel_ident, sel_sha, sel_exec, allowance)
+        copied += 1
+    sys.stderr.write("ra-remote: overlay: %d uncommitted file(s) copied, %d removed\n" % (copied, removed))
+
+
+try:
+    main()
+except OSError as e:
+    refuse("overlay I/O error: " + str(e))
+PY
+fi
 
 # This second source scan narrows the scan-to-stage race. It does not close the race
 # against a hostile concurrent writer. Untrusted processes must not write the worktree
@@ -926,7 +1414,52 @@ if [ "$source_changed" -ne 0 ]; then
 fi
 
 bytes="$(du -sb -- "$stage" | cut -f1)"
-[ "$bytes" -le $((2 * 1024 * 1024 * 1024)) ] || die "staged tree is over 2 GiB ($bytes bytes); trim it or extend RA_EXTRA_EXCLUDES"
+[ "$bytes" -le "$size_cap" ] || die "staged tree is over the size cap ($bytes bytes, cap $size_cap); trim it or extend RA_EXTRA_EXCLUDES"
+# ---- manifest ------------------------------------------------------------
+# The manifest (sha256 and path of every staged file, from the staged bytes) is written into the
+# staged tree under a reserved name, so it is sent with the files. A repository file with that name
+# refuses the run. The runner does not verify it (that needs a runner change, out of scope here);
+# the client hashes the staged tree again after writing it and again before the upload.
+manifest="$STATE/stage/$id.manifest"
+# hash_stage OUT: sha256 of every staged regular file except the manifest, sorted by path.
+# Any symbolic link, device, pipe or socket in the staged tree refuses the run.
+hash_stage() {
+    local out="$1" odd
+    odd="$(find "$stage" -mindepth 1 \( -type l -o -type b -o -type c -o -type p -o -type s \) -print -quit)"
+    [ -z "$odd" ] || die "refused: the staged tree holds a link or special file; nothing is sent"
+    (cd -- "$stage" && find . -type f ! -path "./$RESERVED_MANIFEST" -printf '%P\0' | LC_ALL=C sort -z |
+        xargs -0 -r sha256sum) >"$out"
+}
+# verify_stage: the staged files must hash exactly to the manifest: a changed, extra or missing path refuses.
+verify_stage() {
+    local now="$STATE/stage/$id.verify"
+    hash_stage "$now" || die "refused: could not recompute the staged hashes"
+    cmp -s -- "$now" "$manifest" || die "refused: the staged tree does not match its manifest; nothing is sent"
+    rm -f -- "$now"
+    verify_child "$stage" "$stage_id" stage
+}
+[ ! -e "$stage/$RESERVED_MANIFEST" ] && [ ! -L "$stage/$RESERVED_MANIFEST" ] ||
+    die "refused: a repository file uses the name reserved for the manifest; nothing is sent"
+hash_stage "$manifest" || die "refused: could not build the manifest"
+(set -C && cat -- "$manifest" >"$stage/$RESERVED_MANIFEST") ||
+    die "refused: could not write the manifest into the staged tree"
+# The cap applies to what is sent, so the manifest is measured too. The logged byte count is this final value.
+bytes="$(du -sb -- "$stage" | cut -f1)"
+[ "$bytes" -le "$size_cap" ] || die "staged tree is over the size cap with the manifest included ($bytes bytes, cap $size_cap); trim it or extend RA_EXTRA_EXCLUDES"
+verify_stage
+if [ "$with_uncommitted" -eq 1 ]; then
+    echo "ra-remote: mode uncommitted overlay: committed snapshot plus the dirty files above" >&2
+else
+    dirty_count="$(git_list "$wt" "$git_dir" ls-files -m -z | tr -cd '\0' | wc -c)"
+    untracked_count="$(git_list "$wt" "$git_dir" ls-files -o --exclude-standard -z | tr -cd '\0' | wc -c)"
+    echo "ra-remote: mode committed-only: $dirty_count modified and $untracked_count untracked file(s) not sent (use --with-uncommitted)" >&2
+fi
+if [ "$snapshot_only" -eq 1 ]; then
+    cat -- "$manifest"
+    exit 0
+fi
+# The last check before the upload: the staged bytes are hashed again and compared with the manifest.
+verify_stage
 echo "ra-remote: job $id, sending $bytes bytes" >&2
 
 job_started=1

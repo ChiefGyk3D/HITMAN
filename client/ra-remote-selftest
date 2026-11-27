@@ -44,16 +44,17 @@ patched_dir="$(mktemp -d -p "${XDG_RUNTIME_DIR:-/tmp}" ra-selftest-patched.XXXXX
 ra_seam="$work/ra-remote-seam"
 {
     sed -n '1p' "$ra_src"
-    printf '%s\n' 'RA_SEAM_DENY="${RA_REMOTE_DENY:-}"; RA_SEAM_ALLOW="${RA_REMOTE_ALLOW:-}"; RA_SEAM_CHECK="${RA_REMOTE_PRIVATE_CHECK:-}"; RA_SEAM_DEV="${RA_DEV_ROOT:-}"; RA_SEAM_GITSYS="${RA_TEST_GIT_SYSTEM:-}"'
+    printf '%s\n' 'RA_SEAM_DENY="${RA_REMOTE_DENY:-}"; RA_SEAM_ALLOW="${RA_REMOTE_ALLOW:-}"; RA_SEAM_CHECK="${RA_REMOTE_PRIVATE_CHECK:-}"; RA_SEAM_DEV="${RA_DEV_ROOT:-}"; RA_SEAM_GITSYS="${RA_TEST_GIT_SYSTEM:-}"; RA_SEAM_CAP="${RA_REMOTE_CAP:-}"'
     sed -e '1d' \
         -e 's|^for dr_path in "$HOME/.local/share/reach-around-dev" "$HOME/.local/share/safo-dev/agents"; do|for dr_path in "${RA_SEAM_DEV:-$HOME/.local/share/reach-around-dev}" "$HOME/.local/share/safo-dev/agents"; do|' \
         -e 's|^DENY_FILE="$(select_control_file deny "$RA_USER_CONF_DIR/deny")"|DENY_FILE="${RA_SEAM_DENY:-$(select_control_file deny "$RA_USER_CONF_DIR/deny")}"|' \
         -e 's|^ALLOW_FILE="$(select_control_file allow "$RA_USER_CONF_DIR/allow-private")"|ALLOW_FILE="${RA_SEAM_ALLOW:-$(select_control_file allow "$RA_USER_CONF_DIR/allow-private")}"|' \
         -e 's|^PRIVATE_CHECK=strict$|PRIVATE_CHECK="${RA_SEAM_CHECK:-strict}"|' \
-        -e 's|^    git -C "$worktree_path" --git-dir="$git_dir_path"|    env GIT_CONFIG_SYSTEM="${RA_SEAM_GITSYS:-/dev/null}" git -C "$worktree_path" --git-dir="$git_dir_path"|' \
+        -e 's|^    git --no-replace-objects -C "$worktree_path" --git-dir="$git_dir_path"|    env GIT_CONFIG_SYSTEM="${RA_SEAM_GITSYS:-/dev/null}" git --no-replace-objects -C "$worktree_path" --git-dir="$git_dir_path"|' \
+        -e 's|^size_cap=2147483648$|size_cap="${RA_SEAM_CAP:-2147483648}"|' \
         "$ra_src"
 } >"$ra_seam"
-if [ "$(grep -c 'RA_SEAM_' "$ra_seam")" -ne 6 ]; then
+if [ "$(grep -c 'RA_SEAM_' "$ra_seam")" -ne 7 ]; then
     echo "selftest: the seam patch did not apply to every control line; stopping" >&2
     exit 2
 fi
@@ -70,6 +71,9 @@ cleanup() {
     [ -d "$outside" ] && rm -rf --one-file-system -- "$outside"
     [ -d "$work" ] && rm -rf --one-file-system -- "$work"
     [ -d "$patched_dir" ] && rm -rf --one-file-system -- "$patched_dir"
+    [[ ${snap_repo:-} =~ ^"$DEV_ROOT"/ra-selftest-snap-[a-f0-9]{8}$ ]] && [ -d "$snap_repo" ] && rm -rf --one-file-system -- "$snap_repo"
+    [[ ${modes_repo:-} =~ ^"$DEV_ROOT"/ra-selftest-modes-[a-f0-9]{8}$ ]] && [ -d "$modes_repo" ] && rm -rf --one-file-system -- "$modes_repo"
+    [[ ${size_repo:-} =~ ^"$DEV_ROOT"/ra-selftest-size-[a-f0-9]{8}$ ]] && [ -d "$size_repo" ] && rm -rf --one-file-system -- "$size_repo"
 }
 trap cleanup EXIT
 
@@ -99,6 +103,10 @@ printf 'CANARY_NOT_A_SECRET\n' >"$repo/.env"
 printf 'CANARY_NOT_A_KEY\n' >"$repo/id_ed25519"
 mkdir -p "$repo/node_modules/x"
 printf 'x\n' >"$repo/node_modules/x/index.js"
+# Default staging sends committed content only, so the throwaway repo gets one commit.
+git -C "$repo" add -A
+git -C "$repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture
+# Uncommitted symlink: must not travel. (A committed symlink now refuses the run, by design.)
 ln -s /etc/passwd "$repo/escape-link" # must not travel (--safe-links)
 
 R() { "$RA" "$@"; }
@@ -1569,16 +1577,16 @@ else
 fi
 untouched "git config: a system-scope insteadOf that rewrites the remote is seen and refused by the gate"
 
-# Run-start notice: a worktree written during a run can change file contents between selection and
-# transfer. The run says so (a named limit, see the header), and a clean plan prints the notice.
-R --plan "$sx" -- true >/dev/null 2>"$work/e-notice"
+# Plan output: a plan lists names from the live worktree and says that a real run sends the
+# committed snapshot instead (the snapshot contract is tested in section 11).
+R --plan "$sx" -- true >"$work/o-notice" 2>/dev/null
 rc=$?
-if [ "$rc" -eq 0 ] && grep -Fq 'worktree must not be written during the run' "$work/e-notice"; then
-    ok "run start: the named limit (worktree must not be written during the run) is printed"
+if [ "$rc" -eq 0 ] && grep -Fq 'a real run sends the committed snapshot' "$work/o-notice"; then
+    ok "plan: states that a real run sends the committed snapshot"
 else
-    bad "run start: the named limit (worktree must not be written during the run) is printed" "exit $rc, notice missing"
+    bad "plan: states that a real run sends the committed snapshot" "exit $rc, label missing"
 fi
-untouched "run start: the named limit (worktree must not be written during the run) is printed"
+untouched "plan: states that a real run sends the committed snapshot"
 rm -rf --one-file-system -- "$sx"
 
 # rsync decides the owner rules, as it does for the transfer. A non-leading slash pattern matches at
@@ -1691,6 +1699,572 @@ untouched "rsync is never asked to preserve hard links"
 
 rm -rf --one-file-system -- "$lw"
 git -C "$lw_src" worktree prune
+
+# 11. snapshot staging. --snapshot-only stages locally and prints the manifest (sha256 and path of
+# every staged file, built from the staged bytes); it makes no connection, so it runs in both modes.
+snap_repo="$DEV_ROOT/ra-selftest-snap-$sid"
+snap_state="$work/snap-state"
+mkdir -m 0700 -- "$snap_repo"
+git -C "$snap_repo" init -q
+printf 'committed v1\n' >"$snap_repo/tracked.txt"
+printf 'owner hidden, committed\n' >"$snap_repo/owner-hidden.txt"
+printf 'committed credentials\n' >"$snap_repo/credentials.py"
+printf 'committed credentials sh\n' >"$snap_repo/credentials.sh"
+git -C "$snap_repo" add -A
+git -C "$snap_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture
+printf '%s\n' "$snap_repo" >>"$work/allow-fixtures"
+# Uncommitted changes: an edit to a tracked file, an untracked file, a dirty secret-name file,
+# an untracked symlink out of the tree, and a dirty file the owner excludes.
+printf 'uncommitted v2\n' >"$snap_repo/tracked.txt"
+printf 'untracked\n' >"$snap_repo/untracked.txt"
+printf 'SNAP_CANARY_ENV\n' >"$snap_repo/.env"
+ln -s /etc/passwd "$snap_repo/snap-escape-link"
+printf 'owner hidden, edited\n' >"$snap_repo/owner-hidden.txt"
+v1_sha="$(printf 'committed v1\n' | sha256sum | cut -d' ' -f1)"
+v2_sha="$(printf 'uncommitted v2\n' | sha256sum | cut -d' ' -f1)"
+untracked_sha="$(printf 'untracked\n' | sha256sum | cut -d' ' -f1)"
+owner_committed_sha="$(printf 'owner hidden, committed\n' | sha256sum | cut -d' ' -f1)"
+printf 'owner-hidden.txt\n' >"$work/snap-owner-excludes"
+snap_run() { # NAME (call-site label, unused) EXTRA-OPTION...: run --snapshot-only, manifest in $work/snap-manifest
+    shift
+    RA_REMOTE_STATE="$snap_state" R --snapshot-only "$@" "$snap_repo" -- true \
+        >"$work/snap-manifest" 2>"$work/snap-err"
+    snap_rc=$?
+}
+
+snap_run default
+if [ "$snap_rc" -eq 0 ] && grep -Fxq "$v1_sha  tracked.txt" "$work/snap-manifest" &&
+    grep -Fxq "$owner_committed_sha  owner-hidden.txt" "$work/snap-manifest" &&
+    ! grep -Fq "$v2_sha" "$work/snap-manifest" &&
+    ! grep -Fq untracked.txt "$work/snap-manifest" &&
+    ! grep -Fq .env "$work/snap-manifest" &&
+    ! grep -Fq snap-escape-link "$work/snap-manifest" &&
+    ! grep -Fq credentials.py "$work/snap-manifest" &&
+    ! grep -Fq credentials.sh "$work/snap-manifest"; then
+    ok "snapshot: default run stages committed bytes only (an edit to a tracked file does not reach the manifest)"
+else
+    bad "snapshot: default run stages committed bytes only" "exit $snap_rc or a manifest line was wrong"
+fi
+untouched "snapshot: default run stages committed bytes only"
+
+snap_run with-uncommitted --with-uncommitted
+if [ "$snap_rc" -eq 0 ] && grep -Fxq "$v2_sha  tracked.txt" "$work/snap-manifest" &&
+    grep -Fxq "$untracked_sha  untracked.txt" "$work/snap-manifest" &&
+    ! grep -Fq SNAP_CANARY_ENV "$work/snap-manifest" &&
+    ! grep -Fq .env "$work/snap-manifest" &&
+    ! grep -Fq snap-escape-link "$work/snap-manifest"; then
+    ok "snapshot: --with-uncommitted adds dirty and untracked files, never a secret-name file or a link out"
+else
+    bad "snapshot: --with-uncommitted adds dirty and untracked files" "exit $snap_rc or a manifest line was wrong"
+fi
+untouched "snapshot: --with-uncommitted adds dirty and untracked files"
+
+RA_EXTRA_EXCLUDES="$work/snap-owner-excludes" snap_run owner-exclude-default
+owner_default_rc=$snap_rc
+RA_EXTRA_EXCLUDES="$work/snap-owner-excludes" snap_run owner-exclude-uncommitted --with-uncommitted
+if [ "$owner_default_rc" -eq 0 ] && [ "$snap_rc" -eq 0 ] &&
+    ! grep -Fq owner-hidden.txt "$work/snap-manifest" &&
+    ! grep -Fq "$owner_committed_sha" "$work/snap-manifest"; then
+    ok "snapshot: owner exclude applies to the committed and the uncommitted paths"
+else
+    bad "snapshot: owner exclude applies to the committed and the uncommitted paths" \
+        "exit $owner_default_rc/$snap_rc or the excluded file was staged"
+fi
+untouched "snapshot: owner exclude applies to the committed and the uncommitted paths"
+
+# The staging directory is removed on exit: nothing is left under the snapshot or stage dirs.
+if [ -z "$(find "$snap_state/stage" "$snap_state/snapshot" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+    ok "snapshot: exit removes each snapshot and stage directory"
+else
+    bad "snapshot: exit removes each snapshot and stage directory" "a directory remains under $snap_state"
+fi
+
+# A snapshot parent that is a symlink, or has the wrong mode, is refused before anything is staged.
+mkdir -p -- "$snap_state/snapshot" "$work/snap-elsewhere"
+chmod 0755 -- "$snap_state/snapshot"
+snap_run parent-mode
+if [ "$snap_rc" -eq 2 ]; then ok "snapshot: a snapshot parent with mode 0755 is refused"; else bad "snapshot: a snapshot parent with mode 0755 is refused" "exit $snap_rc, wanted 2"; fi
+chmod 0700 -- "$snap_state/snapshot"
+rm -rf --one-file-system -- "$snap_state/snapshot"
+ln -s -- "$work/snap-elsewhere" "$snap_state/snapshot"
+snap_run parent-symlink
+if [ "$snap_rc" -eq 2 ]; then ok "snapshot: a snapshot parent that is a symlink is refused"; else bad "snapshot: a snapshot parent that is a symlink is refused" "exit $snap_rc, wanted 2"; fi
+rm -f -- "$snap_state/snapshot"
+[ -z "$(find "$work/snap-elsewhere" -mindepth 1 -print -quit)" ] || bad "snapshot: nothing is written through a symlinked parent" "files appeared in the link target"
+untouched "snapshot: parent checks"
+
+# A hard link inside the worktree is refused in both modes, as before.
+ln -- "$snap_repo/untracked.txt" "$snap_repo/snap-hardlink.txt" 2>/dev/null
+snap_run hardlink
+if [ "$snap_rc" -eq 2 ]; then ok "snapshot: a hard-linked worktree file is refused"; else bad "snapshot: a hard-linked worktree file is refused" "exit $snap_rc, wanted 2"; fi
+rm -f -- "$snap_repo/snap-hardlink.txt"
+untouched "snapshot: hard link refusal"
+
+# 12. overlay race: a parent directory of an uncommitted file replaced by a symlink out of the tree
+# while the overlay runs. The hook lives only in a patched COPY of the client (never in production).
+# Production must refuse and stage nothing from outside; RA_SELFTEST_MUTANT=string-walk restores the
+# old string-path open and must fail this check.
+race_out="$work/race-outside"
+mkdir -p -- "$race_out"
+printf 'RACE_CANARY_OUTSIDE\n' >"$race_out/canary.txt"
+canary_sha="$(printf 'RACE_CANARY_OUTSIDE\n' | sha256sum | cut -d' ' -f1)"
+race_src="$work/ra-remote-race-src"
+race_seam="$work/ra-remote-race-seam"
+RA_SELFTEST_MUTANT="${RA_SELFTEST_MUTANT:-}" python3 -I - "$ra_src" "$race_src" "$race_out" <<'PY'
+import os
+import sys
+
+src, dst, outside = sys.argv[1], sys.argv[2], os.fsencode(sys.argv[3])
+text = open(src, encoding="utf-8").read()
+anchor_def = "def open_dirs(root_fd, parts, create):"
+anchor_leaf = "        leaf = os.open(parts[-1], FILE_FLAGS, dir_fd=live_chain[-1])"
+anchor_again = "            again = open_dirs(wt_fd, parts[:-1], False)"
+hook = (
+    "def _ra_test_swap(parts, wt):\n"
+    "    # TEST HOOK (selftest copy only)\n"
+    "    if len(parts) < 2:\n"
+    "        return\n"
+    "    d = os.path.join(wt, *parts[:-1])\n"
+    "    if os.path.isdir(d) and not os.path.islink(d):\n"
+    "        os.rename(d, d + b'.moved')\n"
+    "        os.symlink(%r, d)\n\n\n" % outside
+)
+for anchor in (anchor_def, anchor_leaf, anchor_again):
+    if text.count(anchor) != 1:
+        sys.exit("selftest: race anchor count %d; stopping" % text.count(anchor))
+text = text.replace(anchor_def, hook + anchor_def)
+text = text.replace(anchor_leaf, "        _ra_test_swap(parts, wt)\n" + anchor_leaf)
+if os.environ.get("RA_SELFTEST_MUTANT") == "string-walk":
+    text = text.replace(anchor_leaf, "        leaf = os.open(os.path.join(wt, rel), FILE_FLAGS)")
+    text = text.replace(anchor_again, "            again = [os.dup(f) for f in live_chain]")
+open(dst, "w", encoding="utf-8").write(text)
+PY
+drc=$?
+[ "$drc" -eq 0 ] || {
+    echo "selftest: race copy could not be written; stopping" >&2
+    exit 2
+}
+chmod 0700 "$race_src"
+race_seam_sed=(
+    -e '1d'
+    -e 's|^for dr_path in "$HOME/.local/share/reach-around-dev" "$HOME/.local/share/safo-dev/agents" "$HOME/.local/share/chatty-kathy-dev" "$HOME/.local/share/homelab-identity-dev"; do|for dr_path in "${RA_SEAM_DEV:-$HOME/.local/share/reach-around-dev}" "$HOME/.local/share/safo-dev/agents" "$HOME/.local/share/chatty-kathy-dev" "$HOME/.local/share/homelab-identity-dev"; do|'
+    -e 's|^DENY_FILE="$(select_control_file deny "$RA_USER_CONF_DIR/deny")"|DENY_FILE="${RA_SEAM_DENY:-$(select_control_file deny "$RA_USER_CONF_DIR/deny")}"|'
+    -e 's|^ALLOW_FILE="$(select_control_file allow "$RA_USER_CONF_DIR/allow-private")"|ALLOW_FILE="${RA_SEAM_ALLOW:-$(select_control_file allow "$RA_USER_CONF_DIR/allow-private")}"|'
+    -e 's|^PRIVATE_CHECK=strict$|PRIVATE_CHECK="${RA_SEAM_CHECK:-strict}"|'
+    -e 's|^    git --no-replace-objects -C "$worktree_path" --git-dir="$git_dir_path"|    env GIT_CONFIG_SYSTEM="${RA_SEAM_GITSYS:-/dev/null}" git --no-replace-objects -C "$worktree_path" --git-dir="$git_dir_path"|'
+    -e 's|^size_cap=2147483648$|size_cap="${RA_SEAM_CAP:-2147483648}"|'
+)
+{
+    sed -n '1p' "$race_src"
+    printf '%s\n' 'RA_SEAM_DENY="${RA_REMOTE_DENY:-}"; RA_SEAM_ALLOW="${RA_REMOTE_ALLOW:-}"; RA_SEAM_CHECK="${RA_REMOTE_PRIVATE_CHECK:-}"; RA_SEAM_DEV="${RA_DEV_ROOT:-}"; RA_SEAM_GITSYS="${RA_TEST_GIT_SYSTEM:-}"; RA_SEAM_CAP="${RA_REMOTE_CAP:-}"'
+    sed "${race_seam_sed[@]}" "$race_src"
+} >"$race_seam"
+chmod 0700 "$race_seam"
+mkdir -p -- "$snap_repo/racedir"
+printf 'RACE_PAYLOAD\n' >"$snap_repo/racedir/inner.txt"
+RA_REMOTE_STATE="$work/race-state" "$race_seam" --snapshot-only --with-uncommitted "$snap_repo" -- true \
+    >"$work/race-manifest" 2>"$work/race-err"
+race_rc=$?
+# Undo the test's own swap: the symlink is removed by name, the moved directory by exact name.
+rm -f -- "$snap_repo/racedir"
+rm -rf --one-file-system -- "$snap_repo/racedir.moved"
+if [ "$race_rc" -ne 0 ] && ! grep -Fq "$canary_sha" "$work/race-manifest" &&
+    ! grep -Fq RACE_CANARY_OUTSIDE "$work/race-err" && grep -Fq "was replaced while it was copied" "$work/race-err"; then
+    ok "snapshot: a parent swapped for an outside symlink during the overlay refuses and stages no outside content"
+else
+    bad "snapshot: a parent swapped for an outside symlink during the overlay refuses and stages no outside content" \
+        "exit $race_rc, or outside content was staged, or the refusal reason differs"
+fi
+untouched "snapshot: parent swapped during the overlay"
+
+# 13. staging from blobs, overlay bound at selection, manifest, state chain. Every patched copy is
+# built from production by patch-copy.py: one scenario seam per copy (test-only hooks), plus the
+# single mutant named in RA_SELFTEST_MUTANT when that is set. A mutant run must fail these checks.
+patch_py="$work/patch-copy.py"
+cat >"$patch_py" <<'PY'
+import sys
+
+src, dst, seam, arg, mutant = sys.argv[1:6]
+text = open(src, encoding="utf-8").read()
+hook_anchor = "def open_dirs(root_fd, parts, create):"
+pre_anchor = "        leaf = os.open(parts[-1], FILE_FLAGS, dir_fd=live_chain[-1])"
+post_anchor = "                if identity(os.fstat(leaf)) != identity(before):"
+mat_anchor = "\nmaterialize_committed_tree\n"
+alter_anchor = 'verify_stage\nif [ "$with_uncommitted" -eq 1 ]; then'
+hook_def = '''def _ra_test_hook(kind, parts, wt):
+    # TEST HOOK (selftest copy only): acts on rewrite-me.txt at one named point.
+    if list(parts) != [b"rewrite-me.txt"]:
+        return
+    path = os.path.join(wt, b"rewrite-me.txt")
+    st = os.stat(path)
+    if kind == "pre-diff":
+        with open(path, "wb") as f:
+            f.write(b"REWRITTEN BYTES\\n")
+    elif kind == "pre-same":
+        with open(path, "wb") as f:
+            f.write(b"Z" * st.st_size)
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    elif kind == "pre-link":
+        os.link(path, os.path.join(wt, b"rewrite-me.txt.lnk"))
+    elif kind == "post":
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 5000000000))
+
+
+'''
+archive_block = (
+    "\ngit_at \"$wt\" \"$git_dir\" archive --format=tar \"$tree\" >\"$snap/archive.tar\" || die \"refused: git archive failed\"\n"
+    "tar -x -f \"$snap/archive.tar\" -C \"$snap_tree\" --no-same-owner --no-same-permissions || die \"refused: extract\"\n"
+    "rm -f -- \"$snap/archive.tar\"\n"
+)
+patches = []
+if seam in ("pre-diff", "pre-same", "pre-link"):
+    patches.append((hook_anchor, hook_def + hook_anchor))
+    patches.append((pre_anchor, '        _ra_test_hook("%s", parts, wt)\n' % seam + pre_anchor))
+elif seam == "post":
+    patches.append((hook_anchor, hook_def + hook_anchor))
+    patches.append((post_anchor, '                _ra_test_hook("post", parts, wt)\n' + post_anchor))
+elif seam == "child-swap":
+    patches.append((mat_anchor, "\nmv -- \"$snap\" \"$snap.moved\" && ln -s -- '%s' \"$snap\"\nmaterialize_committed_tree\n" % arg))
+elif seam == "alter":
+    patches.append((alter_anchor, "printf 'ALTERED\\n' >>\"$stage/tracked.txt\"\n" + alter_anchor))
+elif seam == "modes":
+    # TEST DUMP (selftest copy only): the staged modes, written before the final verification.
+    patches.append((alter_anchor, "find \"$stage\" -mindepth 1 -printf '%m %P\\n' >\"$STATE/modes-dump\"\n" + alter_anchor))
+mutants = {
+    "archive": (mat_anchor, archive_block),
+    "nohash": ("                if digest.hexdigest() != sel_sha:", "                if False:"),
+    "nopost": ("                if identity(os.fstat(leaf)) != identity(before):", "                if False:"),
+    "nlink": ("            if ident_rec_of(before) != sel_ident:", "            if ident_rec_of(before)[:4] != sel_ident[:4]:"),
+    "noexec": ("                    os.fchmod(out, 0o755 if sel_exec else 0o644)", "                    pass"),
+    "nocum": ("                if written + size > cap:", "                if False:"),
+    "noselect": ("        if rel not in allowed:", "        if False:"),
+    "nobudget": ("            if before.st_size > budget:", "            if False:"),
+    "nomanifestcap": (
+        '[ "$bytes" -le "$size_cap" ] || die "staged tree is over the size cap with the manifest included ($bytes bytes, cap $size_cap); trim it or extend RA_EXTRA_EXCLUDES"',
+        "# mutant: the final size recheck after the manifest is removed",
+    ),
+}
+if mutant:
+    if mutant not in mutants:
+        sys.exit("selftest: unknown mutant %s" % mutant)
+    patches.append(mutants[mutant])
+for old, new in patches:
+    count = text.count(old)
+    if count != 1:
+        sys.exit("selftest: patch anchor count %d for %s; stopping" % (count, seam))
+    text = text.replace(old, new, 1)
+open(dst, "w", encoding="utf-8").write(text)
+PY
+# build_copy SEAM ARG OUT: a patched production copy for one scenario (selftest copy only).
+build_copy() {
+    local seam="$1" arg="$2" out="$3" tmp="$work/copy-src"
+    python3 -I "$patch_py" "$ra_src" "$tmp" "$seam" "$arg" "${RA_SELFTEST_MUTANT:-}" ||
+        {
+            echo "selftest: patch $seam did not apply; stopping" >&2
+            exit 2
+        }
+    {
+        sed -n '1p' "$tmp"
+        printf '%s\n' 'RA_SEAM_DENY="${RA_REMOTE_DENY:-}"; RA_SEAM_ALLOW="${RA_REMOTE_ALLOW:-}"; RA_SEAM_CHECK="${RA_REMOTE_PRIVATE_CHECK:-}"; RA_SEAM_DEV="${RA_DEV_ROOT:-}"; RA_SEAM_GITSYS="${RA_TEST_GIT_SYSTEM:-}"; RA_SEAM_CAP="${RA_REMOTE_CAP:-}"'
+        sed "${race_seam_sed[@]}" "$tmp"
+    } >"$out"
+    chmod 0700 "$out"
+}
+# ovl_run NAME BIN: one overlay snapshot of snap_repo; rewrite-me.txt is written fresh first.
+orig_bytes_sha="$(printf 'orig-content-bytes\n' | sha256sum | cut -d' ' -f1)"
+ovl_run() {
+    printf 'orig-content-bytes\n' >"$snap_repo/rewrite-me.txt"
+    RA_REMOTE_STATE="$work/ovl-state-$1" "$2" --snapshot-only --with-uncommitted "$snap_repo" -- true \
+        >"$work/ovl-$1.out" 2>"$work/ovl-$1.err"
+    ovl_rc=$?
+    rm -f -- "$snap_repo/rewrite-me.txt.lnk"
+}
+
+# 13a. committed bytes: git archive is not the source. A committed .gitattributes with export-subst and
+# export-ignore, and a git note on HEAD, must not change what is staged.
+printf '%s\n' 'note=$Format:%N$' >"$snap_repo/attr-subst.txt"
+printf '%s\n' 'kept content' >"$snap_repo/attr-ignored.txt"
+subst_sha="$(printf '%s\n' 'note=$Format:%N$' | sha256sum | cut -d' ' -f1)"
+ignored_sha="$(printf '%s\n' 'kept content' | sha256sum | cut -d' ' -f1)"
+printf '%s\n' 'attr-subst.txt export-subst' 'attr-ignored.txt export-ignore' >"$snap_repo/.gitattributes"
+git -C "$snap_repo" add .gitattributes attr-subst.txt attr-ignored.txt
+git -C "$snap_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm attributes
+git -C "$snap_repo" -c user.name=selftest -c user.email=selftest@invalid notes add -f -m SECRET_OUTSIDE_HEAD_TREE HEAD
+build_copy none "" "$work/attr-bin"
+RA_REMOTE_STATE="$snap_state" "$work/attr-bin" --snapshot-only "$snap_repo" -- true \
+    >"$work/attr-manifest" 2>"$work/attr-err"
+attr_rc=$?
+if [ "$attr_rc" -eq 0 ] && grep -Fxq "$subst_sha  attr-subst.txt" "$work/attr-manifest" &&
+    grep -Fxq "$ignored_sha  attr-ignored.txt" "$work/attr-manifest" &&
+    ! grep -Fq SECRET_OUTSIDE_HEAD_TREE "$work/attr-manifest"; then
+    ok "staging: committed bytes are staged literally (export-subst placeholder kept, export-ignore keeps the file)"
+else
+    bad "staging: committed bytes are staged literally" "exit $attr_rc, or a manifest hash differs from the blob"
+fi
+untouched "staging: committed bytes are staged literally"
+
+# 13b. overlay bound at selection. The control stages the selected file; each seam changes it between
+# selection and staging and must refuse, with the named check doing the refusing.
+ovl_run control "$ra_seam"
+if [ "$ovl_rc" -eq 0 ] && grep -Fxq "$orig_bytes_sha  rewrite-me.txt" "$work/ovl-control.out"; then
+    ok "overlay: an unchanged selected file is staged with its selected bytes (control)"
+else
+    bad "overlay: an unchanged selected file is staged with its selected bytes (control)" "exit $ovl_rc or the hash differs"
+fi
+untouched "overlay control"
+
+build_copy pre-diff "" "$work/ovl-pre-diff-bin"
+ovl_run pre-diff "$work/ovl-pre-diff-bin"
+if [ "$ovl_rc" -ne 0 ] && grep -Fq 'changed after it was selected' "$work/ovl-pre-diff.err" &&
+    ! grep -Fq rewrite-me.txt "$work/ovl-pre-diff.out"; then
+    ok "overlay: a file rewritten in place after selection (new size and mtime) is refused, nothing is sent"
+else
+    bad "overlay: a file rewritten in place after selection is refused" "exit $ovl_rc or the named refusal is missing"
+fi
+untouched "overlay: rewritten in place after selection"
+
+build_copy pre-same "" "$work/ovl-pre-same-bin"
+ovl_run pre-same "$work/ovl-pre-same-bin"
+if [ "$ovl_rc" -ne 0 ] && grep -Fq 'content changed after it was selected' "$work/ovl-pre-same.err" &&
+    ! grep -Fq rewrite-me.txt "$work/ovl-pre-same.out"; then
+    ok "overlay: same-size rewrite with the mtime restored is refused by the selection hash"
+else
+    bad "overlay: same-size rewrite with the mtime restored is refused by the selection hash" "exit $ovl_rc or the named refusal is missing"
+fi
+untouched "overlay: same-size rewrite"
+
+build_copy pre-link "" "$work/ovl-pre-link-bin"
+ovl_run pre-link "$work/ovl-pre-link-bin"
+if [ "$ovl_rc" -ne 0 ] && grep -Fq 'changed after it was selected' "$work/ovl-pre-link.err" &&
+    ! grep -Fq rewrite-me.txt "$work/ovl-pre-link.out"; then
+    ok "overlay: a hard link added after selection (link count changes) is refused by the recorded identity"
+else
+    bad "overlay: a hard link added after selection is refused by the recorded identity" "exit $ovl_rc or the named refusal is missing"
+fi
+untouched "overlay: hard link after selection"
+
+build_copy post "" "$work/ovl-post-bin"
+ovl_run post "$work/ovl-post-bin"
+if [ "$ovl_rc" -ne 0 ] && grep -Fq 'changed while it was copied' "$work/ovl-post.err" &&
+    ! grep -Fq rewrite-me.txt "$work/ovl-post.out"; then
+    ok "overlay: an mtime change after the copy is refused by the post-copy identity check"
+else
+    bad "overlay: an mtime change after the copy is refused by the post-copy identity check" "exit $ovl_rc or the named refusal is missing"
+fi
+untouched "overlay: mtime change after copy"
+
+# 13c. the manifest travels in the tree under a reserved name; a repository file with that name refuses.
+printf 'untracked reserved\n' >"$snap_repo/.ra-remote-manifest"
+RA_REMOTE_STATE="$work/reserved-state" R --snapshot-only --with-uncommitted "$snap_repo" -- true \
+    >"$work/reserved.out" 2>"$work/reserved.err"
+reserved_rc=$?
+rm -f -- "$snap_repo/.ra-remote-manifest"
+if [ "$reserved_rc" -eq 2 ] && grep -Fq 'reserved for the manifest' "$work/reserved.err"; then
+    ok "manifest: an uncommitted file with the reserved manifest name refuses the run"
+else
+    bad "manifest: an uncommitted file with the reserved manifest name refuses the run" "exit $reserved_rc or the refusal is missing"
+fi
+untouched "manifest: reserved name, uncommitted"
+
+# 13d. the staged tree is verified against the manifest: a file altered after the manifest is written refuses.
+build_copy alter "" "$work/alter-bin"
+RA_REMOTE_STATE="$work/alter-state" "$work/alter-bin" --snapshot-only "$snap_repo" -- true \
+    >"$work/alter.out" 2>"$work/alter.err"
+alter_rc=$?
+if [ "$alter_rc" -eq 2 ] && grep -Fq 'does not match its manifest' "$work/alter.err" && [ ! -s "$work/alter.out" ]; then
+    ok "manifest: a staged file altered after the manifest is written is refused (verified against the manifest)"
+else
+    bad "manifest: a staged file altered after the manifest is written is refused" "exit $alter_rc or the refusal is missing"
+fi
+untouched "manifest: altered after staging"
+
+# 13e. the state chain: a group-writable ancestor, a symlinked state directory, and a child swapped
+# during the run are each refused before anything is written under the swapped path.
+mkdir -p -- "$work/gw"
+chmod 0775 -- "$work/gw"
+RA_REMOTE_STATE="$work/gw/state" R --snapshot-only "$snap_repo" -- true >/dev/null 2>"$work/e-gw"
+gw_rc=$?
+chmod 0700 -- "$work/gw"
+if [ "$gw_rc" -eq 2 ] && grep -Fq 'group- or world-writable' "$work/e-gw"; then
+    ok "state chain: a group-writable ancestor of the state directory is refused"
+else
+    bad "state chain: a group-writable ancestor of the state directory is refused" "exit $gw_rc or the refusal is missing"
+fi
+untouched "state chain: group-writable ancestor"
+
+mkdir -p -- "$work/snap-elsewhere-state"
+ln -s -- "$work/snap-elsewhere-state" "$work/state-link"
+RA_REMOTE_STATE="$work/state-link" R --snapshot-only "$snap_repo" -- true >/dev/null 2>"$work/e-link"
+link_rc=$?
+rm -f -- "$work/state-link"
+if [ "$link_rc" -eq 2 ] && grep -Fq 'symbolic link' "$work/e-link" &&
+    [ -z "$(find "$work/snap-elsewhere-state" -mindepth 1 -print -quit)" ]; then
+    ok "state chain: a symlinked state directory is refused and nothing is written through it"
+else
+    bad "state chain: a symlinked state directory is refused" "exit $link_rc or the refusal is missing"
+fi
+untouched "state chain: symlinked state directory"
+
+mkdir -p -- "$work/swap-outside"
+build_copy child-swap "$work/swap-outside" "$work/swap-bin"
+RA_REMOTE_STATE="$work/swap-state" "$work/swap-bin" --snapshot-only "$snap_repo" -- true \
+    >"$work/swap.out" 2>"$work/swap.err"
+swap_rc=$?
+if [ "$swap_rc" -eq 2 ] && grep -Fq 'replaced during the run' "$work/swap.err" &&
+    [ -z "$(find "$work/swap-outside" -mindepth 1 -print -quit)" ]; then
+    ok "state chain: a snapshot directory swapped for a symlink during the run is refused, nothing written outside"
+else
+    bad "state chain: a snapshot directory swapped during the run is refused" "exit $swap_rc or the refusal is missing"
+fi
+untouched "state chain: swapped child"
+rm -rf --one-file-system -- "$work/swap-state" "$work/swap-outside" "$work/swap-bin" "$work/swap.out"
+
+# 13f. last, because they add committed files to the fixture: a committed reserved name and a
+# committed symlink both refuse the run (only regular files are staged from HEAD).
+ln -s tracked.txt "$snap_repo/link-to-tracked"
+git -C "$snap_repo" add link-to-tracked
+git -C "$snap_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm symlink
+snap_run committed-symlink
+if [ "$snap_rc" -eq 2 ] && grep -Fq 'not a regular file' "$work/snap-err"; then
+    ok "staging: a committed symlink refuses the run (only regular files come from HEAD)"
+else
+    bad "staging: a committed symlink refuses the run" "exit $snap_rc or the refusal is missing"
+fi
+untouched "staging: committed symlink"
+git -C "$snap_repo" rm -q link-to-tracked
+git -C "$snap_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm "drop symlink"
+printf 'committed reserved\n' >"$snap_repo/.ra-remote-manifest"
+git -C "$snap_repo" add .ra-remote-manifest
+git -C "$snap_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm reserved
+snap_run committed-reserved
+if [ "$snap_rc" -eq 2 ] && grep -Fq 'reserved for the manifest' "$work/snap-err"; then
+    ok "manifest: a committed file with the reserved name refuses the run"
+else
+    bad "manifest: a committed file with the reserved name refuses the run" "exit $snap_rc or the refusal is missing"
+fi
+untouched "manifest: committed reserved name"
+
+# 13d. overlay modes: a selected file keeps the execute bit it had at selection (staged as 0755 or
+# 0644); setuid, setgid and sticky bits are always stripped. The modes seam dumps the staged modes.
+modes_repo="$DEV_ROOT/ra-selftest-modes-$sid"
+mkdir -m 0700 -- "$modes_repo"
+git -C "$modes_repo" init -q
+printf '#!/bin/sh\necho v1\n' >"$modes_repo/run-tracked.sh"
+chmod 0755 "$modes_repo/run-tracked.sh"
+printf 'plain tracked\n' >"$modes_repo/plain-tracked.txt"
+git -C "$modes_repo" add -A
+git -C "$modes_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm modes
+printf '%s\n' "$modes_repo" >>"$work/allow-fixtures"
+printf '#!/bin/sh\necho v2\n' >"$modes_repo/run-tracked.sh"
+printf '#!/bin/sh\necho new\n' >"$modes_repo/run-new.sh"
+chmod 0755 "$modes_repo/run-new.sh"
+printf 'plain new\n' >"$modes_repo/plain-new.txt"
+printf '#!/bin/sh\necho suid\n' >"$modes_repo/suid-tool.sh"
+chmod 4755 "$modes_repo/suid-tool.sh"
+printf 'plain modified\n' >"$modes_repo/plain-tracked.txt"
+build_copy modes "" "$work/modes-bin"
+RA_REMOTE_STATE="$work/modes-state" "$work/modes-bin" --snapshot-only --with-uncommitted "$modes_repo" -- true \
+    >"$work/modes-out" 2>"$work/modes-err"
+modes_rc=$?
+modes_dump="$work/modes-state/modes-dump"
+if [ "$modes_rc" -eq 0 ] && grep -Fxq '755 run-tracked.sh' "$modes_dump" && grep -Fxq '755 run-new.sh' "$modes_dump" &&
+    grep -Fxq '644 plain-tracked.txt' "$modes_dump" && grep -Fxq '644 plain-new.txt' "$modes_dump" &&
+    grep -Fxq '755 suid-tool.sh' "$modes_dump" && ! grep -Eq '^[0-9]{4} ' "$modes_dump"; then
+    ok "overlay: modified tracked and untracked executables keep the execute bit, plain files are 0644, setuid is stripped"
+else
+    bad "overlay: modified tracked and untracked executables keep the execute bit, plain files are 0644, setuid is stripped" "exit $modes_rc or a staged mode differs"
+fi
+untouched "overlay: staged modes"
+
+# 13e. size cap, enforced from the blob header before each write and from the selected sizes before
+# any uncommitted file is read. RA_REMOTE_CAP sets a small cap in the seam copy only (production: 2 GiB).
+size_repo="$DEV_ROOT/ra-selftest-size-$sid"
+mkdir -m 0700 -- "$size_repo"
+git -C "$size_repo" init -q
+printf 'small committed\n' >"$size_repo/small.txt"
+head -c 150000 /dev/zero >"$size_repo/big-committed.dat"
+git -C "$size_repo" add -A
+git -C "$size_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm size-1
+printf '%s\n' "$size_repo" >>"$work/allow-fixtures"
+build_copy none "" "$work/size-bin"
+RA_REMOTE_CAP=100000 RA_REMOTE_STATE="$work/size-state-1" "$work/size-bin" --snapshot-only "$size_repo" -- true \
+    >"$work/size1-out" 2>"$work/size1-err"
+size1_rc=$?
+if [ "$size1_rc" -ne 0 ] && grep -Fq 'before writing' "$work/size1-err"; then
+    ok "size: a committed blob that would exceed the cap is refused before it is written"
+else
+    bad "size: a committed blob that would exceed the cap is refused before it is written" "exit $size1_rc or the refusal is missing"
+fi
+untouched "size: committed blob over the cap"
+
+# The same large blob, excluded by the secret-name rule, must never be expanded: the run succeeds.
+git -C "$size_repo" rm -q big-committed.dat
+head -c 150000 /dev/zero >"$size_repo/secrets.big"
+git -C "$size_repo" add -A
+git -C "$size_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm size-2
+RA_REMOTE_CAP=100000 RA_REMOTE_STATE="$work/size-state-2" "$work/size-bin" --snapshot-only "$size_repo" -- true \
+    >"$work/size2-out" 2>"$work/size2-err"
+size2_rc=$?
+if [ "$size2_rc" -eq 0 ] && ! grep -Fq secrets.big "$work/size2-out" && ! grep -Fq 'size cap' "$work/size2-err"; then
+    ok "size: an excluded committed blob over the cap is never expanded (the run succeeds without it)"
+else
+    bad "size: an excluded committed blob over the cap is never expanded" "exit $size2_rc, or the file is in the manifest, or a cap refusal was printed"
+fi
+untouched "size: excluded blob over the cap"
+
+# An uncommitted file over the cap is refused at selection, before it is read.
+git -C "$size_repo" rm -q secrets.big
+git -C "$size_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm size-3
+head -c 150000 /dev/zero >"$size_repo/loose.dat"
+RA_REMOTE_CAP=100000 RA_REMOTE_STATE="$work/size-state-3" "$work/size-bin" --snapshot-only --with-uncommitted "$size_repo" -- true \
+    >"$work/size3-out" 2>"$work/size3-err"
+size3_rc=$?
+if [ "$size3_rc" -ne 0 ] && grep -Fq 'at selection' "$work/size3-err" && ! grep -Fq loose.dat "$work/size3-out"; then
+    ok "size: an uncommitted file that would exceed the cap is refused at selection, nothing is sent"
+else
+    bad "size: an uncommitted file that would exceed the cap is refused at selection" "exit $size3_rc or the refusal is missing"
+fi
+untouched "size: uncommitted file over the cap"
+
+# 13f. the manifest is part of the staged tree. Many zero-byte files add almost nothing to the committed
+# bytes but a large manifest, so a cap the tree meets before the manifest is written must refuse once
+# the manifest is included. The cap is an identical directory without the manifest, plus a margin.
+man_names=()
+for n in $(seq -w 1 1500); do
+    man_names+=("zero-file-with-a-long-name-$n.txt")
+done
+man_ref="$work/manifest-ref"
+man_repo="$DEV_ROOT/ra-selftest-manifest-$sid"
+mkdir -m 0700 -- "$man_ref" "$man_repo"
+git -C "$man_repo" init -q
+for name in "${man_names[@]}"; do
+    : >"$man_ref/$name"
+    : >"$man_repo/$name"
+done
+git -C "$man_repo" add -A
+git -C "$man_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm manifest-1
+printf '%s\n' "$man_repo" >>"$work/allow-fixtures"
+man_cap=$(($(du -sb -- "$man_ref" | cut -f1) + 8192))
+RA_REMOTE_CAP="$man_cap" RA_REMOTE_STATE="$work/manifest-state-1" "$work/size-bin" --snapshot-only "$man_repo" -- true \
+    >"$work/manifest1-out" 2>"$work/manifest1-err"
+manifest1_rc=$?
+if [ "$manifest1_rc" -ne 0 ] && grep -Fq 'with the manifest' "$work/manifest1-err" && [ ! -s "$work/manifest1-out" ]; then
+    ok "size: a tree that fits the cap without the manifest is refused once the manifest is included"
+else
+    bad "size: a tree that fits the cap without the manifest is refused once the manifest is included" "exit $manifest1_rc or the refusal is missing"
+fi
+untouched "size: manifest pushes the tree over the cap"
+
+# Negative control: the same tree under the production cap is staged and its manifest is printed.
+RA_REMOTE_STATE="$work/manifest-state-2" "$work/size-bin" --snapshot-only "$man_repo" -- true \
+    >"$work/manifest2-out" 2>"$work/manifest2-err"
+manifest2_rc=$?
+if [ "$manifest2_rc" -eq 0 ] && [ -s "$work/manifest2-out" ]; then
+    ok "size: the same many-file tree under the production cap stages and prints its manifest"
+else
+    bad "size: the same many-file tree under the production cap stages and prints its manifest" "exit $manifest2_rc"
+fi
+untouched "size: many-file tree under the production cap"
 
 # 8. cleanup: every job directory this run made is gone on the runner
 if [ "$only" = all ]; then
