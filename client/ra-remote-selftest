@@ -46,7 +46,7 @@ ra_seam="$work/ra-remote-seam"
     sed -n '1p' "$ra_src"
     printf '%s\n' 'RA_SEAM_DENY="${RA_REMOTE_DENY:-}"; RA_SEAM_ALLOW="${RA_REMOTE_ALLOW:-}"; RA_SEAM_CHECK="${RA_REMOTE_PRIVATE_CHECK:-}"; RA_SEAM_DEV="${RA_DEV_ROOT:-}"; RA_SEAM_GITSYS="${RA_TEST_GIT_SYSTEM:-}"; RA_SEAM_CAP="${RA_REMOTE_CAP:-}"'
     sed -e '1d' \
-        -e 's|^for dr_path in "$HOME/.local/share/reach-around-dev" "$HOME/.local/share/safo-dev/agents"; do|for dr_path in "${RA_SEAM_DEV:-$HOME/.local/share/reach-around-dev}" "$HOME/.local/share/safo-dev/agents"; do|' \
+        -e 's|^for dr_path in "$HOME/.local/share/reach-around-dev" "$HOME/.local/share/safo-dev/agents" "$HOME/.local/share/chatty-kathy-dev" "$HOME/.local/share/homelab-identity-dev"; do|for dr_path in "${RA_SEAM_DEV:-$HOME/.local/share/reach-around-dev}" "$HOME/.local/share/safo-dev/agents" "$HOME/.local/share/chatty-kathy-dev" "$HOME/.local/share/homelab-identity-dev"; do|' \
         -e 's|^DENY_FILE="$(select_control_file deny "$RA_USER_CONF_DIR/deny")"|DENY_FILE="${RA_SEAM_DENY:-$(select_control_file deny "$RA_USER_CONF_DIR/deny")}"|' \
         -e 's|^ALLOW_FILE="$(select_control_file allow "$RA_USER_CONF_DIR/allow-private")"|ALLOW_FILE="${RA_SEAM_ALLOW:-$(select_control_file allow "$RA_USER_CONF_DIR/allow-private")}"|' \
         -e 's|^PRIVATE_CHECK=strict$|PRIVATE_CHECK="${RA_SEAM_CHECK:-strict}"|' \
@@ -948,7 +948,7 @@ visibility_case "200 ignores a body claiming private true and passes" 200 \
 # The fake ssh and curl record NAMES present in their environment, never values. Allowed names must
 # still reach ssh. curl runs under its own env -i, so it must show none of the poisoned names.
 if [ "$only" = privacy ]; then
-    poison_names="LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GCONV_PATH BASH_ENV ENV GIT_DIR RSYNC_RSH SSH_ASKPASS CURL_HOME PYTHONPATH HTTPS_PROXY ZZ_SELFTEST_MADE_UP"
+    poison_names="LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GCONV_PATH BASH_ENV ENV GIT_DIR RSYNC_RSH SSH_ASKPASS CURL_HOME PYTHONPATH HTTPS_PROXY USER LOGNAME LANG TERM ZZ_SELFTEST_MADE_UP"
     probe_env=(LD_PRELOAD="$work/not-a-library" LD_LIBRARY_PATH="$work/not-a-library-path"
         LD_AUDIT="$work/not-a-library" GCONV_PATH="$work/not-a-library-path"
         BASH_ENV="$work/not-a-library" ENV="$work/not-a-library" GIT_DIR="$work/not-a-git-dir"
@@ -965,7 +965,7 @@ if [ "$only" = privacy ]; then
         case " $ssh_line " in *" $n "*) ssh_leaks="$ssh_leaks $n" ;; esac
     done
     ssh_missing=""
-    for n in HOME USER LOGNAME LANG TERM LC_ALL PATH RA_RUNNER_HOST RA_RUNNER_KEY RA_RUNNER_USER; do
+    for n in HOME LC_ALL PATH RA_RUNNER_HOST RA_RUNNER_KEY RA_RUNNER_USER; do
         case " $ssh_line " in *" $n "*) ;; *) ssh_missing="$ssh_missing $n" ;; esac
     done
     # The only transport call allowed here is this probe's fake ssh; anything else is a failure.
@@ -990,7 +990,7 @@ if [ "$only" = privacy ]; then
     # itself (GIT_CONFIG_NOSYSTEM, GIT_TERMINAL_PROMPT), or one bash adds on its own (PWD, SHLVL, _).
     # Anything else is a leak, including a made-up name the poison list does not know about.
     ssh_unexpected=""
-    ssh_allowed=" HOME USER LOGNAME LANG LC_ALL TERM PATH RA_RUNNER_HOST RA_RUNNER_KEY RA_RUNNER_USER RA_REMOTE_ALLOW RA_REMOTE_DENY GIT_CONFIG_NOSYSTEM GIT_TERMINAL_PROMPT PWD SHLVL _ "
+    ssh_allowed=" HOME LC_ALL PATH RA_RUNNER_HOST RA_RUNNER_KEY RA_RUNNER_USER RA_REMOTE_ALLOW RA_REMOTE_DENY GIT_CONFIG_NOSYSTEM GIT_TERMINAL_PROMPT PWD SHLVL _ "
     for n in $(cut -d' ' -f3- <<<"$ssh_line"); do
         case "$ssh_allowed" in
             *" $n "*) ;;
@@ -1401,10 +1401,14 @@ else
 fi
 rm -f -- "$a4_user/allow-private"
 
-# Dev roots are fixed: ~/.local/share/reach-around-dev and ~/.local/share/safo-dev/agents. A
-# worktree must lie strictly below one of them; RA_DEV_ROOT is ignored. Run with the fake HOME.
+# Dev roots are fixed: ~/.local/share/reach-around-dev, ~/.local/share/safo-dev/agents,
+# ~/.local/share/chatty-kathy-dev and ~/.local/share/homelab-identity-dev. A worktree must lie
+# strictly below one of them; RA_DEV_ROOT is ignored. Run with the fake HOME.
 a4_agents="$a4_home/.local/share/safo-dev/agents"
-mkdir -p -- "$a4_agents" "$a4_home/elsewhere"
+a4_ck="$a4_home/.local/share/chatty-kathy-dev"
+a4_hi="$a4_home/.local/share/homelab-identity-dev"
+a4_other="$a4_home/.local/share/other-dev"
+mkdir -p -- "$a4_agents" "$a4_home/elsewhere" "$a4_ck" "$a4_hi" "$a4_other"
 a4_mkwt() {
     mkdir -p -- "$1"
     git -C "$1" init -q
@@ -1416,6 +1420,9 @@ a4_mkwt() {
 a4_mkwt "$a4_agents/wt-agents"
 a4_mkwt "$a4_dev/wt-reach"
 a4_mkwt "$a4_home/elsewhere/wt-out"
+a4_mkwt "$a4_ck/wt-ck"
+a4_mkwt "$a4_hi/wt-hi"
+a4_mkwt "$a4_other/wt-other"
 ln -s -- "$a4_home/elsewhere" "$a4_agents/escape"
 a4_plan() { a4_prod "$ra_prod" --plan "$1" -- true >/dev/null 2>"$work/e-root"; }
 a4_plan "$a4_agents/wt-agents"
@@ -1424,10 +1431,19 @@ if [ "$rc" -eq 0 ]; then ok "dev roots: a worktree under ~/.local/share/safo-dev
 a4_plan "$a4_dev/wt-reach"
 rc=$?
 if [ "$rc" -eq 0 ]; then ok "dev roots: a worktree under ~/.local/share/reach-around-dev passes"; else bad "dev roots: a worktree under ~/.local/share/reach-around-dev passes" "exit $rc: $(head -n 1 "$work/e-root")"; fi
+a4_plan "$a4_ck/wt-ck"
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "dev roots: a worktree under ~/.local/share/chatty-kathy-dev passes"; else bad "dev roots: a worktree under ~/.local/share/chatty-kathy-dev passes" "exit $rc: $(head -n 1 "$work/e-root")"; fi
+a4_plan "$a4_hi/wt-hi"
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "dev roots: a worktree under ~/.local/share/homelab-identity-dev passes"; else bad "dev roots: a worktree under ~/.local/share/homelab-identity-dev passes" "exit $rc: $(head -n 1 "$work/e-root")"; fi
 for case_name in "outside both roots:$a4_home/elsewhere/wt-out" \
+    "a root not in the fixed list:$a4_other/wt-other" \
     "a .. path that leaves both roots:$a4_agents/../../../../elsewhere/wt-out" \
     "a symlink that escapes both roots:$a4_agents/escape/wt-out" \
     "the agents root itself:$a4_agents" \
+    "the chatty-kathy root itself:$a4_ck" \
+    "the homelab-identity root itself:$a4_hi" \
     "the reach-around root itself:$a4_dev"; do
     label="${case_name%%:*}"
     target="${case_name#*:}"
@@ -1527,6 +1543,39 @@ else
 fi
 untouched "owner excludes: a directory name, a file glob and an anchored path keep listed files out of staging"
 rm -rf --one-file-system -- "$ex"
+
+# Credential-looking names (bladerunner#6): source files named credentials.<source extension> are
+# staged; secret-store names are not, including a bare credentials file, credentials.py.bak, an
+# unknown extension and a directory named credentials.py.
+cr="$DEV_ROOT/ra-selftest-cred-$sid"
+mkdir -m 0700 -- "$cr"
+printf '%s\n' "$cr" >>"$work/allow-fixtures"
+git -C "$cr" init -q
+mkdir -p -- "$cr/src/safo" "$cr/pkg" "$cr/config" "$cr/dirfix/credentials.py"
+printf 'keep\n' >"$cr/keep.txt"
+printf 'CANARY_NOT_A_SECRET\n' >"$cr/src/safo/credentials.py"
+printf 'CANARY_NOT_A_SECRET\n' >"$cr/pkg/credentials.go"
+printf 'CANARY_NOT_A_SECRET\n' >"$cr/credentials.json"
+printf 'CANARY_NOT_A_SECRET\n' >"$cr/config/credentials.yaml"
+printf 'CANARY_NOT_A_SECRET\n' >"$cr/credentials"
+printf 'CANARY_NOT_A_SECRET\n' >"$cr/src/safo/credentials.py.bak"
+printf 'CANARY_NOT_A_SECRET\n' >"$cr/src/safo/credentials.sh"
+printf 'CANARY_NOT_A_SECRET\n' >"$cr/config/credentials.txt"
+printf 'CANARY_NOT_A_SECRET\n' >"$cr/dirfix/credentials.py/inner.txt"
+git -C "$cr" add -A
+git -C "$cr" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture
+: >"$work/rsync-files.log"
+R --plan "$cr" -- true >/dev/null 2>"$work/e-cred"
+sort -u "$work/rsync-files.log" >"$work/cred-got"
+printf '%s\n' keep.txt pkg/credentials.go src/safo/credentials.py | sort >"$work/cred-expected"
+if cmp -s "$work/cred-expected" "$work/cred-got"; then
+    ok "credentials: source files named credentials.<source ext> are staged; secret-store names, bare credentials, .bak and unknown extensions are not"
+else
+    bad "credentials: source files named credentials.<source ext> are staged; secret-store names, bare credentials, .bak and unknown extensions are not" \
+        "rsync got: $(tr '\n' ' ' <"$work/cred-got")"
+fi
+untouched "credentials: source files named credentials.<source ext> are staged; secret-store names, bare credentials, .bak and unknown extensions are not"
+rm -rf --one-file-system -- "$cr"
 
 # The privacy gate reads the user's effective git config: a global url rewrite that changes a
 # remote is refused. (Only the listing calls ignore global and system config.)
@@ -1739,7 +1788,7 @@ if [ "$snap_rc" -eq 0 ] && grep -Fxq "$v1_sha  tracked.txt" "$work/snap-manifest
     ! grep -Fq untracked.txt "$work/snap-manifest" &&
     ! grep -Fq .env "$work/snap-manifest" &&
     ! grep -Fq snap-escape-link "$work/snap-manifest" &&
-    ! grep -Fq credentials.py "$work/snap-manifest" &&
+    grep -Fq credentials.py "$work/snap-manifest" &&
     ! grep -Fq credentials.sh "$work/snap-manifest"; then
     ok "snapshot: default run stages committed bytes only (an edit to a tracked file does not reach the manifest)"
 else

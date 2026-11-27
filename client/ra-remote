@@ -67,7 +67,9 @@
 # /etc/ra-remote/deny and the allow file is /etc/ra-remote/allow. Only while a system
 # file is absent does the script fall back to the per-user file (~/.config/ra-remote/deny
 # or ~/.config/ra-remote/allow-private), and it prints a warning when it does.
-# The dev folders are fixed: ~/.local/share/reach-around-dev and ~/.local/share/safo-dev/agents.
+# The dev folders are fixed: ~/.local/share/reach-around-dev and ~/.local/share/safo-dev/agents,
+# and ~/.local/share/chatty-kathy-dev (added 2026-11-26 on the owner's instruction, issue #154) and
+# ~/.local/share/homelab-identity-dev (added 2026-11-26 on the owner's instruction, issue #158).
 # A worktree must lie strictly below one of them, after symlinks and .. are resolved.
 #
 # Privacy gate (required): a deny file, made from ra-remote-deny.template. Worktrees under
@@ -127,7 +129,7 @@ builtin hash -r
 # Not an exact-environment guarantee: after this block bash itself adds PWD, SHLVL and _ to each
 # child. They are benign (no loader, git, proxy or shell-startup control), and the selftest probe
 # asserts that these are the only names beyond the allowlist and the two GIT_ names set below.
-ra_keep=" PATH HOME USER LOGNAME LANG LC_ALL TERM XDG_STATE_HOME RA_RUNNER_HOST RA_RUNNER_KEY RA_RUNNER_USER RA_REMOTE_STATE RA_EXTRA_EXCLUDES "
+ra_keep=" PATH HOME LC_ALL XDG_STATE_HOME RA_RUNNER_HOST RA_RUNNER_KEY RA_RUNNER_USER RA_REMOTE_STATE RA_EXTRA_EXCLUDES "
 while IFS= read -r ra_name; do
     case "$ra_keep" in *" $ra_name "*) continue ;; esac
     builtin declare +x "$ra_name"
@@ -200,12 +202,12 @@ esac
 # The dev folders are fixed (no environment input). Each that exists is resolved; a worktree
 # must lie strictly below one of them.
 DEV_ROOTS=()
-for dr_path in "$HOME/.local/share/reach-around-dev" "$HOME/.local/share/safo-dev/agents"; do
+for dr_path in "$HOME/.local/share/reach-around-dev" "$HOME/.local/share/safo-dev/agents" "$HOME/.local/share/chatty-kathy-dev" "$HOME/.local/share/homelab-identity-dev"; do
     if dr_real="$(realpath -e -- "$dr_path" 2>/dev/null)"; then
         DEV_ROOTS+=("$dr_real")
     fi
 done
-[ "${#DEV_ROOTS[@]}" -gt 0 ] || die "no dev folder exists (expected ~/.local/share/reach-around-dev or ~/.local/share/safo-dev/agents)"
+[ "${#DEV_ROOTS[@]}" -gt 0 ] || die "no dev folder exists (expected ~/.local/share/reach-around-dev, ~/.local/share/safo-dev/agents, ~/.local/share/chatty-kathy-dev or ~/.local/share/homelab-identity-dev)"
 # ---- state chain ---------------------------------------------------------
 # The state directory and every ancestor are checked by lstat, by name, before anything is written
 # under them: no ancestor may be a symbolic link or be group- or world-writable; the state
@@ -800,7 +802,7 @@ excludes=(
     --exclude='*.pem' --exclude='*.key' --exclude='*.p12' --exclude='*.pfx'
     --exclude='*.kdbx' --exclude='*.gpg' --exclude='*.asc'
     --exclude='id_rsa*' --exclude='id_ed25519*' --exclude='id_ecdsa*' --exclude='id_dsa*'
-    --exclude='credentials' --exclude='credentials.*' --exclude='*.credentials'
+    --exclude='credentials' --exclude='*.credentials'
     --exclude='.aws' --exclude='.ssh' --exclude='.gnupg' --exclude='.doppler*'
     --exclude='secrets.*' --exclude='*.secret' --exclude='*.secrets'
     --exclude='.DS_Store'
@@ -809,6 +811,13 @@ if [ -n "${RA_EXTRA_EXCLUDES:-}" ]; then
     [ -f "$RA_EXTRA_EXCLUDES" ] || die "RA_EXTRA_EXCLUDES is not a file"
     excludes+=(--exclude-from="$RA_EXTRA_EXCLUDES")
 fi
+# credentials.* names are secret stores unless the name is a known source-file extension. This
+# block comes after the owner's excludes so an owner exclude still wins. rsync takes the first
+# matching rule: a directory named credentials.* is excluded whole, the source names are included,
+# and every other credentials.<anything> (credentials.json, credentials.py.bak, ...) is excluded.
+excludes+=(--exclude='credentials.*/' --include='credentials.py' --include='credentials.go'
+    --include='credentials.rs' --include='credentials.js' --include='credentials.ts'
+    --exclude='credentials.*')
 
 # The command, shell-quoted word by word, run by bash inside the container.
 cmd_text="set -o pipefail"$'\n'"$(printf '%q ' "$@")"$'\n'
