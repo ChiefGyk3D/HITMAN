@@ -24,6 +24,7 @@ Section 14 counts them.
 | S6 | https://docs.github.com/en/rest/overview/permissions-required-for-github-apps |
 | S7 | https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/managing-private-keys-for-github-apps |
 | S8 | https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/using-the-api-to-manage-projects and https://docs.github.com/en/rest/projects/projects?apiVersion=2022-11-28 |
+| S9 | https://docs.github.com/en/rest/actions/self-hosted-runners?apiVersion=2022-11-28 (fetched 2026-11-27) |
 
 Placeholders: `<BROKER_HOST>`, `<BROKER_USER>`, `<OWNER_USER>`, `<MINT_USER>`, `<AGENT_USER>`,
 `<CONNECTOR>`, `<APP_ID>`, `<CLIENT_ID>`, `<INSTALLATION_ID>`, `<OWNER>`, `<REPO>`. No real
@@ -148,6 +149,13 @@ The ceiling is the set above. `workflows`, `administration`, `actions: write`, `
 `environments`, `pull_requests` on other repositories, every `organization_*` key and every
 key not in the table are NOT representable. A `repo_id` outside the broker policy list
 (Section 4.5) is refused even if a grant names it.
+
+The Bladerunner pool App is a separate App with a separate installation and credentials. Its
+runner profile needs `administration: write` to create repository just-in-time runner
+configurations and `actions: read` for runner read operations [V:S9]. It has no Contents or
+Pull requests write permission, is installed only on selected private repositories, and is
+never used by this agent box broker. Its higher runner-specific ceiling does not weaken this
+broker's ceiling.
 
 ### 4.3 Who may create a grant
 
