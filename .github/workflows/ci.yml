@@ -22,13 +22,33 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  classify:
+    name: Classify changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read   # the changed-file list, read from the API, never from the checkout
+    outputs:
+      docs-only: ${{ steps.c.outputs.docs-only }}
+    steps:
+      - id: c
+        uses: ChiefGyk3D/git-your-ship-together/.github/actions/classify-changes@9e0d7b2e7e8530e2b1bb200ecb4fbf6de021881f # v1.38.0
+        with:
+          docs-only-patterns: |
+            docs/**/*.md
+            *.md
+
   python:
+    needs: classify
+    if: needs.classify.outputs.docs-only != 'true'
     uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@9e0d7b2e7e8530e2b1bb200ecb4fbf6de021881f # v1.38.0
     permissions:
       contents: read
       id-token: write          # the reusable workflow declares it (Codecov, Doppler OIDC); GitHub refuses the call without it
     with:
       python-versions: '["3.11", "3.12", "3.13", "3.14"]'
+      pr-python-versions: '["3.11", "3.14"]'   # pull requests: oldest and newest; push, schedule and dispatch run all four
       install-command: python -m pip --version   # stdlib only: nothing to install
       test-command: python -I -m unittest discover -s tests
       docker-build: false      # no Dockerfile
@@ -51,8 +71,9 @@ jobs:
 
   gate:
     if: always()
-    needs: [python, security]
+    needs: [classify, python, security]
     uses: ChiefGyk3D/git-your-ship-together/.github/workflows/ci-gate.yml@9e0d7b2e7e8530e2b1bb200ecb4fbf6de021881f # v1.38.0
     permissions: {}
     with:
       needs-json: ${{ toJSON(needs) }}
+      deliberate-skips: ${{ needs.classify.outputs.docs-only == 'true' && '["python"]' || '[]' }}
