@@ -33,7 +33,7 @@ jobs:
       docs-only: ${{ steps.c.outputs.docs-only }}
     steps:
       - id: c
-        uses: ChiefGyk3D/git-your-ship-together/.github/actions/classify-changes@9e0d7b2e7e8530e2b1bb200ecb4fbf6de021881f # v1.38.0
+        uses: ChiefGyk3D/git-your-ship-together/.github/actions/classify-changes@5c1a813d8ad21adf845d221c59d17ce9406d5e53 # v1.41.0
         with:
           docs-only-patterns: |
             docs/**/*.md
@@ -42,10 +42,11 @@ jobs:
   python:
     needs: classify
     if: needs.classify.outputs.docs-only != 'true'
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@9e0d7b2e7e8530e2b1bb200ecb4fbf6de021881f # v1.38.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@5c1a813d8ad21adf845d221c59d17ce9406d5e53 # v1.41.0
     permissions:
       contents: read
       id-token: write          # the reusable workflow declares it (Codecov, Doppler OIDC); GitHub refuses the call without it
+      pull-requests: read
     with:
       python-versions: '["3.11", "3.12", "3.13", "3.14"]'
       pr-python-versions: '["3.11", "3.14"]'   # pull requests: oldest and newest; push, schedule and dispatch run all four
@@ -55,7 +56,7 @@ jobs:
       egress-policy: block
 
   security:
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/security.yml@9e0d7b2e7e8530e2b1bb200ecb4fbf6de021881f # v1.38.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/security.yml@5c1a813d8ad21adf845d221c59d17ce9406d5e53 # v1.41.0
     permissions:
       contents: read
       security-events: write   # the reusable workflow declares it; GitHub refuses to start the call without it
@@ -72,7 +73,7 @@ jobs:
   gate:
     if: always()
     needs: [classify, python, security]
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/ci-gate.yml@9e0d7b2e7e8530e2b1bb200ecb4fbf6de021881f # v1.38.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/ci-gate.yml@5c1a813d8ad21adf845d221c59d17ce9406d5e53 # v1.41.0
     permissions: {}
     with:
       needs-json: ${{ toJSON(needs) }}
