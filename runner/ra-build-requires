@@ -1,0 +1,58 @@
+#!/usr/bin/python3 -I
+import pathlib
+import re
+import sys
+import tomllib
+
+MAX_COUNT = 64
+MAX_REQUIREMENT = 200
+MAX_OUTPUT = 16 * 1024
+NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+EXTRA = rf"{NAME}(?:\s*,\s*{NAME})*"
+VERSION = r"[A-Za-z0-9.*+!_-]+"
+SPECIFIER = rf"(?:===|==|!=|~=|<=|>=|<|>)\s*{VERSION}"
+MARKER = r"[A-Za-z0-9_.'\"<>=!~(), \t-]+"
+REQ = re.compile(
+    rf"{NAME}(?:\[{EXTRA}\])?(?:\s*{SPECIFIER}(?:\s*,\s*{SPECIFIER})*)?(?:\s*;\s*{MARKER})?"
+)
+REFUSAL = "ra-build-requires: refused pyproject"
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print(REFUSAL, file=sys.stderr)
+        return 2
+    try:
+        data = tomllib.loads(pathlib.Path(sys.argv[1]).read_text())
+        build_system = data.get("build-system", {})
+        if not isinstance(build_system, dict):
+            raise ValueError
+        requirements = build_system.get("requires", [])
+        if not isinstance(requirements, list) or len(requirements) > MAX_COUNT:
+            raise ValueError
+        output = []
+        output_bytes = 0
+        for requirement in requirements:
+            if (
+                not isinstance(requirement, str)
+                or not 0 < len(requirement) <= MAX_REQUIREMENT
+                or "@" in requirement
+                or requirement.lstrip().startswith("-")
+                or not REQ.fullmatch(requirement)
+            ):
+                raise ValueError
+            encoded = len(requirement.encode("utf-8")) + 1
+            output_bytes += encoded
+            if output_bytes > MAX_OUTPUT:
+                raise ValueError
+            output.append(requirement)
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError, ValueError, TypeError):
+        print(REFUSAL, file=sys.stderr)
+        return 2
+    for requirement in output:
+        print(requirement)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

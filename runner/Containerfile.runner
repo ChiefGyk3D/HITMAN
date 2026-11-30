@@ -1,0 +1,165 @@
+# SPDX-License-Identifier: Apache-2.0
+# Runner image: Python 3.11, 3.12 and 3.13 (uv), Node 24, Chromium, git and the CI tools of the owner's
+# repositories. Built ON THE RUNNER by the unprivileged runner user, rootless. Nothing in it holds a secret.
+#
+# WHAT IS IN THE IMAGE lives in ONE file, tools.toml (docs/runner-tools.md): this file holds no tool name,
+# version or checksum of its own. ra-tools reads the manifest and installs from it: apt packages at exact
+# Debian versions, downloads verified against a sha256, Python tools from a hash-locked closure, and uv, Node
+# and the Debian base from digest-pinned images. 05-build-image.sh passes the image references and the uv and
+# Python versions as build arguments taken from the same manifest, and this file refuses the build when an
+# argument differs from the manifest it holds.
+#
+# Every tool listed in tools.toml is pinned. The build arguments have no defaults, so omitting one fails loudly
+# (ai-hardening#13 finding 2):
+#   - the three base images by digest (name@sha256:<64 hex>); checked below
+#   - uv by release (UV_VERSION, checked against `uv --version`) and by the digest of its image
+#   - Python by full patch version (PY311_VERSION, PY312_VERSION, PY313_VERSION)
+#
+#   podman build -f Containerfile.runner \
+#     $(ra-tools build-args tools.toml | sed 's/^/--build-arg /') -t <IMAGE_TAG> .
+#
+# 05-build-image.sh does exactly this and refuses to run when `ra-tools validate` rejects the manifest. Check
+# the digests with `05-build-image.sh --resolve`, which prints the registry digest next to the pinned one.
+#
+# Residual, stated plainly: the dependencies that apt pulls in beside the pinned packages are resolved from
+# repository state at build time, and Python builds are fetched by pinned uv using uv's download metadata
+# without owner-supplied digests. The resulting versions are recorded after installation
+# (/etc/ra-image-versions) and the smoke check runs every tool; that record is evidence, not input verification.
+#
+# Why Debian and not Ubuntu: Ubuntu ships chromium only as a snap, which does not run inside
+# a container build. Debian's chromium is a plain .deb (INFERRED).
+#
+# Dependencies of the repo (pip, npm) are NOT baked in. The entrypoint installs them in a
+# first, networked phase into the job directory from hash-pinned requirements-dev files and
+# restricted but deliberately unpinned build-system requirements, then
+# runs the command in a second phase with networking disabled. See docs/runner-install-phase.md
+# for the open risk in that first phase.
+
+ARG DEBIAN_IMAGE
+ARG NODE_IMAGE
+ARG UV_IMAGE
+
+FROM ${UV_IMAGE} AS uv
+FROM ${NODE_IMAGE} AS node
+
+FROM ${DEBIAN_IMAGE}
+ARG DEBIAN_IMAGE
+ARG NODE_IMAGE
+ARG UV_IMAGE
+ARG UV_VERSION
+ARG PY311_VERSION
+ARG PY312_VERSION
+ARG PY313_VERSION
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    UV_PYTHON_INSTALL_DIR=/opt/uv-python \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+# The manifest and its reader. The manifest stays in the image (read-only), so the record of what was built is
+# inside what was built.
+COPY --chmod=0755 ra-tools /usr/local/bin/ra-tools
+COPY --chmod=0444 tools.toml /usr/share/ra-runner/tools.toml
+
+# Pin gate: stop the build before anything is downloaded if the manifest is invalid or a pin is missing,
+# malformed or different from the manifest.
+RUN set -eu; \
+    chk_img() { printf '%s' "$2" | grep -Eq '@sha256:[0-9a-f]{64}$' || { echo "unpinned base image (need name@sha256:<64 hex>): $1" >&2; exit 1; }; }; \
+    chk_img DEBIAN_IMAGE "$DEBIAN_IMAGE"; chk_img NODE_IMAGE "$NODE_IMAGE"; chk_img UV_IMAGE "$UV_IMAGE"; \
+    printf '%s' "$UV_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "UV_VERSION missing or malformed" >&2; exit 1; }; \
+    printf '%s' "$PY311_VERSION" | grep -Eq '^3\.11\.[0-9]+$' || { echo "PY311_VERSION must be a full 3.11.x version" >&2; exit 1; }; \
+    printf '%s' "$PY312_VERSION" | grep -Eq '^3\.12\.[0-9]+$' || { echo "PY312_VERSION must be a full 3.12.x version" >&2; exit 1; }; \
+    printf '%s' "$PY313_VERSION" | grep -Eq '^3\.13\.[0-9]+$' || { echo "PY313_VERSION must be a full 3.13.x version" >&2; exit 1; }; \
+    ra-tools validate /usr/share/ra-runner/tools.toml; \
+    for pair in "DEBIAN_IMAGE=$DEBIAN_IMAGE" "NODE_IMAGE=$NODE_IMAGE" "UV_IMAGE=$UV_IMAGE" "UV_VERSION=$UV_VERSION" \
+                "PY311_VERSION=$PY311_VERSION" "PY312_VERSION=$PY312_VERSION" "PY313_VERSION=$PY313_VERSION"; do \
+      ra-tools build-args /usr/share/ra-runner/tools.toml | grep -Fxq -- "$pair" || { echo "build argument differs from the manifest: ${pair%%=*}" >&2; exit 1; }; \
+    done
+
+# Every apt package of the manifest at its exact version (git, curl, chromium, jq, bats, tini, fonts and the
+# unpackers the download step needs). The build fails if the archive no longer carries a pinned version.
+RUN ra-tools install-apt /usr/share/ra-runner/tools.toml \
+ && ra-tools record /usr/share/ra-runner/tools.toml > /etc/ra-image-versions
+
+# uv from the pinned uv image; the version must match what the profile says. Python versions
+# come from uv, exact patch versions. The download happens at BUILD time only; jobs never download.
+COPY --from=uv /uv /uvx /usr/local/bin/
+RUN uv --version | grep -Fq "uv ${UV_VERSION}" || { echo "uv in the pinned image is not ${UV_VERSION}" >&2; exit 1; } \
+ && UV_PYTHON_DOWNLOADS=automatic uv python install "${PY311_VERSION}" "${PY312_VERSION}" "${PY313_VERSION}" \
+ && chmod -R a+rX /opt/uv-python \
+ && for v in "${PY311_VERSION}" "${PY312_VERSION}" "${PY313_VERSION}"; do uv python find "$v" >> /etc/ra-image-versions; done
+
+# The entrypoint runs `uv venv --python /usr/local/bin/python3.NN` (absolute paths, so a job cannot
+# swap the interpreter by PATH). uv installs its Pythons under /opt/uv-python only, so link each one
+# into /usr/local/bin here, from uv's own record of where it put it. Fail closed: the path uv reports
+# is resolved with realpath and must be a regular executable file beneath /opt/uv-python, and the
+# link must run as exactly the pinned version, or the build stops. This layer creates three
+# symlinks and nothing else: no package, no network, no permission change. The tests in
+# tests/runner/pylinks.sh pin that, and the smoke check in 05-build-image.sh runs `uv venv` from
+# all three links (chatty-kathy#13).
+RUN set -eu; \
+    for v in "${PY311_VERSION}" "${PY312_VERSION}" "${PY313_VERSION}"; do \
+      mm="${v%.*}"; target="$(uv python find "$v")"; \
+      real="$(realpath -e -- "$target")" || { echo "uv Python for $v does not exist: $target" >&2; exit 1; }; \
+      case "$real" in /opt/uv-python/*) ;; *) echo "uv Python for $v resolves outside /opt/uv-python: $real" >&2; exit 1 ;; esac; \
+      [ -f "$real" ] && [ -x "$real" ] || { echo "uv Python for $v is not a regular executable file: $real" >&2; exit 1; }; \
+      ln -s "$real" "/usr/local/bin/python$mm"; \
+      [ "$("/usr/local/bin/python$mm" --version)" = "Python $v" ] || { echo "/usr/local/bin/python$mm is not Python $v" >&2; exit 1; }; \
+    done
+
+# The CI tools of the manifest: sha256-verified downloads (shellcheck, shfmt, actionlint, gh, yq, tofu, tflint,
+# arduino-cli) into /usr/local/bin, then the Python tools (ruff, mypy, pytest, pytest-xdist, yamllint, zizmor)
+# into /opt/ra-tools from the hash-locked closure (--require-hashes, wheels only, no dependency resolution),
+# linked into /usr/local/bin. The network is used here at BUILD time only.
+RUN ra-tools install-downloads /usr/share/ra-runner/tools.toml /usr/local/bin \
+ && ra-tools install-pip /usr/share/ra-runner/tools.toml /opt/ra-tools /usr/local/bin \
+ && chmod -R a+rX /opt/ra-tools
+
+# Node from the digest-pinned node image (worker engines is >=20).
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+COPY --chmod=0755 ra-build-requires /usr/local/bin/ra-build-requires
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+ && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+ && node --version >> /etc/ra-image-versions
+
+# Chromium --no-sandbox (ai-hardening#13 minor note; decision recorded in docs/runner-install-phase.md).
+# Chromium's own sandbox needs user namespaces or CAP_SYS_ADMIN, which this container deliberately
+# lacks (--cap-drop ALL, rootless, default seccomp), so the flag cannot be removed without
+# breaking --visual runs. The container is the sandbox: no capabilities, no-new-privileges, read-only
+# root, memory and pid limits, only the job directory mounted. The flag is CONSTRAINED: the
+# wrapper refuses (exit 126) unless the only network interface is loopback, so --no-sandbox can
+# never run in the networked dependency phase. This is a guard against misuse, not a boundary
+# against hostile job code, which could call /usr/bin/chromium directly.
+RUN printf '%s\n' '#!/bin/sh' \
+      'nd="${RA_NET_DIR:-/sys/class/net}"' \
+      'for i in "$nd"/*; do' \
+      '  [ "${i##*/}" = lo ] || { echo "ra-chromium: refusing --no-sandbox with a network interface present" >&2; exit 126; }' \
+      'done' \
+      'exec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage --disable-gpu --disable-software-rasterizer --disable-extensions --disable-background-networking --no-first-run "$@"' \
+      > /usr/local/bin/ra-chromium \
+ && chmod 0755 /usr/local/bin/ra-chromium
+
+# Tests spawn scripts with a cleaned PATH of /usr/bin:/bin, which has no python3 in this image (the
+# interpreter lives in the per-job venv, and the root is read-only at run time). These two files sit
+# in /usr/bin and exec the job interpreter: the job venv first, else the newest uv Python baked into
+# the image (a --no-deps run). They read no environment. No new package, network or privilege.
+RUN printf '%s\n' '#!/bin/sh' \
+      'for p in /job/deps/venv/bin/python3 /job/deps/venv/bin/python; do' \
+      '  [ -x "$p" ] && exec "$p" "$@"' \
+      'done' \
+      'best=' \
+      'for p in /opt/uv-python/cpython-*/bin/python3; do [ -x "$p" ] && best="$p"; done' \
+      '[ -n "$best" ] && exec "$best" "$@"' \
+      'echo "python3: no job interpreter (venv missing and no uv Python found)" >&2' \
+      'exit 127' \
+      > /usr/bin/python3 \
+ && chmod 0755 /usr/bin/python3 \
+ && ln -s python3 /usr/bin/python
+
+WORKDIR /job
+# tini reaps zombies from test runners that fork browsers.
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["bash"]

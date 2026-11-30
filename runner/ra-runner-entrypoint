@@ -1,0 +1,855 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# ra-runner-entrypoint: the ONLY thing the runner key may execute. It is the sshd forced command
+# (authorized_keys "command=" option), runs on the RUNNER as the unprivileged runner user, and is
+# installed root-owned so that user cannot edit it. It reads the client's request from
+# SSH_ORIGINAL_COMMAND, validates its shape, and does one of:
+#
+#   ping
+#   put    ID [TAR_BYTES]            read a tar of the worktree from stdin into the job dir; when the
+#                                    client declares the exact tar size, the upload reserves only
+#                                    twice that size plus a fixed overhead instead of the ceiling
+#   run    ID PY CPUS MEM SECS VIS DEPS B64
+#                                    install deps (network, optional) then run the command
+#                                    (no network) in the rootless container
+#   get    ID RELPATH...             tar the named result files to stdout
+#   canary ID | canary-rm ID         selftest only: plant or remove two empty marker files named
+#                                    .ra-canary-ID in the runner's home and base directory
+#   exists ID                        print present or gone
+#   rm     ID                        remove the job directory by its exact path
+#
+# Anything else is refused. No shell metacharacters pass the first filter, and the user command itself
+# travels base64 encoded and is only ever executed INSIDE the no-network container, never by this
+# script or the host shell.
+#
+# The interim dependency isolation in docs/runner-install-phase.md is implemented here: phase 1 sees
+# source read-only and no command, disables npm lifecycle scripts, and accepts Python wheels only.
+# Project build-backend code and the job command run only in phase 2 with networking disabled.
+#
+# Host configuration: /etc/ra-runner.conf (root owned, optional, sourced):
+#   RA_BASE       base directory           (default /srv/ra-runner)
+#   RA_IMAGE      container image          (default localhost/ra-runner:2)
+#   RA_NET_MODE   network for the DEPS phase only (default pasta, or slirp4netns:allow_host_loopback=false)
+#   RA_ARCHIVE_EXTRACT, RA_MAX_ACTIVE_JOBS, RA_MAX_ACTIVE_BYTES   (see below)
+#   RA_UPLOAD_IDLE_TIMEOUT   seconds with no new upload data before it is cut off (default 120, 1..9999)
+#   RA_UPLOAD_TOTAL_TIMEOUT  seconds the upload may take to be read (default 7200, 1..999999); it bounds the
+#                            read only, a fully read upload is still extracted and published after it
+#   RA_MAX_GET_BYTES         largest archive get sends; over it is refused before streaming (default 200 MiB)
+#   RA_GET_TIMEOUT           seconds a whole get may take (default 600, 1..99999)
+# All of these come ONLY from this file: the environment values are cleared before it is sourced (the test
+# harness excepted: it sets RA_TEST_ALLOW_ENV=1, honored only for a script the running user owns).
+# Admission configuration: /etc/ra-runner/admission.conf (root owned, parsed, never sourced).
+# Unknown keys, duplicates, non-numeric values and values outside the range are all refused.
+#   key                    default       range                 meaning
+#   RA_MAX_JOBS            10            1..100                jobs running at once
+#   RA_MEM_BUDGET_MB       81920         1024..1048576         memory of all running jobs together
+#   RA_CPU_BUDGET          16            1..1024               CPUs of all running jobs together
+#   RA_LOAD_GUARD          0             0..1000               refuse a run above this load (0 = off)
+#   RA_TMPFS_MB            1024          1..65536              per-job scratch tmpfs
+#   RA_MAX_ACTIVE_JOBS     32            1..1000               uploads in flight plus retained job dirs
+#   RA_MAX_ACTIVE_BYTES    85899345920   134217728..2^50       bytes of all job dirs plus upload claims
+#   RA_UPLOAD_CLAIM_BYTES  4294967296    134217728..4294967296 most one upload may reserve (the ceiling)
+# The defaults admit ten ceiling-sized uploads at once (ten times 4 GiB is half of the 80 GiB
+# aggregate cap). The per-job caps are fixed: a tar of at most 2 GiB and at most 2 GiB extracted.
+# RA_MAX_ACTIVE_JOBS and RA_MAX_ACTIVE_BYTES may also come from /etc/ra-runner.conf (older installs);
+# a key in admission.conf wins.
+# Missing configuration uses the compiled-in values only when the installer marker
+# /etc/ra-runner/admission.defaults is present. A symlink in place of the configuration, dangling or
+# not, is refused.
+#
+# Exit codes: the container's own code for run (124 timeout, 125 podman error); 2 refused request;
+# 75 busy or disk low; other values pass through.
+
+set -euo pipefail
+umask 077
+
+# These settings come ONLY from /etc/ra-runner.conf. They are cleared before it is sourced, so a value
+# in the SSH or process environment can never reach the base path, the image, the network mode, the
+# extractor that runs here or the upload caps. The one exception is the test harness: it sets
+# RA_TEST_ALLOW_ENV=1 and runs a copy of this script that its own user owns. The installed script is
+# root-owned and runs as the unprivileged runner user, which does not own it, so the switch is ignored there.
+# PROC_ROOT is where upload progress and uptime are read (procfs). It is /proc, and only the harness switch
+# can point it elsewhere (tests deny or fake procfs); it is never read from the conf.
+if ! { [ "${RA_TEST_ALLOW_ENV:-}" = 1 ] && [ -O "$0" ]; }; then
+    unset RA_BASE RA_IMAGE RA_NET_MODE RA_ARCHIVE_EXTRACT RA_MAX_ACTIVE_JOBS RA_MAX_ACTIVE_BYTES RA_MAX_GET_BYTES RA_UPLOAD_IDLE_TIMEOUT RA_UPLOAD_TOTAL_TIMEOUT RA_GET_TIMEOUT RA_PROC_ROOT
+fi
+PROC_ROOT="${RA_PROC_ROOT:-/proc}"
+unset RA_PROC_ROOT
+[ -r /etc/ra-runner.conf ] && . /etc/ra-runner.conf
+BASE="${RA_BASE:-/srv/ra-runner}"
+IMAGE="${RA_IMAGE:-localhost/ra-runner:2}"
+NET_MODE="${RA_NET_MODE:-pasta}"
+MAX_ACTIVE_JOBS="${RA_MAX_ACTIVE_JOBS:-32}"
+MAX_ACTIVE_BYTES="${RA_MAX_ACTIVE_BYTES:-85899345920}"
+MAX_JOBS=10
+MEM_BUDGET_MB=81920
+CPU_BUDGET=16
+LOAD_GUARD=0
+TMPFS_MB=1024
+ADMISSION_CONFIG="${RA_ADMISSION_CONFIG:-/etc/ra-runner/admission.conf}"
+ADMISSION_DEFAULTS=/etc/ra-runner/admission.defaults
+MIN_FREE_GB=10
+MAX_TAR_BYTES=$((2 * 1024 * 1024 * 1024))
+EXTRACTION_ALLOWANCE_BYTES=$MAX_TAR_BYTES
+# The most one upload may reserve (the ceiling). An upload that declares its tar size reserves less.
+UPLOAD_CLAIM_BYTES=$((MAX_TAR_BYTES + EXTRACTION_ALLOWANCE_BYTES))
+# Added to twice the declared tar size: room for directory entries and file-system rounding.
+UPLOAD_CLAIM_OVERHEAD_BYTES=$((64 * 1024 * 1024))
+# Seconds a run waits for the admission lock before it reports busy.
+ADMISSION_LOCK_WAIT=10
+UPLOAD_CHUNK_BYTES=$((16 * 1024 * 1024))
+# Upload time bounds (seconds), from /etc/ra-runner.conf only. Each read of a chunk must finish within the
+# idle bound (so a client that stops sending is cut off), and the read of the whole upload within the total bound (extraction and publishing are not covered; the
+# extractor has its own caps).
+UPLOAD_IDLE_TIMEOUT="${RA_UPLOAD_IDLE_TIMEOUT:-120}"
+UPLOAD_TOTAL_TIMEOUT="${RA_UPLOAD_TOTAL_TIMEOUT:-7200}"
+# Absolute path: a PATH entry must not be able to stand in for the reader's time limit.
+TIMEOUT_BIN=/usr/bin/timeout
+# Seconds the whole of a get (the measuring pass and the stream) may take; from /etc/ra-runner.conf only.
+GET_TIMEOUT="${RA_GET_TIMEOUT:-600}"
+MAX_GET_BYTES="${RA_MAX_GET_BYTES:-$((200 * 1024 * 1024))}"
+DEPS_TIMEOUT=900
+ARCHIVE_EXTRACT="${RA_ARCHIVE_EXTRACT:-$(dirname -- "$0")/ra-archive-extract}"
+
+die() {
+    echo "ra-runner: $1" >&2
+    exit "${2:-2}"
+}
+
+# busy REASON: one short content-free line. Reasons: jobs, mem, cpu, load, lock, record.
+busy() {
+    echo "busy: reason ($1)" >&2
+    exit 75
+}
+
+validate_trusted_file() {
+    local path="$1" message="$2" mode directory
+    [ -f "$path" ] && [ ! -L "$path" ] || die "$message"
+    [ "$(stat -c %u -- "$path")" -eq 0 ] || die "$message"
+    mode="$(stat -c %a -- "$path")"
+    [ $((8#$mode & 022)) -eq 0 ] || die "$message"
+    directory="$(realpath -e -- "$(dirname -- "$path")")" || die "$message"
+    while :; do
+        [ "$(stat -c %u -- "$directory")" -eq 0 ] || die "$message"
+        mode="$(stat -c %a -- "$directory")"
+        [ $((8#$mode & 022)) -eq 0 ] || die "$message"
+        [ "$directory" != / ] || break
+        directory="$(dirname -- "$directory")"
+    done
+}
+
+load_admission_config() {
+    local line key value
+    local seen_max=0 seen_mem=0 seen_cpu=0 seen_load=0 seen_tmpfs=0
+    local seen_active_jobs=0 seen_active_bytes=0 seen_claim=0
+    # A symlink is never "missing": dangling or not, it falls through to the refusal below.
+    if [ ! -e "$ADMISSION_CONFIG" ] && [ ! -L "$ADMISSION_CONFIG" ]; then
+        validate_trusted_file "$ADMISSION_DEFAULTS" "refused: admission config missing and defaults unavailable"
+        return 0
+    fi
+    validate_trusted_file "$ADMISSION_CONFIG" "refused: invalid admission config"
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ $line =~ ^[A-Z0-9_]+=[0-9]+([.][0-9]+)?$ ]] || die "refused: invalid admission config"
+        key="${line%%=*}"
+        value="${line#*=}"
+        case "$key" in
+        RA_MAX_JOBS)
+            [ "$seen_max" -eq 0 ] && [[ $value =~ ^[0-9]+$ ]] &&
+                [ "$value" -ge 1 ] && [ "$value" -le 100 ] || die "refused: invalid admission config"
+            MAX_JOBS="$value"
+            seen_max=1
+            ;;
+        RA_MEM_BUDGET_MB)
+            [ "$seen_mem" -eq 0 ] && [[ $value =~ ^[0-9]+$ ]] &&
+                [ "$value" -ge 1024 ] && [ "$value" -le 1048576 ] || die "refused: invalid admission config"
+            MEM_BUDGET_MB="$value"
+            seen_mem=1
+            ;;
+        RA_CPU_BUDGET)
+            [ "$seen_cpu" -eq 0 ] && [[ $value =~ ^[0-9]+$ ]] &&
+                [ "$value" -ge 1 ] && [ "$value" -le 1024 ] || die "refused: invalid admission config"
+            CPU_BUDGET="$value"
+            seen_cpu=1
+            ;;
+        RA_LOAD_GUARD)
+            [ "$seen_load" -eq 0 ] &&
+                awk -v n="$value" 'BEGIN { exit !(n >= 0 && n <= 1000) }' || die "refused: invalid admission config"
+            LOAD_GUARD="$value"
+            seen_load=1
+            ;;
+        RA_TMPFS_MB)
+            [ "$seen_tmpfs" -eq 0 ] && [[ $value =~ ^[0-9]+$ ]] &&
+                [ "$value" -ge 1 ] && [ "$value" -le 65536 ] || die "refused: invalid admission config"
+            TMPFS_MB="$value"
+            seen_tmpfs=1
+            ;;
+        RA_MAX_ACTIVE_JOBS)
+            [ "$seen_active_jobs" -eq 0 ] && [[ $value =~ ^[1-9][0-9]{0,3}$ ]] &&
+                [ "$value" -le 1000 ] || die "refused: invalid admission config"
+            MAX_ACTIVE_JOBS="$value"
+            seen_active_jobs=1
+            ;;
+        RA_MAX_ACTIVE_BYTES)
+            [ "$seen_active_bytes" -eq 0 ] && [[ $value =~ ^[1-9][0-9]{0,15}$ ]] &&
+                [ "$value" -ge 134217728 ] && [ "$value" -le 1125899906842624 ] || die "refused: invalid admission config"
+            MAX_ACTIVE_BYTES="$value"
+            seen_active_bytes=1
+            ;;
+        RA_UPLOAD_CLAIM_BYTES)
+            [ "$seen_claim" -eq 0 ] && [[ $value =~ ^[1-9][0-9]{0,9}$ ]] &&
+                [ "$value" -ge 134217728 ] && [ "$value" -le $((MAX_TAR_BYTES + EXTRACTION_ALLOWANCE_BYTES)) ] ||
+                die "refused: invalid admission config"
+            UPLOAD_CLAIM_BYTES="$value"
+            seen_claim=1
+            ;;
+        *) die "refused: invalid admission config" ;;
+        esac
+    done <"$ADMISSION_CONFIG"
+}
+
+# The only two modes the installer writes (step 04). Anything else would reach --network unchecked.
+[[ $NET_MODE =~ ^(pasta|slirp4netns:allow_host_loopback=false)$ ]] || die "refused: invalid network mode"
+
+load_admission_config
+
+# The installer supplies the systemd user runtime directory. Preserve an explicit value so callers
+# running the entrypoint in an isolated container can provide the equivalent private runtime path.
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+[ -d "$XDG_RUNTIME_DIR" ] || die "no $XDG_RUNTIME_DIR: enable linger for this user (step 02)" 75
+
+BASE="$(realpath -e -- "$BASE")" || die "base directory missing"
+[ -d "$BASE/jobs" ] && [ ! -L "$BASE/jobs" ] || die "base directory not initialised"
+
+cmd="${SSH_ORIGINAL_COMMAND:-}"
+[ -n "$cmd" ] || die "interactive use is not allowed"
+# A length check plus a class check with no counted repetition: a {1,8000} repetition makes glibc
+# regcomp use about 1 GB while it compiles (twenty concurrent attempts then hit the runner memory cap).
+re_chars='^[A-Za-z0-9 _.=:/+-]+$'
+{ [ "${#cmd}" -ge 1 ] && [ "${#cmd}" -le 8000 ] && [[ $cmd =~ $re_chars ]]; } || die "refused: characters outside the allowed set"
+read -r -a argv <<<"$cmd"
+verb="${argv[0]:-}"
+
+valid_id() { [[ ${1:-} =~ ^[a-f0-9]{16}$ ]]; }
+
+job_path() {
+    valid_id "${1:-}" || die "refused: bad job id"
+    printf '%s/jobs/%s\n' "$BASE" "$1"
+}
+
+# Refuse unless the path is exactly BASE/jobs/<16 hex>, a real directory (not a symlink), whose
+# resolved path equals itself.
+assert_job_dir() {
+    local p="$1"
+    case "$p" in "$BASE"/jobs/*) ;; *) die "refused: path outside base" ;; esac
+    [ -d "$p" ] && [ ! -L "$p" ] || die "refused: not a job directory"
+    [ "$(realpath -e -- "$p")" = "$p" ] || die "refused: path does not resolve to itself"
+}
+
+# open_job_lock ID: opens (creating it if needed) BASE/locks/job-ID.lock as descriptor $jobfd, appending so
+# nothing is truncated, and refuses a lock path that is a symlink or not a regular file. Residual: the
+# check and the open are two steps, so a writer of BASE/locks could still swap the path between them;
+# that directory belongs to the runner user and is reachable from neither a job container nor the forced
+# command, so it is a note, not a defense.
+open_job_lock() {
+    local lock="$BASE/locks/job-$1.lock"
+    mkdir -p -- "$BASE/locks"
+    [ ! -L "$lock" ] || die "refused: unsafe job lock"
+    [ ! -e "$lock" ] || [ -f "$lock" ] || die "refused: unsafe job lock"
+    exec {jobfd}>>"$lock"
+}
+
+# mono_cs: sets MONO to the system uptime in hundredths of a second, read with builtins (no fork). Uptime does
+# not jump when the wall clock is set, so the idle bound cannot be stretched or cut short by a clock change.
+# There is no wall-clock fallback: when uptime cannot be read the upload is refused (put checks once up
+# front, and this dies if it disappears later). Residual: the total bound counts bash's SECONDS, which
+# follows the wall clock; a clock step can move it, but the idle bound still ends a stalled upload.
+mono_cs() {
+    local up
+    if { read -r up _; } 2>/dev/null <"$PROC_ROOT/uptime" && [[ $up =~ ^[0-9]+\.[0-9]+$ ]]; then
+        MONO=$((10#${up/./}))
+    else
+        die "refused: cannot read system uptime"
+    fi
+}
+
+# The upload reader is a background child. bash reaps a finished background child at once (before any
+# wait), so its pid can in principle be reused by an unrelated process while the script still holds the
+# number. Every signal and every progress read therefore checks the start time (field 22 of the stat file,
+# which no recycled pid shares) that was recorded right after the fork. This guards the normal path; residual:
+# if the first stat read of the reader fails, no start time is recorded (tracked in agent-47#44).
+# proc_starttime PID: sets PSTART; fails when the process is gone, a zombie or unreadable.
+proc_starttime() {
+    local line
+    local -a f
+    { IFS= read -r line; } 2>/dev/null <"$PROC_ROOT/$1/stat" || return 1
+    read -r -a f <<<"${line##*) }"
+    [ "${f[0]:-}" != Z ] && [ "${f[0]:-}" != X ] || return 1
+    [[ ${f[19]:-} =~ ^[0-9]+$ ]] || return 1
+    PSTART="${f[19]}"
+}
+reader_alive() { proc_starttime "$reader_pid" && [ "$PSTART" = "${reader_start:-}" ]; }
+# stop_reader: kill the reader only while it is still the process that was started, then reap it.
+stop_reader() {
+    if [ -n "${reader_pid:-}" ]; then
+        if reader_alive; then kill "$reader_pid" 2>/dev/null || true; fi
+        wait "$reader_pid" 2>/dev/null || true
+        reader_pid=""
+    fi
+}
+
+free_gb() { df --output=avail -BG "$BASE" | tail -n 1 | tr -dc '0-9'; }
+
+published_bytes() {
+    local total=0 bytes d
+    while IFS= read -r -d '' d; do
+        bytes="$(du -sb -- "$d" | awk '{print $1}')"
+        total=$((total + bytes))
+    done < <(find "$BASE/jobs" -mindepth 1 -maxdepth 1 -type d -print0)
+    printf '%s\n' "$total"
+}
+
+reserved_bytes() {
+    local total=0 claim r
+    while IFS= read -r -d '' r; do
+        [ -f "$r" ] && [ ! -L "$r" ] || die "refused: unsafe upload reservation"
+        claim=""
+        IFS= read -r claim <"$r" || true
+        [[ $claim =~ ^[1-9][0-9]*$ ]] || claim="$UPLOAD_CLAIM_BYTES"
+        total=$((total + claim))
+    done < <(find "$BASE/locks/reservations" -mindepth 1 -maxdepth 1 -print0)
+    printf '%s\n' "$total"
+}
+
+# Field 22 of /proc/PID/stat (start time in clock ticks). The command name in field 2 may hold spaces
+# and parentheses, so the fields are counted after the LAST closing parenthesis. Shell builtins only:
+# this runs once per record while the admission lock is held.
+process_start_time() {
+    local pid="$1" line
+    local -a fields
+    [ -r "/proc/$pid/stat" ] || return 1
+    IFS= read -r line <"/proc/$pid/stat" 2>/dev/null || return 1
+    read -r -a fields <<<"${line##*) }"
+    [[ ${fields[19]:-} =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "${fields[19]}"
+}
+
+admit_job() {
+    local id="$1" job_mem_mb="$2" job_cpus="$3"
+    local record pid start recorded_start record_mem record_cpus record_extra name_pid
+    local jobs=0 memory=0 cpus=0 load
+    mkdir -p -- "$BASE/locks/running"
+    [ -d "$BASE/locks/running" ] && [ ! -L "$BASE/locks/running" ] || die "refused: unsafe admission records"
+    exec {admissionfd}>"$BASE/locks/admission.lock"
+    flock -w "$ADMISSION_LOCK_WAIT" "$admissionfd" || busy lock
+
+    for record in "$BASE"/locks/running/*; do
+        [ -e "$record" ] || continue
+        [ -f "$record" ] && [ ! -L "$record" ] || die "refused: unsafe admission record"
+        pid="" recorded_start="" record_mem="" record_cpus="" record_extra=""
+        read -r pid recorded_start record_mem record_cpus record_extra <"$record" || true
+        # A record is exactly four canonical decimal integers (no sign, no leading zero, bounded
+        # length), as written below. Anything else cannot be counted. Such a record is pruned only
+        # when no process can stand behind it: the record name ends in the writer's process id, and
+        # while that process (or a readable process id in the content) is alive the budget it holds
+        # is unknown, so admission is refused instead of guessing.
+        if ! [[ $pid =~ ^[1-9][0-9]{0,9}$ && $recorded_start =~ ^[1-9][0-9]{0,18}$ &&
+            $record_mem =~ ^[1-9][0-9]{0,7}$ && $record_cpus =~ ^[1-9][0-9]{0,3}$ && -z $record_extra ]]; then
+            name_pid="${record##*.}"
+            if [[ $name_pid =~ ^[1-9][0-9]{0,9}$ ]] && [ -e "/proc/$name_pid" ]; then busy record; fi
+            if [[ $pid =~ ^[1-9][0-9]{0,9}$ ]] && [ -e "/proc/$pid" ]; then busy record; fi
+            rm -f -- "$record"
+            continue
+        fi
+        start="$(process_start_time "$pid" || true)"
+        if [ "$start" != "$recorded_start" ]; then
+            rm -f -- "$record"
+            continue
+        fi
+        jobs=$((jobs + 1))
+        memory=$((memory + 10#$record_mem))
+        cpus=$((cpus + 10#$record_cpus))
+    done
+
+    if awk -v guard="$LOAD_GUARD" 'BEGIN { exit !(guard > 0) }'; then
+        load="$(cut -d ' ' -f 1 /proc/loadavg)"
+        awk -v current_load="$load" -v guard="$LOAD_GUARD" 'BEGIN { exit !(current_load > guard) }' && busy load
+    fi
+    [ "$jobs" -lt "$MAX_JOBS" ] || busy jobs
+    [ $((memory + 10#$job_mem_mb)) -le "$MEM_BUDGET_MB" ] || busy mem
+    [ $((cpus + 10#$job_cpus)) -le "$CPU_BUDGET" ] || busy cpu
+
+    admission_record="$BASE/locks/running/$id.$$"
+    admission_tmp="$BASE/locks/running/.new-$id.$$"
+    start="$(process_start_time "$$")" || die "refused: cannot read process state"
+    [[ $start =~ ^[1-9][0-9]{0,18}$ && $job_mem_mb =~ ^[1-9][0-9]{0,7}$ && $job_cpus =~ ^[1-9][0-9]{0,3}$ ]] ||
+        die "refused: cannot write a canonical admission record"
+    (set -o noclobber; printf '%d %d %d %d\n' "$$" "$start" "$job_mem_mb" "$job_cpus" >"$admission_tmp") \
+        2>/dev/null || die "refused: cannot create admission record"
+    mv -- "$admission_tmp" "$admission_record"
+    flock -u "$admissionfd"
+    exec {admissionfd}>&-
+}
+
+case "$verb" in
+ping)
+    echo "ra-runner ok"
+    echo "free_gb=$(free_gb)"
+    echo "jobs=$(find "$BASE/jobs" -mindepth 1 -maxdepth 1 -type d | wc -l)"
+    if podman image exists "$IMAGE" 2>/dev/null; then echo "image=present"; else echo "image=missing"; fi
+    if [ -r "$PROC_ROOT/self/io" ] && [ -r "$PROC_ROOT/uptime" ]; then echo "upload_progress=present"; else echo "upload_progress=missing"; fi
+    ;;
+
+put)
+    [ "${#argv[@]}" -eq 2 ] || [ "${#argv[@]}" -eq 3 ] || die "usage: put ID [TAR_BYTES]"
+    job="$(job_path "${argv[1]}")"
+    [[ $UPLOAD_IDLE_TIMEOUT =~ ^[1-9][0-9]{0,3}$ && $UPLOAD_TOTAL_TIMEOUT =~ ^[1-9][0-9]{0,5}$ ]] ||
+        die "refused: invalid upload time bound"
+    # The upload watches its reader through procfs: refuse now, before anything is reserved, when that signal
+    # is not there. There is no other way to measure progress, by design.
+    [ -r "$PROC_ROOT/self/io" ] || die "refused: cannot measure upload progress"
+    [ -r "$PROC_ROOT/uptime" ] || die "refused: cannot read system uptime"
+    [[ $MAX_ACTIVE_JOBS =~ ^[1-9][0-9]*$ ]] || die "refused: invalid active-job cap"
+    [[ $MAX_ACTIVE_BYTES =~ ^[1-9][0-9]*$ ]] || die "refused: invalid aggregate byte cap"
+    # The reservation. Without a declared size the upload claims the ceiling and may send up to the
+    # per-job tar cap. With a declared size it must send exactly that many bytes and claims twice the
+    # size (the tar, then its extracted copy) plus a fixed overhead, never more than the ceiling.
+    declared=""
+    tar_limit=$MAX_TAR_BYTES
+    [ "$tar_limit" -le "$UPLOAD_CLAIM_BYTES" ] || tar_limit=$UPLOAD_CLAIM_BYTES
+    claim=$UPLOAD_CLAIM_BYTES
+    if [ "${#argv[@]}" -eq 3 ]; then
+        declared="${argv[2]}"
+        [[ $declared =~ ^[1-9][0-9]{0,10}$ ]] && [ "$declared" -le "$tar_limit" ] ||
+            die "refused: declared archive size must be 1..$tar_limit bytes"
+        tar_limit=$declared
+        claim=$((2 * declared + UPLOAD_CLAIM_OVERHEAD_BYTES))
+        [ "$claim" -le "$UPLOAD_CLAIM_BYTES" ] || claim=$UPLOAD_CLAIM_BYTES
+    fi
+    mkdir -p -- "$BASE/locks" "$BASE/staging"
+    [ -d "$BASE/staging" ] && [ ! -L "$BASE/staging" ] || die "refused: unsafe staging directory"
+    [ "$(realpath -e -- "$BASE/staging")" = "$BASE/staging" ] || die "refused: staging directory does not resolve to itself"
+    exec {uploadfd}>"$BASE/locks/uploads.lock"
+    flock -w 10 "$uploadfd" || die "busy: upload reservation lock timed out" 75
+    mkdir -p -- "$BASE/locks/reservations"
+    active="$(( $(find "$BASE/jobs" -mindepth 1 -maxdepth 1 -type d | wc -l) + $(find "$BASE/locks/reservations" -mindepth 1 -maxdepth 1 -type f | wc -l) ))"
+    [ "$active" -lt "$MAX_ACTIVE_JOBS" ] || die "busy: active-job cap of $MAX_ACTIVE_JOBS reached" 75
+    aggregate="$(published_bytes)"
+    claims="$(reserved_bytes)"
+    [ $((aggregate + claims + claim)) -le "$MAX_ACTIVE_BYTES" ] || die "busy: aggregate byte cap of $MAX_ACTIVE_BYTES reached" 75
+    [ ! -e "$job" ] && [ ! -L "$job" ] || die "refused: job exists"
+    stage="$BASE/staging/${argv[1]}"
+    [ ! -e "$stage" ] && [ ! -L "$stage" ] || die "refused: upload staging path exists"
+    reservation="$BASE/locks/reservations/${argv[1]}"
+    [ ! -e "$reservation" ] && [ ! -L "$reservation" ] || die "refused: job is already reserved"
+    [ "$(free_gb)" -ge "$MIN_FREE_GB" ] || die "disk low: less than ${MIN_FREE_GB} GB free" 75
+    (set -o noclobber; printf '%s\n' "$claim" >"$reservation") 2>/dev/null || die "refused: could not reserve job"
+    exec {reservationfd}<>"$reservation"
+    flock -n "$reservationfd" || die "refused: could not lock upload reservation"
+    flock -u "$uploadfd"
+    exec {uploadfd}>&-
+    mkdir -m 0700 -- "$stage" "$stage/src" "$stage/deps" "$stage/cache" "$stage/host"
+    cleanup_put() {
+        # Stop and reap a reader that is still blocked on the client (TERM, INT, HUP or a die while it
+        # runs), before anything it writes to is removed. Killed by pid, never by name.
+        stop_reader
+        if [ "${put_ok:-0}" -ne 1 ]; then
+            [ -z "${stage:-}" ] || rm -rf --one-file-system -- "$stage"
+            [ ! -e "${job:-}" ] || rm -rf --one-file-system -- "$job"
+        fi
+        rm -f -- "${reservation:-}"
+        [ -z "${reservationfd:-}" ] || exec {reservationfd}>&-
+    }
+    put_ok=0
+    reader_pid=""
+    trap cleanup_put EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    trap 'exit 129' HUP
+    : >"$stage/in.tar"
+    # A fifo nobody writes to, opened read-write and unlinked at once: a timed read on it is a sleep that
+    # forks nothing.
+    nap_fifo="$BASE/staging/.nap-${argv[1]}"
+    rm -f -- "$nap_fifo"
+    mkfifo -m 0600 -- "$nap_fifo"
+    exec {napfd}<>"$nap_fifo"
+    rm -f -- "$nap_fifo"
+    streamed=0
+    upload_deadline=$((SECONDS + UPLOAD_TOTAL_TIMEOUT))
+    while [ "$streamed" -lt "$tar_limit" ]; do
+        [ "$(free_gb)" -ge "$MIN_FREE_GB" ] || die "disk low while receiving upload" 75
+        remaining=$((tar_limit - streamed))
+        chunk=$UPLOAD_CHUNK_BYTES
+        [ "$remaining" -lt "$chunk" ] && chunk=$remaining
+        before=$streamed
+        [ "$((upload_deadline - SECONDS))" -gt 0 ] || die "busy: upload timed out (total time limit)" 75
+        # The chunk is read by a background head and the loop watches the file grow: the idle bound is
+        # "no new data for N seconds", whatever the chunk size, and the total bound ends it regardless.
+        # (<&0 keeps the client's stream as the reader's input; a background job would get /dev/null.)
+        read_rc=0
+        # The traps are lifted around the fork so the child never inherits them: a TERM that reaches it
+        # before it has exec'd head must end it, not run this script's cleanup in the child. The window
+        # without traps in this shell is the fork itself; a stale staging directory left by a signal landing
+        # in it is removed by the sweep.
+        trap - EXIT TERM INT HUP
+        head -c "$chunk" <&0 >>"$stage/in.tar" &
+        reader_pid=$!
+        trap cleanup_put EXIT
+        trap 'exit 143' TERM
+        trap 'exit 130' INT
+        trap 'exit 129' HUP
+        # Progress is the reader's own read count (procfs io file, first line), read with builtins, and the
+        # wait is a timed read on a held fifo: a stalled upload forks nothing while it waits. If that file
+        # cannot be read while the reader is alive the upload is refused; there is no other way to measure.
+        reader_start=""
+        # Right after the fork the pid cannot have been reused, so kill -0 is safe for this one check: a
+        # reader that is already gone has finished; one that is alive but cannot be inspected is refused.
+        if proc_starttime "$reader_pid"; then
+            reader_start="$PSTART"
+        elif kill -0 "$reader_pid" 2>/dev/null; then
+            # A signal sent this early can be dropped while the child is still between the fork and the
+            # exec, so it is repeated (bounded) until the child is gone, then forced.
+            for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+                kill "$reader_pid" 2>/dev/null || break
+                read -r -t 0.05 -u "$napfd" || true
+                kill -0 "$reader_pid" 2>/dev/null || break
+            done
+            kill -KILL "$reader_pid" 2>/dev/null || true
+            wait "$reader_pid" 2>/dev/null || true
+            reader_pid=""
+            die "refused: cannot measure upload progress"
+        fi
+        progress=-1
+        mono_cs
+        idle_since=$MONO
+        poll_tick=0.02
+        while [ -n "$reader_start" ] && reader_alive; do
+            read -r -t "$poll_tick" -u "$napfd" || true
+            now_size="$progress"
+            if { read -r _ now_size; } 2>/dev/null <"$PROC_ROOT/$reader_pid/io"; then
+                :
+            else
+                if reader_alive; then
+                    stop_reader
+                    die "refused: cannot measure upload progress"
+                fi
+                break
+            fi
+            mono_cs
+            if [ "$now_size" != "$progress" ]; then
+                progress="$now_size"
+                idle_since=$MONO
+                poll_tick=0.02
+            else
+                poll_tick=0.5
+            fi
+            if [ $((MONO - idle_since)) -ge $((UPLOAD_IDLE_TIMEOUT * 100)) ] ||
+                [ "$SECONDS" -ge "$upload_deadline" ]; then
+                stop_reader
+                die "busy: upload timed out (no data for ${UPLOAD_IDLE_TIMEOUT}s, or the total time limit)" 75
+            fi
+        done
+        wait "$reader_pid" || read_rc=$?
+        reader_pid=""
+        [ "$read_rc" -eq 0 ] || die "refused: upload read failed"
+        streamed="$(stat -c %s "$stage/in.tar")"
+        [ "$streamed" -gt "$before" ] || break
+        [ "$(free_gb)" -ge "$MIN_FREE_GB" ] || die "disk low while receiving upload" 75
+        [ $((streamed - before)) -eq "$chunk" ] || break
+    done
+    size="$streamed"
+    if [ "$size" -eq "$tar_limit" ]; then
+        # One more byte must not arrive; a client that keeps the stream open is not waited for.
+        # It waits at most the idle bound, and never past what is left of the total bound. A probe that
+        # times out saw no extra byte (the upload is complete); it must not end the script by its status.
+        probe_limit=$UPLOAD_IDLE_TIMEOUT
+        probe_left=$((upload_deadline - SECONDS))
+        [ "$probe_left" -ge "$probe_limit" ] || probe_limit=$probe_left
+        extra=0
+        # An already spent total deadline means no probe at all (it is never rounded up to wait longer).
+        if [ "$probe_left" -gt 0 ]; then
+            extra="$(
+                set +o pipefail
+                "$TIMEOUT_BIN" --kill-after=5 "$probe_limit" head -c 1 | wc -c
+            )"
+        fi
+        if [ -n "$declared" ]; then
+            [ "$extra" -eq 0 ] || die "refused: archive is larger than its declared size"
+        elif [ "$tar_limit" -ne "$MAX_TAR_BYTES" ]; then
+            [ "$extra" -eq 0 ] || die "refused: archive over the upload reservation ceiling"
+        else
+            [ "$extra" -eq 0 ] || die "refused: archive over 2 GiB"
+        fi
+    fi
+    [ "$size" -gt 0 ] || die "refused: empty archive"
+    [ -z "$declared" ] || [ "$size" -eq "$declared" ] || die "refused: archive is smaller than its declared size"
+    # The tar and its extracted copy exist together, so extraction may write only what the
+    # reservation has left (the extractor also keeps its own fixed 2 GiB cap).
+    archive_stats="$("$ARCHIVE_EXTRACT" "$stage/in.tar" "$stage/src" "$((claim - size))")" ||
+        die "refused: unsafe archive or extracted-size limit"
+    rm -f -- "$stage/in.tar"
+    [ "$(du -sb -- "$stage" | awk '{print $1}')" -le "$claim" ] || die "busy: upload exceeds its byte reservation" 75
+    mv -- "$stage" "$job"
+    stage=""
+    exec {uploadfd}>"$BASE/locks/uploads.lock"
+    flock -w 10 "$uploadfd" || die "busy: upload accounting lock timed out" 75
+    aggregate="$(published_bytes)"
+    [ "$aggregate" -le "$MAX_ACTIVE_BYTES" ] || die "busy: aggregate byte cap exceeded after extraction" 75
+    rm -f -- "$reservation"
+    exec {reservationfd}>&-
+    flock -u "$uploadfd"
+    exec {uploadfd}>&-
+    put_ok=1
+    echo "ra-runner: put ok ${argv[1]} (${size} bytes)"
+    ;;
+
+run)
+    [ "${#argv[@]}" -eq 9 ] || die "usage: run ID PY CPUS MEM SECS VIS DEPS B64"
+    id="${argv[1]}" py="${argv[2]}" cpus="${argv[3]}" mem="${argv[4]}"
+    secs="${argv[5]}" vis="${argv[6]}" deps="${argv[7]}" b64="${argv[8]}"
+    job="$(job_path "$id")"
+    assert_job_dir "$job"
+    # The per-job lock: held (the descriptor stays open) until this run exits, so the sweep, which takes
+    # the same lock without waiting, never removes the job of a run. The source tree is checked after
+    # the lock is taken, because a sweep that held the lock may just have removed the job.
+    open_job_lock "$id"
+    flock -w "$ADMISSION_LOCK_WAIT" "$jobfd" || busy lock
+    [ -d "$job/src" ] || die "refused: no source tree"
+    [[ $py =~ ^3\.(11|12|13)$ ]] || die "refused: python must be 3.11, 3.12 or 3.13"
+    # Canonical forms only (no leading zero): the value that is checked is the value that is written
+    # to the admission record, handed to podman and used in arithmetic, where 08 is an error and 016
+    # would be read as octal 14.
+    [[ $cpus =~ ^([1-9]|1[0-6])$ ]] || die "refused: cpus 1..16"
+    [[ $mem =~ ^([1-9]|[1-5][0-9]|6[0-4])g$ ]] || die "refused: memory 1g..64g"
+    [[ $secs =~ ^[0-9]{1,4}$ ]] && [ "$secs" -ge 5 ] && [ "$secs" -le 7200 ] || die "refused: timeout 5..7200"
+    [[ $vis =~ ^[01]$ ]] || die "refused: visual flag"
+    [[ $deps =~ ^[01]$ ]] || die "refused: deps flag"
+    # Length first, then a class with no counted repetition (see re_chars above).
+    { [ "${#b64}" -ge 4 ] && [ "${#b64}" -le 6000 ] && [[ $b64 =~ ^[A-Za-z0-9+/=]+$ ]]; } || die "refused: bad command encoding"
+    [ "$(free_gb)" -ge "$MIN_FREE_GB" ] || die "disk low: less than ${MIN_FREE_GB} GB free" 75
+
+    mkdir -p -- "$BASE/locks"
+    for mountdir in cache host; do
+        mountpath="$job/$mountdir"
+        [ -d "$mountpath" ] && [ ! -L "$mountpath" ] || die "refused: missing or unsafe $mountdir directory"
+        [ "$(realpath -e -- "$mountpath")" = "$mountpath" ] || die "refused: $mountdir directory does not resolve to itself"
+    done
+    job_mem_mb=$((10#${mem%g} * 1024 + 10#$TMPFS_MB))
+    admit_job "$id" "$job_mem_mb" "$cpus"
+
+    # The cleanup and its trap come first, right after admission: a failure from here on (a bad command
+    # encoding, a refused path) must not leave an admission record or a half-written command file.
+    # The command file is removed only when this run created it (command_created), so a refusal
+    # because another run's file is already there never deletes that file.
+    cname="ra-$id"
+    command_file="$job/host/command.sh"
+    command_created=0
+    cleanup_run() {
+        podman rm -f -t 2 "$cname" >/dev/null 2>&1 || true
+        [ "$command_created" -ne 1 ] || rm -f -- "$command_file"
+        rm -f -- "${admission_record:-}" "${admission_tmp:-}"
+    }
+    trap cleanup_run EXIT
+
+    [ ! -L "$job/.ra-cmd.sh" ] || die "refused: legacy command path is a symlink"
+    [ ! -e "$command_file" ] && [ ! -L "$command_file" ] || die "refused: command path already exists"
+    command_created=1
+    if ! (set -o noclobber; printf '%s' "$b64" | base64 -d >"$command_file") 2>/dev/null; then
+        die "refused: command is not valid base64 or command path is unsafe"
+    fi
+    [ -s "$command_file" ] || die "refused: empty command"
+
+    phase1_env=(-e HOME=/scratch/home -e TMPDIR=/scratch/tmp -e LANG=C.UTF-8 -e CI=1
+        -e PYTHONDONTWRITEBYTECODE=1 -e PATH=/usr/local/bin:/usr/bin:/bin
+        -e UV_NO_CONFIG=1 -e UV_PYTHON_DOWNLOADS=never -e UV_PYTHON_PREFERENCE=only-system)
+    phase2_env=(-e HOME=/scratch/home -e TMPDIR=/scratch/tmp -e LANG=C.UTF-8 -e CI=1
+        -e PYTHONDONTWRITEBYTECODE=1
+        -e NODE_PATH=/job/deps/root/node_modules:/job/deps/worker/node_modules
+        -e "PATH=/job/deps/venv/bin:/job/deps/root/node_modules/.bin:/job/deps/worker/node_modules/.bin:/usr/local/bin:/usr/bin:/bin")
+    base_args=(run --rm --name "$cname" --pull=never --userns=keep-id
+        --cap-drop ALL --security-opt no-new-privileges --read-only
+        --pids-limit 4096 --cpus "$cpus" --memory "${mem}" --memory-swap "${mem}"
+        --shm-size 1g
+        --tmpfs "/scratch:rw,nosuid,nodev,size=${TMPFS_MB}m,mode=1777"
+        --tmpfs /tmp:rw,nosuid,nodev,size=1g,mode=1777)
+    phase1_args=(-v "$job/src:/job/src:ro" -v "$job/deps:/job/deps:rw"
+        -v "$job/cache:/cache:rw" --workdir /scratch/manifests)
+    phase2_args=(-v "$job/src:/job/src:rw" -v "$job/deps:/job/deps:rw"
+        -v "$command_file:/run/ra-command:ro" --workdir /job/src)
+
+    if [ "$deps" -eq 1 ]; then
+        [ ! -L "$job/deps" ] || die "refused: unsafe deps directory"
+        rm -rf --one-file-system -- "$job/deps"
+        mkdir -m 0700 -- "$job/deps"
+        echo "ra-runner: phase 1 (dependencies, network on, wheels only)" >&2
+        deps_script='set -euo pipefail
+/usr/bin/mkdir -p /scratch/home /scratch/tmp /scratch/manifests
+if [ -f /job/src/requirements-dev.txt ] || [ -f /job/src/pyproject.toml ]; then
+  /usr/local/bin/uv venv --no-config --python "$RA_PY" /job/deps/venv
+fi
+if [ -f /job/src/requirements-dev.txt ]; then
+  /usr/bin/cp /job/src/requirements-dev.txt /scratch/manifests/requirements-dev.txt
+  /usr/local/bin/uv pip install --no-config --python /job/deps/venv/bin/python --require-hashes --only-binary :all: -r /scratch/manifests/requirements-dev.txt
+fi
+if [ -f /job/src/pyproject.toml ]; then
+  /usr/local/bin/ra-build-requires /job/src/pyproject.toml > /scratch/manifests/build-requirements.txt
+  if [ -s /scratch/manifests/build-requirements.txt ]; then
+    /usr/local/bin/uv pip install --no-config --python /job/deps/venv/bin/python --only-binary :all: -r /scratch/manifests/build-requirements.txt
+  fi
+fi
+if [ -f /job/src/package-lock.json ]; then
+  /usr/bin/mkdir -p /job/deps/root
+  /usr/bin/cp /job/src/package.json /job/src/package-lock.json /job/deps/root/
+  (cd /job/deps/root && /usr/bin/npm ci --ignore-scripts)
+fi
+if [ -f /job/src/worker/package-lock.json ]; then
+  /usr/bin/mkdir -p /job/deps/worker
+  /usr/bin/cp /job/src/worker/package.json /job/src/worker/package-lock.json /job/deps/worker/
+  (cd /job/deps/worker && /usr/bin/npm ci --ignore-scripts)
+fi'
+        set +e
+        timeout --kill-after=30 "$DEPS_TIMEOUT" podman "${base_args[@]}" "${phase1_args[@]}" \
+            --network "$NET_MODE" \
+            "${phase1_env[@]}" -e "RA_PY=/usr/local/bin/python$py" -e UV_CACHE_DIR=/cache/uv -e npm_config_cache=/cache/npm \
+            -e npm_config_ignore_scripts=true \
+            "$IMAGE" /bin/bash -c "$deps_script"
+        rc=$?
+        set -e
+        echo "ra-runner: phase 1 exit=$rc" >&2
+        if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+        fi
+    fi
+
+    echo "ra-runner: phase 2 (command, no network, cpus=$cpus mem=$mem timeout=${secs}s)" >&2
+    vis_env=()
+    if [ "$vis" -eq 1 ]; then vis_env=(-e RA_CHROMIUM=/usr/local/bin/ra-chromium); fi
+    phase2_setup='set -euo pipefail
+mkdir -p /scratch/home /scratch/tmp
+cd /job/src
+if [ -f pyproject.toml ] && [ -x /job/deps/venv/bin/python ]; then
+  /usr/local/bin/uv pip install --no-config --python /job/deps/venv/bin/python --no-build-isolation --no-deps --no-index -e .
+fi
+exec bash /run/ra-command'
+    set +e
+    timeout --kill-after=30 "$secs" podman "${base_args[@]}" "${phase2_args[@]}" \
+        --network none \
+        "${phase2_env[@]}" "${vis_env[@]}" \
+        -e GATE_VENV=/job/deps/venv \
+        -e "PYTEST_ADDOPTS=--basetemp=/scratch/pytest -p no:cacheprovider" \
+        -e "PYTEST_XDIST_AUTO_NUM_WORKERS=$cpus" \
+        "$IMAGE" bash -c "$phase2_setup" </dev/null
+    rc=$?
+    set -e
+    if [ "$rc" -eq 124 ]; then
+        echo "ra-runner: command timed out after ${secs}s" >&2
+    fi
+    echo "ra-runner: phase 2 exit=$rc" >&2
+    exit "$rc"
+    ;;
+
+get)
+    [ "${#argv[@]}" -ge 3 ] && [ "${#argv[@]}" -le 65 ] || die "usage: get ID RELPATH... (1 to 64 files)"
+    job="$(job_path "${argv[1]}")"
+    assert_job_dir "$job"
+    # The per-job lock a run holds, taken for the whole get without waiting: a job being run or removed is
+    # refused as busy, so the result files cannot change under the measuring and the streaming pass.
+    open_job_lock "${argv[1]}"
+    flock -n "$jobfd" || die "busy: job is in use by a run" 75
+    files=()
+    for rel in "${argv[@]:2}"; do
+        [[ $rel =~ ^[A-Za-z0-9._/-]{1,300}$ ]] || die "refused: bad result path"
+        case "$rel" in /* | ../* | */../* | */.. | ..) die "refused: path escapes the job" ;; esac
+        f="$job/src/$rel"
+        [ -f "$f" ] && [ ! -L "$f" ] || die "refused: not a regular file: $rel"
+        [ "$(realpath -e -- "$f")" = "$job/src/$rel" ] || die "refused: path does not resolve to itself: $rel"
+        files+=("$rel")
+    done
+    # Measure first and refuse when the archive is over the cap: a stream is never cut off. The measuring
+    # pass stops reading at cap+1 bytes (a huge sparse file is not read to its end just to be refused),
+    # and the whole get has a time limit.
+    [[ $MAX_GET_BYTES =~ ^[1-9][0-9]*$ ]] || die "refused: invalid download cap"
+    [[ $GET_TIMEOUT =~ ^[1-9][0-9]{0,4}$ ]] || die "refused: invalid get time limit"
+    get_deadline=$((SECONDS + GET_TIMEOUT))
+    mres="$(
+        set +o pipefail
+        "$TIMEOUT_BIN" --kill-after=5 "$GET_TIMEOUT" tar -C "$job/src" -cf - -- "${files[@]}" |
+            head -c "$((MAX_GET_BYTES + 1))" | wc -c
+        echo "${PIPESTATUS[0]}"
+    )"
+    { read -r measured; read -r tar_rc; } <<<"$mres"
+    [[ ${measured:-} =~ ^[0-9]+$ && ${tar_rc:-} =~ ^[0-9]+$ ]] || die "refused: cannot read the result files"
+    if [ "$measured" -gt "$MAX_GET_BYTES" ]; then
+        die "refused: result is over the download cap of $MAX_GET_BYTES bytes"
+    fi
+    [ "$tar_rc" -ne 124 ] || die "busy: get timed out (time limit of ${GET_TIMEOUT}s)" 75
+    [ "$tar_rc" -eq 0 ] || die "refused: cannot read the result files"
+    left=$((get_deadline - SECONDS))
+    [ "$left" -gt 0 ] || die "busy: get timed out (time limit of ${GET_TIMEOUT}s)" 75
+    # The stream is bounded too: at most cap bytes go out, and if a cap+1st byte appears (the file grew
+    # after it was measured) the stream stops with a nonzero exit and no more output.
+    set +e
+    "$TIMEOUT_BIN" --kill-after=5 "$left" tar -C "$job/src" -cf - -- "${files[@]}" |
+        {
+            head -c "$MAX_GET_BYTES"
+            extra="$(head -c 1 | wc -c)"
+            [ "$extra" -eq 0 ]
+        }
+    stream_status=("${PIPESTATUS[@]}")
+    stream_tar_rc="${stream_status[0]}"
+    stream_cap_rc="${stream_status[1]}"
+    set -e
+    # The time limit is its own outcome (busy, 75); only a cap+1st byte means the result changed.
+    [ "$stream_tar_rc" -ne 124 ] || die "busy: get timed out (time limit of ${GET_TIMEOUT}s)" 75
+    [ "$stream_cap_rc" -eq 0 ] || die "refused: the result changed while it was read; the stream was stopped" 1
+    [ "$stream_tar_rc" -eq 0 ] || die "refused: cannot read the result files" 1
+    ;;
+
+canary)
+    # Selftest helper: plant two EMPTY marker files with a unique name, one in the runner's home and one
+    # in the base directory, so the selftest can prove from INSIDE a job container that host paths are
+    # not visible. Exact names only.
+    [ "${#argv[@]}" -eq 2 ] || die "usage: canary ID"
+    valid_id "${argv[1]}" || die "refused: bad id"
+    : >"$HOME/.ra-canary-${argv[1]}"
+    : >"$BASE/.ra-canary-${argv[1]}"
+    echo "home=$HOME"
+    echo "base=$BASE"
+    ;;
+
+canary-rm)
+    [ "${#argv[@]}" -eq 2 ] || die "usage: canary-rm ID"
+    valid_id "${argv[1]}" || die "refused: bad id"
+    rm -f -- "$HOME/.ra-canary-${argv[1]}" "$BASE/.ra-canary-${argv[1]}"
+    echo "ra-runner: canary removed"
+    ;;
+
+exists)
+    [ "${#argv[@]}" -eq 2 ] || die "usage: exists ID"
+    job="$(job_path "${argv[1]}")"
+    if [ -e "$job" ] || [ -L "$job" ]; then echo present; else echo gone; fi
+    ;;
+
+rm)
+    [ "${#argv[@]}" -eq 2 ] || die "usage: rm ID"
+    job="$(job_path "${argv[1]}")"
+    if [ ! -e "$job" ] && [ ! -L "$job" ]; then
+        echo "ra-runner: already gone ${argv[1]}"
+        exit 0
+    fi
+    assert_job_dir "$job"
+    # The per-job lock a run holds until it exits: never remove a job under an active run. Without
+    # waiting, so a busy job is refused and nothing is changed.
+    open_job_lock "${argv[1]}"
+    flock -n "$jobfd" || die "busy: job is in use by a run" 75
+    podman rm -f -t 2 "ra-${argv[1]}" >/dev/null 2>&1 || true
+    rm -rf --one-file-system -- "$job"
+    [ ! -e "$job" ] || die "removal failed" 1
+    rm -f -- "$BASE/locks/job-${argv[1]}.lock"
+    echo "ra-runner: removed ${argv[1]}"
+    ;;
+
+*)
+    die "refused: unknown request"
+    ;;
+esac

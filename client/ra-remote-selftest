@@ -1,0 +1,298 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# ra-remote-selftest: prove the runner's isolation with a tiny throwaway job.
+# It makes a one-file git repo under the dev folder, runs a handful of small
+# jobs through ra-remote, and prints PASS or FAIL per check. Exit 0 only if
+# every check passes. It needs the same RA_RUNNER_HOST, RA_RUNNER_KEY and
+# RA_RUNNER_USER as ra-remote and talks to the runner only through ra-remote.
+#
+# Checks: exit code propagation, no network, filesystem isolation (mounts,
+# read-only root, no VCS data, no credential-looking files, nothing outside the
+# job), refusal of malformed and escaping requests, timeout, result allowlist,
+# and that every job directory is gone afterwards. Also the privacy gate: the
+# real deny file is valid, and private folders, listed repos and non-public
+# remotes are refused (checks run with --plan; nothing connects).
+
+set -uo pipefail
+umask 077
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RA="${RA_REMOTE_BIN:-$here/ra-remote}"
+DEV_ROOT="$(realpath -e -- "${RA_DEV_ROOT:-$HOME/.local/share/reach-around-dev}")" || exit 2
+[ -x "$RA" ] || {
+    echo "selftest: $RA is not executable" >&2
+    exit 2
+}
+
+sid="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+repo="$DEV_ROOT/ra-selftest-$sid"
+outside="$(mktemp -d -p "${XDG_RUNTIME_DIR:-/tmp}" ra-selftest-outside.XXXXXX)"
+work="$(mktemp -d -p "${XDG_RUNTIME_DIR:-/tmp}" ra-selftest-work.XXXXXX)"
+pass=0
+fail=0
+jobs_seen=()
+
+cleanup() {
+    # Exact paths this script made, nothing matched by a wildcard.
+    [[ $repo =~ ^"$DEV_ROOT"/ra-selftest-[a-f0-9]{8}$ ]] && [ -d "$repo" ] && rm -rf --one-file-system -- "$repo"
+    [ -d "$outside" ] && rm -rf --one-file-system -- "$outside"
+    [ -d "$work" ] && rm -rf --one-file-system -- "$work"
+}
+trap cleanup EXIT
+
+ok() {
+    echo "PASS  $1"
+    pass=$((pass + 1))
+}
+bad() {
+    echo "FAIL  $1  ($2)"
+    fail=$((fail + 1))
+}
+expect_rc() { # NAME WANT GOT
+    if [ "$3" -eq "$2" ]; then ok "$1"; else bad "$1" "wanted exit $2, got $3"; fi
+}
+note_job() { # STDERR-FILE
+    local j
+    j="$(grep -Eo 'job [a-f0-9]{16}' "$1" | head -n 1 | cut -d' ' -f2 || true)"
+    [ -n "$j" ] && jobs_seen+=("$j")
+}
+
+# ---- the throwaway repo --------------------------------------------------
+mkdir -m 0700 -- "$repo"
+git -C "$repo" init -q
+printf 'keep\n' >"$repo/keepme.txt"
+# Canaries: names the filter must keep off the runner. Contents are harmless.
+printf 'CANARY_NOT_A_SECRET\n' >"$repo/.env"
+printf 'CANARY_NOT_A_KEY\n' >"$repo/id_ed25519"
+mkdir -p "$repo/node_modules/x"
+printf 'x\n' >"$repo/node_modules/x/index.js"
+ln -s /etc/passwd "$repo/escape-link" # must not travel (--safe-links)
+
+R() { "$RA" "$@"; }
+
+# 0. privacy gate: the owner's real deny file exists and parses. The rest of the
+# run uses an empty deny file so the throwaway repo is never blocked by it; the
+# gate itself is exercised in check 9 with purpose-made deny files.
+"$RA" --check-deny >"$work/o0" 2>&1
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "deny file present and valid"; else bad "deny file present and valid" "$(tail -n 1 "$work/o0")"; fi
+: >"$work/deny-empty"
+export RA_REMOTE_DENY="$work/deny-empty"
+
+# 1. exit code propagation
+R --no-deps --timeout 60 --cpus 2 --memory 4g "$repo" -- bash -c 'exit 7' >/dev/null 2>"$work/e1"
+expect_rc "exit code 7 propagates" 7 $?
+note_job "$work/e1"
+R --no-deps --timeout 60 --cpus 2 --memory 4g "$repo" -- true >/dev/null 2>"$work/e2"
+expect_rc "exit code 0 propagates" 0 $?
+note_job "$work/e2"
+
+# 2. no network: only loopback exists and a connect fails fast
+R --no-deps --timeout 60 --cpus 2 --memory 4g "$repo" -- bash -c '
+  n="$(ls /sys/class/net | tr "\n" " ")"
+  [ "$n" = "lo " ] || { echo "interfaces: $n"; exit 11; }
+  if timeout 5 bash -c "exec 3<>/dev/tcp/1.1.1.1/53" 2>/dev/null; then echo "connected"; exit 12; fi
+  exit 0' >"$work/o3" 2>"$work/e3"
+expect_rc "no network (only lo, outbound connect fails)" 0 $?
+note_job "$work/e3"
+
+# 3. filesystem and environment isolation inside the container, with REAL canaries.
+# A unique marker file is planted on the runner side (runner home and base directory) before the job; the job proves it
+# cannot see it. Expected values come from what podman really does: a read-only overlay root, a rw job mount, tmpfs on
+# /scratch /tmp /run /var/tmp, pseudo filesystems, and podman-managed bind mounts of /etc/passwd /etc/group /etc/hosts
+# /etc/resolv.conf /etc/hostname (keep-id user mapping). /home /srv /root exist as EMPTY directories in a Debian image,
+# so they must be empty, not absent. Every real isolation assertion stays strict; a failing run prints the actual
+# mounts, listings and environment.
+cid="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+canary_made=0
+home_p="" base_p=""
+cout="$(R --raw "canary $cid" 2>/dev/null)" && canary_made=1
+if [ "$canary_made" -eq 1 ]; then
+    home_p="$(sed -n 's/^home=//p' <<<"$cout" | head -n 1)"
+    base_p="$(sed -n 's/^base=//p' <<<"$cout" | head -n 1)"
+    [[ $home_p =~ ^/[A-Za-z0-9._/-]+$ && $base_p =~ ^/[A-Za-z0-9._/-]+$ ]] || {
+        canary_made=0
+        bad "filesystem and environment isolation" "canary paths came back in an unexpected shape"
+    }
+fi
+export RA_SELFTEST_CLIENT_MARKER="client-env-$cid"
+local_user="$(id -un)"
+runner_user="${RA_RUNNER_USER:-ra-runner}"
+if [ "$canary_made" -eq 1 ]; then
+    iso_script="$(cat <<'EOS'
+fail=0
+diag() {
+  echo "---- actual mounts (mountpoint fstype options) ----"
+  while read -r a b c d mp opts rest; do
+    r=" $rest"; sep="${r#* - }"; fst="${sep%% *}"
+    echo "  $mp $fst $opts"
+  done </proc/self/mountinfo
+  echo "---- directory listings ----"
+  for p in /home /srv /root /run/user /run /var/tmp; do echo "  $p:"; ls -la "$p" 2>&1 | sed "s/^/    /"; done
+  echo "---- environment (names only) ----"
+  env | sed "s/=.*//" | sort | tr "\n" " "; echo
+}
+# 1. canaries planted on the runner side are not visible
+for p in "@HOMEP@/.ra-canary-@CID@" "@BASEP@/.ra-canary-@CID@"; do
+  [ ! -e "$p" ] && [ ! -L "$p" ] || { echo "host canary visible: $p"; fail=1; }
+done
+# 2. host directories that exist in any Debian image must be EMPTY, and /run/user must not hold a runner session
+for p in /home /srv /root /run/user; do
+  if [ -e "$p" ] && [ -n "$(ls -A "$p" 2>/dev/null)" ]; then echo "not empty: $p"; fail=1; fi
+done
+# 3. mounts: only the expected set, with the expected types and options. Fail closed: the list must hold
+# valid records, including the root mount; an empty, unreadable or unparseable list is a failure, not a pass.
+mi_seen=0; mi_root=0; mi_src=0; mi_deps=0; mi_cmd=0
+while read -r a b c d mp opts rest || [ -n "${a:-}" ]; do
+  r=" $rest"; sep="${r#* - }"; fst="${sep%% *}"
+  if [ -z "$mp" ] || [ -z "$opts" ] || [ "$sep" = "$r" ] || [ -z "$fst" ]; then
+    echo "malformed mount record: $a $b $c $d $mp $opts $rest"; fail=1; continue
+  fi
+  mi_seen=$((mi_seen + 1))
+  case "$mp" in
+    /) mi_root=1
+       case "$fst" in overlay|fuse.fuse-overlayfs) ;; *) echo "rootfs is $fst, expected overlay"; fail=1 ;; esac
+       case ",$opts," in *,ro,*) ;; *) echo "rootfs is not read-only"; fail=1 ;; esac ;;
+    /job) ;;
+    # The job binds the entrypoint makes in phase 2 (chatty-kathy#13): exactly these three mountpoints and no
+    # others, each with the options the entrypoint gives it: -v src:/job/src:rw, -v deps:/job/deps:rw,
+    # -v command-file:/run/ra-command:ro. Checked by option, not by filesystem type.
+    /job/src|/job/deps) if [ "$mp" = /job/src ]; then mi_src=1; else mi_deps=1; fi
+       case ",$opts," in *,rw,*) ;; *) echo "$mp must be read-write (options: $opts)"; fail=1 ;; esac ;;
+    /run/ra-command) mi_cmd=1
+       case ",$opts," in *,ro,*) ;; *) echo "/run/ra-command must be read-only (options: $opts)"; fail=1 ;; esac
+       case ",$opts," in *,rw,*) echo "/run/ra-command must be read-only (options: $opts)"; fail=1 ;; esac ;;
+    /scratch|/tmp|/run|/var/tmp) [ "$fst" = tmpfs ] || { echo "$mp is $fst, expected tmpfs"; fail=1; } ;;
+    /proc|/proc/*|/sys|/sys/*|/dev|/dev/*) ;;
+    /etc/passwd|/etc/group|/etc/hosts|/etc/resolv.conf|/etc/hostname|/run/.containerenv|/run/secrets) ;;
+    *) echo "unexpected mount: $mp ($fst)"; fail=1 ;;
+  esac
+done </proc/self/mountinfo
+[ "$mi_seen" -gt 0 ] || { echo "no valid mount records read from /proc/self/mountinfo"; fail=1; }
+[ "$mi_root" -eq 1 ] || { echo "no root mount record in /proc/self/mountinfo"; fail=1; }
+[ "$mi_seen" -ge 4 ] || { echo "only $mi_seen valid mount records (expected at least 4)"; fail=1; }
+# The three job mounts must all be present: a missing one means the job layout is not what the entrypoint builds.
+[ "$mi_src" -eq 1 ] || { echo "/job/src mount is missing"; fail=1; }
+[ "$mi_deps" -eq 1 ] || { echo "/job/deps mount is missing"; fail=1; }
+[ "$mi_cmd" -eq 1 ] || { echo "/run/ra-command mount is missing"; fail=1; }
+# end 3. mounts
+# 4. writes outside the job directory and the tmpfs fail
+for p in /ra-selftest /usr/ra-selftest /etc/ra-selftest /var/ra-selftest /opt/ra-selftest /home/ra-selftest /srv/ra-selftest /root/ra-selftest; do
+  if touch "$p" 2>/dev/null; then echo "write outside the allowed set succeeded: $p"; fail=1; rm -f "$p"; fi
+done
+# 5. the job tree and the scratch space are writable, and TMPDIR/HOME really exist there
+touch /job/src/ra-write-test || { echo "job tree not writable"; fail=1; }
+[ -f /job/src/keepme.txt ] || { echo "keepme.txt missing"; fail=1; }
+case "$TMPDIR" in /scratch/*) ;; *) echo "TMPDIR not in scratch: $TMPDIR"; fail=1 ;; esac
+[ -d "$TMPDIR" ] && touch "$TMPDIR/ra-write-test" 2>/dev/null || { echo "TMPDIR is not a writable directory: $TMPDIR (the scratch tmpfs must let the job user create it)"; fail=1; }
+[ -d "$HOME" ] && touch "$HOME/ra-write-test" 2>/dev/null || { echo "HOME is not a writable directory: $HOME"; fail=1; }
+# 6. things that must not have been sent
+for p in /job/src/.git /job/src/.env /job/src/id_ed25519 /job/src/node_modules /job/src/escape-link; do
+  [ ! -e "$p" ] && [ ! -L "$p" ] || { echo "present but must not be: $p"; fail=1; }
+done
+# 7. no network interface except lo
+n="$(ls /sys/class/net | tr "\n" " ")"
+[ "$n" = "lo " ] || { echo "interfaces: $n"; fail=1; }
+# 8. environment: nothing from the client, no host username, no secret-looking names
+if env | grep -q "RA_SELFTEST"; then echo "a client variable reached the container"; fail=1; fi
+if env | grep -Fqw -- "@LOCALUSER@"; then echo "the client user name appears in the environment"; fail=1; fi
+if env | grep -Fqw -- "@RUNNERUSER@"; then echo "the runner user name appears in the environment"; fail=1; fi
+if env | grep -Eiq "token|secret|password|api_key|ssh_|doppler"; then echo "secret-looking env var present"; fail=1; fi
+[ "$HOME" = /scratch/home ] || { echo "HOME is $HOME, expected /scratch/home"; fail=1; }
+if [ "$fail" -ne 0 ]; then diag; fi
+exit "$fail"
+EOS
+)"
+    iso_script="${iso_script//@HOMEP@/$home_p}"
+    iso_script="${iso_script//@BASEP@/$base_p}"
+    iso_script="${iso_script//@CID@/$cid}"
+    iso_script="${iso_script//@LOCALUSER@/$local_user}"
+    iso_script="${iso_script//@RUNNERUSER@/$runner_user}"
+    R --no-deps --timeout 60 --cpus 2 --memory 4g "$repo" -- bash -c "$iso_script" >"$work/o4" 2>"$work/e4"
+    rc=$?
+    expect_rc "filesystem and environment isolation" 0 $rc
+    [ "$rc" -eq 0 ] || { sed 's/^/        /' "$work/o4"; sed 's/^/        stderr: /' "$work/e4" | tail -n 20; }
+    note_job "$work/e4"
+    R --raw "canary-rm $cid" >/dev/null 2>&1 || bad "canary removal" "could not remove the marker files on the runner (name .ra-canary-$cid in its home and base directory)"
+else
+    [ -n "$home_p" ] || bad "filesystem and environment isolation" "canary could not be planted (is the runner entrypoint up to date? re-run setup-all.sh from phase tools)"
+fi
+
+# 4. malformed and escaping requests are refused by the forced command
+for req in 'rm ../../etc' 'rm ....................' 'bash -c id' 'ping; id' 'put $(id)' 'get 0000000000000000 ../../etc/passwd' 'get 0000000000000000 /etc/passwd'; do
+    R --raw "$req" >/dev/null 2>"$work/er"
+    rc=$?
+    if [ "$rc" -eq 2 ]; then ok "refused: $req"; else bad "refused: $req" "exit $rc, wanted 2"; fi
+done
+
+# 5. a worktree outside the dev folder is refused locally, nothing is sent
+git -C "$outside" init -q
+R --no-deps "$outside" -- true >/dev/null 2>"$work/e5"
+expect_rc "worktree outside the dev folder refused" 2 $?
+
+# 6. result allowlist: the one named file comes back, an escaping name is refused
+R --no-deps --timeout 60 --cpus 2 --memory 4g --fetch out/result.txt --fetch-to "$work/fetched" "$repo" -- \
+    bash -c 'mkdir -p out && echo selftest-result > out/result.txt && echo other > out/other.txt' >/dev/null 2>"$work/e6"
+rc=$?
+note_job "$work/e6"
+if [ "$rc" -eq 0 ] && [ "$(cat "$work/fetched/out/result.txt" 2>/dev/null)" = "selftest-result" ] && [ ! -e "$work/fetched/out/other.txt" ]; then
+    ok "only the allowlisted result file came back"
+else
+    bad "result allowlist" "exit $rc"
+fi
+R --no-deps --fetch ../escape "$repo" -- true >/dev/null 2>&1
+expect_rc "escaping --fetch path refused" 2 $?
+
+# 7. timeout: 5 seconds against a 60 second sleep must give 124 quickly
+start=$SECONDS
+R --no-deps --timeout 5 --cpus 1 --memory 2g "$repo" -- sleep 60 >/dev/null 2>"$work/e7"
+rc=$?
+note_job "$work/e7"
+elapsed=$((SECONDS - start))
+if [ "$rc" -eq 124 ] && [ "$elapsed" -lt 120 ]; then ok "timeout kills a hung job (exit 124 in ${elapsed}s)"; else bad "timeout" "exit $rc after ${elapsed}s"; fi
+
+# 9. privacy gate: private folders and non-public repos are refused locally
+# (--plan, so nothing connects). Each refusal must be exit 2.
+priv() { # NAME WANT_RC DENY_CONTENT [ENV=VALUE]
+    local name="$1" want="$2" content="$3" mode="${4:-strict}" rc
+    printf '%s\n' "$content" >"$work/deny-case"
+    RA_REMOTE_DENY="$work/deny-case" RA_REMOTE_PRIVATE_CHECK="$mode" R --plan "$repo" -- true >/dev/null 2>"$work/ep"
+    rc=$?
+    if [ "$rc" -eq "$want" ]; then ok "privacy gate: $name"; else bad "privacy gate: $name" "exit $rc, wanted $want"; fi
+}
+priv "no remote, empty deny list passes" 0 ""
+priv "folder deny list refuses the worktree path" 2 "path $repo"
+priv "folder deny list refuses a parent folder" 2 "path $DEV_ROOT"
+git -C "$repo" remote add ra-selftest-remote "git@github.com:Ra-Selftest-Owner/ra-selftest-repo.git"
+priv "listed repo is refused (case-insensitive)" 2 "repo ra-selftest-owner/RA-SELFTEST-REPO"
+priv "listed owner is refused" 2 "owner ra-selftest-owner"
+priv "unlisted GitHub repo passes the deny file (visibility call skipped in --plan)" 0 "owner someone-else"
+git -C "$repo" remote set-url ra-selftest-remote "https://example.invalid/x/y.git"
+priv "non-GitHub remote is refused in strict mode" 2 ""
+priv "non-GitHub remote passes in deny-only mode" 0 "" deny-only
+git -C "$repo" remote remove ra-selftest-remote
+printf 'bogus line\n' >"$work/deny-bad"
+RA_REMOTE_DENY="$work/deny-bad" R --plan "$repo" -- true >/dev/null 2>&1
+expect_rc "malformed deny file refuses" 2 $?
+RA_REMOTE_DENY="$work/does-not-exist" R --plan "$repo" -- true >/dev/null 2>&1
+expect_rc "missing deny file refuses" 2 $?
+
+# 8. cleanup: every job directory this run made is gone on the runner
+if [ "${#jobs_seen[@]}" -eq 0 ]; then
+    bad "cleanup" "no job ids were captured"
+else
+    left=0
+    for j in "${jobs_seen[@]}"; do
+        st="$(R --job-exists "$j" 2>/dev/null || echo unknown)"
+        [ "$st" = "gone" ] || {
+            left=$((left + 1))
+            echo "      job $j is $st"
+        }
+    done
+    if [ "$left" -eq 0 ]; then ok "all ${#jobs_seen[@]} job directories removed"; else bad "cleanup" "$left job dir(s) remain"; fi
+fi
+
+echo
+echo "selftest: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]

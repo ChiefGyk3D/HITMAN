@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: Apache-2.0
+# Test fixture: a minimal VALID manifest whose checks only need `echo`. Fake pins; never installed.
+
+schema_version = "1"
+
+[[tool]]
+name = "debian"
+kind = "image"
+version = "13"
+released = "2020-01-01"
+ref = "docker.io/library/debian:test"
+digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+purpose = "test fixture entry for debian"
+check = "echo debian-ok"
+expect = "debian-ok"
+
+[[tool]]
+name = "node"
+kind = "image"
+version = "24.1.0"
+released = "2020-01-01"
+ref = "docker.io/library/node:test"
+digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+purpose = "test fixture entry for node"
+check = "echo node-ok"
+expect = "node-ok"
+
+[[tool]]
+name = "uv"
+kind = "image"
+version = "0.1.0"
+released = "2020-01-01"
+ref = "ghcr.io/astral-sh/uv:test"
+digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+purpose = "test fixture entry for uv"
+check = "echo uv-ok"
+expect = "uv-ok"
+
+[[tool]]
+name = "python3.11"
+kind = "uv-python"
+version = "3.11.1"
+released = "2020-01-01"
+purpose = "test fixture entry for python3.11"
+check = "echo py3.11-ok"
+expect = "py3.11-ok"
+
+[[tool]]
+name = "python3.12"
+kind = "uv-python"
+version = "3.12.1"
+released = "2020-01-01"
+purpose = "test fixture entry for python3.12"
+check = "echo py3.12-ok"
+expect = "py3.12-ok"
+
+[[tool]]
+name = "python3.13"
+kind = "uv-python"
+version = "3.13.1"
+released = "2020-01-01"
+purpose = "test fixture entry for python3.13"
+check = "echo py3.13-ok"
+expect = "py3.13-ok"
+
+[[tool]]
+name = "curl"
+kind = "apt"
+version = "1.0-1"
+purpose = "test fixture entry for curl"
+check = "echo curl-ok"
+expect = "curl-ok"

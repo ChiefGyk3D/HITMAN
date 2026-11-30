@@ -1,0 +1,527 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Tests for homelab-identity#109: the runner tool manifest (runner/tools.toml), its reader (runner/ra-tools), the
+# image build that installs FROM it (Containerfile.runner, 05-build-image.sh), and the smoke check that runs every
+# listed tool (lib.sh smoke_tools). Plain bash; nothing here builds an image, runs podman for real, installs a
+# package or touches the network (curl is a stub that copies local files).
+#
+#   bash tests/runner/tools.sh                           run these tests alone
+#   RUNNER_DIR=/path/to/copy bash tests/runner/tools.sh  run against another copy (revert proofs)
+#
+# tests/runner/run.sh runs this script too and counts its results. Exit 0 when every test passes.
+
+set -u
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd -- "$HERE/../.." && pwd)"
+RUNNER_DIR="${RUNNER_DIR:-$REPO/runner}"
+L="$RUNNER_DIR/laptop"
+RT="$RUNNER_DIR/ra-tools"
+MF="$RUNNER_DIR/tools.toml"
+# shellcheck source=common.sh
+. "$HERE/common.sh"
+
+# ======================= (A) the real manifest ============================================================
+rc_is "manifest: the real tools.toml validates" 0 "$RT" validate "$MF"
+check "manifest: it was collected (a non-trivial number of tools and locked packages)" bash -c '[ "$("$1" smoke-list "$2" | wc -l)" -ge 25 ] && [ "$("$1" dump "$2" | grep -c "^pip_dep.*name")" -ge 10 ]' _ "$RT" "$MF"
+
+# every tool the brief named, plus what the audit of python-ci, bash-ci, tofu-ci and arduino-ci found
+have_tool() { "$RT" smoke-list "$MF" | cut -f1 | grep -Fxq -- "$1"; }
+for t in git curl uv python3.11 python3.12 python3.13 node ruff mypy pytest gh shellcheck bats jq yq \
+    pytest-xdist yamllint shfmt actionlint zizmor tofu tflint arduino-cli chromium; do
+    check "manifest: lists $t" have_tool "$t"
+done
+check_not "manifest: guard bites on a tool that is not listed" have_tool "no-such-tool"
+
+# the parser must agree with a real TOML parser on every key and value
+parity() {
+    python3 -I - "$1" "$2" <<'PYEOF'
+import subprocess, sys, tomllib
+rt, mf = sys.argv[1:3]
+data = tomllib.load(open(mf, "rb"))
+rows = subprocess.run([rt, "dump", mf], capture_output=True, text=True, check=True).stdout.splitlines()
+got = {}
+for r in rows:
+    t, i, k, v = r.split("\t", 3)
+    got[(t, int(i), k)] = v
+want = {}
+for t in ("tool", "pip_dep"):
+    for n, rec in enumerate(data.get(t, []), 1):
+        for k, v in rec.items():
+            want[(t, n, k)] = ",".join(v) if isinstance(v, list) else v
+want[("top", 0, "schema_version")] = data["schema_version"]
+sys.exit(0 if got == want and len(want) > 100 else 1)
+PYEOF
+}
+check "manifest: ra-tools parses exactly what python tomllib parses" parity "$RT" "$MF"
+printf 'schema_version = "1"\nx = { a = "b" }\n' >"$T/inline.toml"
+check_not "manifest: the parity guard bites on a file python reads but ra-tools refuses" parity "$RT" "$T/inline.toml"
+
+# the pins that matter, read from the manifest itself
+check "manifest: every download has a 64-hex sha256 and an https url with {version}" bash -c '
+    n=0; while IFS=$'"'"'\t'"'"' read -r t i k v; do
+        [ "$t" = tool ] || continue
+        case "$k" in sha256) [[ $v =~ ^[0-9a-f]{64}$ ]] || exit 1; n=$((n+1)) ;; url) [[ $v == https://*"{version}"* ]] || exit 1 ;; esac
+    done < <("$1" dump "$2"); [ "$n" -ge 8 ]' _ "$RT" "$MF"
+apt_pinned() { "$RT" record "$MF" | awk '$1 == "apt" { if ($3 !~ /[-+]/) bad = 1; n++ } END { exit (bad || n < 10) }'; }
+check "manifest: every apt tool is pinned to an exact Debian version" apt_pinned
+check "manifest: the Python entries check the absolute /usr/local/bin path the entrypoint uses" bash -c '
+    for m in 3.11 3.12 3.13; do "$1" smoke-list "$2" | grep -Fq "python$m"$'"'"'\t'"'"'"/usr/local/bin/python$m --version"$'"'"'\t'"'"'"Python $m." || exit 1; done' _ "$RT" "$MF"
+check "manifest: no download or apt version is the word latest" bash -c '! "$1" record "$2" | grep -qiw latest' _ "$RT" "$MF"
+
+# ======================= (B) the validator refuses what it must ===========================================
+mut() { # NAME SED-EXPRESSION -> mutated copy of the manifest at $T/NAME.toml
+    sed -e "$2" "$MF" >"$T/$1.toml"
+    if cmp -s "$MF" "$T/$1.toml"; then echo "mutation $1 changed nothing" >&2; return 1; fi
+}
+refused() { # NAME SED -> passes when the mutated manifest is refused with exit 2
+    mut "$1" "$2" || { bad "validator: $1 (mutation did not apply)"; return; }
+    rc_is "validator: refuses $1" 2 "$RT" validate "$T/$1.toml"
+}
+refused "a bad schema version" 's/^schema_version = "1"/schema_version = "2"/'
+refused "version latest" '0,/^version = "[0-9][^"]*"/s//version = "latest"/'
+refused "a short sha256" '0,/^sha256 = "[0-9a-f]\{64\}"/s//sha256 = "abc"/'
+refused "an uppercase sha256" 's/^sha256 = "8c3be12b/sha256 = "8C3BE12B/'
+refused "an http download url" '0,/^url = "https:/s//url = "http:/'
+refused "a download url without {version}" '0,/^url = "https:/s/{version}/x/g'
+refused "a shell metacharacter in a check" '0,/^check = "node --version"/s//check = "node --version; id"/'
+refused "a quote in an expected string" "0,/^expect = \"v24.22.3\"/s//expect = \"v24'.22.3\"/"
+refused "a dollar sign in a check" '0,/^check = "uv --version"/s//check = "uv $HOME"/'
+refused "an unknown kind" '0,/^kind = "apt"/s//kind = "snap"/'
+refused "an unknown key" '0,/^purpose = /s//extra = "x"\npurpose = /'
+refused "a duplicated tool name" '0,/^name = "git"/s//name = "curl"/'
+refused "a member with .." '0,/^member = "actionlint"/s//member = "..\/actionlint"/'
+refused "an image digest that is not a sha256" '0,/^digest = "sha256:[0-9a-f]\{64\}"/s//digest = "sha256:abc"/'
+refused "a missing required tool (python3.12)" '/^name = "python3.12"/s/python3.12/pythonX.12/'
+refused "a zip download without unzip" 's/^name = "unzip"/name = "unzipx"/'
+refused "a pip tool whose lock entry is gone" '/^\[\[pip_dep\]\]/,$ s/^name = "zizmor"/name = "zizmor-gone"/'
+refused "an inline table" '0,/^purpose = /s//inline = { a = "b" }\npurpose = /'
+refused "a multi-line array" '0,/^sha256 = \[/s//sha256 = [\n/'
+refused "a string escape" '0,/^purpose = "/s//purpose = "a\\\\n/'
+refused "a stray table header" '0,/^\[\[pip_dep\]\]/s//[other]\n[[pip_dep]]/'
+printf '' >"$T/empty.toml"
+rc_is "validator: refuses an empty manifest" 2 "$RT" validate "$T/empty.toml"
+ln -s "$MF" "$T/link.toml"
+rc_is "validator: refuses a symlink" 2 "$RT" validate "$T/link.toml"
+rc_is "validator: refuses a missing file" 2 "$RT" validate "$T/does-not-exist.toml"
+rc_is "validator: an unknown command is refused" 2 "$RT" frobnicate "$MF"
+
+# ---- the 7-day hold (Daybreak round 1 (f)) ----------------------------------------------------------------
+TODAY="$(date -u +%F)"
+day_ago() { date -u -d "$TODAY - $1 days" +%F; }
+# rel_of NAME DATE: $T/hold.toml is the manifest with that date as the released date of the first tool NAME
+rel_of() {
+    awk -v n="$1" -v d="$2" 'BEGIN { RS = ""; ORS = "\n\n" } { if ($0 ~ ("(^|\n)name = \"" n "\"\n") && $0 !~ /pip_dep/ && !done) { sub(/released = "[^"]*"/, "released = \"" d "\""); done = 1 } print }' "$MF" >"$T/hold.toml"
+    grep -Fq "released = \"$2\"" "$T/hold.toml"
+}
+rel_of gh "$(day_ago 0)"
+rc_is "hold: a release published today is refused" 2 "$RT" validate "$T/hold.toml"
+check "hold: the refusal names the tool and the rule" bash -c 'grep -q "tool gh: released .* less than 7 days" <<<"$1"' _ "$OUT"
+rel_of gh "$(day_ago 6)"
+rc_is "hold: a release 6 days old is refused" 2 "$RT" validate "$T/hold.toml"
+rel_of gh "$(day_ago 7)"
+rc_is "hold: a release exactly 7 days old passes" 0 "$RT" validate "$T/hold.toml"
+rel_of gh "$(date -u -d "$TODAY + 2 days" +%F)"
+rc_is "hold: a release dated in the future is refused" 2 "$RT" validate "$T/hold.toml"
+rel_of gh "2026-02-30"
+rc_is "hold: an impossible date is refused" 2 "$RT" validate "$T/hold.toml"
+rel_of ruff "$(day_ago 1)"
+rc_is "hold: a too-new pip tool is refused" 2 "$RT" validate "$T/hold.toml"
+rel_of node "$(day_ago 1)"
+rc_is "hold: a too-new image is refused" 2 "$RT" validate "$T/hold.toml"
+rel_of python3.13 "$(day_ago 1)"
+rc_is "hold: a too-new uv Python is refused" 2 "$RT" validate "$T/hold.toml"
+awk -v d="$(day_ago 2)" 'BEGIN { RS = ""; ORS = "\n\n" } /name = "pluggy"/ && /pip_dep/ { sub(/released = "[^"]*"/, "released = \"" d "\"") } { print }' "$MF" >"$T/hold-dep.toml"
+rc_is "hold: a too-new locked dependency is refused" 2 "$RT" validate "$T/hold-dep.toml"
+# waive NAME DATE REASON: that date plus a hold_waiver line (none when REASON is empty)
+waive() {
+    awk -v n="$1" -v d="$2" -v w="$3" 'BEGIN { RS = ""; ORS = "\n\n" } { if ($0 ~ ("(^|\n)name = \"" n "\"\n") && $0 !~ /pip_dep/ && !done) { sub(/released = "[^"]*"/, "released = \"" d "\""); if (w != "") sub(/\nreleased/, "\nhold_waiver = \"" w "\"\nreleased"); done = 1 } print }' "$MF" >"$T/waive.toml"
+}
+waive gh "$(day_ago 1)" "Critical fix for a token leak in the CLI"
+rc_is "hold: a too-new entry with a recorded waiver passes" 0 "$RT" validate "$T/waive.toml"
+check "hold: validate names the waived entry" bash -c 'grep -q "hold waived for: tool gh" <<<"$1"' _ "$OUT"
+waive gh "$(day_ago 1)" "short"
+rc_is "hold: a waiver under 12 characters is refused" 2 "$RT" validate "$T/waive.toml"
+waive gh "$(day_ago 30)" "Critical fix for a token leak in the CLI"
+rc_is "hold: a waiver on an entry that already passes is refused as stale" 2 "$RT" validate "$T/waive.toml"
+# norelease NAME: $T/norel.toml without the released line of the first tool NAME
+norelease() {
+    awk -v n="$1" 'BEGIN { RS = ""; ORS = "\n\n" } { if ($0 ~ ("(^|\n)name = \"" n "\"\n") && $0 !~ /pip_dep/ && !done) { sub(/\nreleased = "[^"]*"/, ""); done = 1 } print }' "$MF" >"$T/norel.toml"
+    ! cmp -s "$MF" "$T/norel.toml"
+}
+for n in gh shellcheck ruff node python3.12; do
+    norelease "$n" || bad "hold: mutation for $n did not apply"
+    rc_is "hold: $n without a released key is refused" 2 "$RT" validate "$T/norel.toml"
+done
+awk 'BEGIN { RS = ""; ORS = "\n\n" } /name = "pluggy"/ && /pip_dep/ { sub(/\nreleased = "[^"]*"/, "") } { print }' "$MF" >"$T/norel-dep.toml"
+rc_is "hold: a locked dependency without a released key is refused" 2 "$RT" validate "$T/norel-dep.toml"
+rc_is "hold: validate passes the real manifest" 0 "$RT" validate "$MF"
+check "hold: the apt tools are named as the manual-review class" bash -c 'grep -q "manual review (apt" <<<"$1" && grep -q " git " <<<"$1" && grep -q "chromium" <<<"$1"' _ "$OUT"
+every_dated() { # every non-apt tool and every locked package of the real manifest carries released
+    "$RT" dump "$MF" | awk -F'\t' '
+        $1 == "tool" { if ($3 == "kind") kind[$2] = $4; if ($3 == "released") rel[$2] = 1 }
+        $1 == "pip_dep" { dep[$2] = 1; if ($3 == "released") drel[$2] = 1 }
+        END { for (i in kind) if (kind[i] != "apt" && !(i in rel)) bad = 1
+              for (i in dep) if (!(i in drel)) bad = 1
+              exit bad }'
+}
+check "hold: every non-apt entry of the real manifest carries a released date" every_dated
+check "docs: runner-tools.md documents released, hold_waiver, requires and the apt manual-review class" bash -c 'for w in "\`released\`" "\`hold_waiver\`" "manual-review" "\`requires\`"; do grep -Fq -- "$w" "$1" || exit 1; done' _ "$REPO/docs/runner-tools.md"
+
+# ---- the pip closure (Daybreak round 1 (d)) ----------------------------------------------------------------
+drop_dep() { # NAME: $T/nodep.toml without that [[pip_dep]]
+    awk -v n="$1" 'BEGIN { RS = ""; ORS = "\n\n" } !($0 ~ ("(^|\n)name = \"" n "\"\n") && $0 ~ /pip_dep/)' "$MF" >"$T/nodep.toml"
+    ! cmp -s "$MF" "$T/nodep.toml"
+}
+for d in typing-extensions librt pluggy execnet pyyaml; do
+    drop_dep "$d" || bad "closure: mutation for $d did not apply"
+    rc_is "closure: deleting the transitive-only lock entry $d fails validation" 2 "$RT" validate "$T/nodep.toml"
+    check "closure: the failure for $d names the package that needs it" bash -c 'grep -q "requires $1, which is not in the lock" <<<"$2"' _ "$d" "$OUT"
+done
+# the build step: `uv pip check` runs after the hashed install, and a failure stops the build before any link is made
+UVB="$T/uvstub"
+mkdir -p "$UVB/bin" "$UVB/links"
+cat >"$UVB/bin/uv" <<'EOUV'
+#!/bin/sh
+echo "$*" >>"$UVLOG"
+case "$1 $2" in
+    "venv "*) for a in "$@"; do d="$a"; done; mkdir -p "$d/bin"; for e in python ruff mypy pytest yamllint zizmor; do : >"$d/bin/$e"; chmod +x "$d/bin/$e"; done ;;
+    "pip install") exit 0 ;;
+    "pip check") [ -z "${UV_CHECK_FAIL:-}" ] || { echo "Found 1 incompatibility" >&2; exit 1; } ;;
+esac
+EOUV
+chmod +x "$UVB/bin/uv"
+: >"$UVB/uv.log"
+rc_is "closure: install-pip with a consistent environment succeeds" 0 env UVLOG="$UVB/uv.log" PATH="$UVB/bin:$PATH" "$RT" install-pip "$MF" "$UVB/venv" "$UVB/links"
+check "closure: uv pip check runs after the hashed install and before the links" bash -c '
+    i="$(grep -n "^pip install" "$1" | head -n1 | cut -d: -f1)"; c="$(grep -n "^pip check" "$1" | head -n1 | cut -d: -f1)"
+    [ -n "$i" ] && [ -n "$c" ] && [ "$i" -lt "$c" ] && [ "$(ls "$2" | wc -l)" -eq 5 ]' _ "$UVB/uv.log" "$UVB/links"
+rm -rf "$UVB/venv" "$UVB/links"
+mkdir -p "$UVB/links"
+rc_is "closure: a failing uv pip check stops the build (exit 2)" 2 env UV_CHECK_FAIL=1 UVLOG="$UVB/uv.log" PATH="$UVB/bin:$PATH" "$RT" install-pip "$MF" "$UVB/venv" "$UVB/links"
+check "closure: no tool link was made after the failed check, and the failure says why" bash -c '[ -z "$(ls "$1")" ] && grep -q "pip check failed" <<<"$2"' _ "$UVB/links" "$OUT"
+
+# ======================= (C) the build installs FROM the manifest ========================================
+CF="$RUNNER_DIR/Containerfile.runner"
+RAW_VERSIONS() { "$RT" record "$MF" | awk '$1=="apt" || $1=="pip" || $1=="download" { print $3 }'; }
+no_second_list() { # FILE: no tool pin of the manifest is written down in another file
+    local f="$1" v
+    while IFS= read -r v; do
+        [ -n "$v" ] || continue
+        grep -Fq -- "$v" "$f" && { echo "second list: $v is in $f"; return 1; }
+    done < <(RAW_VERSIONS)
+    return 0
+}
+check "Containerfile: holds no tool version of its own (the manifest is the only list)" no_second_list "$CF"
+{ cat "$CF"; echo '# chromium=156.0.8078.108-1~deb13u1'; } >"$T/cf-second"
+check_not "Containerfile: second-list guard bites when a pinned version is copied into it" no_second_list "$T/cf-second"
+check "05: holds no tool version of its own" no_second_list "$L/05-build-image.sh"
+check "lib.sh: holds no tool version of its own" no_second_list "$L/lib.sh"
+
+installs_from_manifest() { # FILE
+    local f="$1"
+    grep -Fq 'COPY --chmod=0755 ra-tools /usr/local/bin/ra-tools' "$f" &&
+        grep -Fq 'COPY --chmod=0444 tools.toml /usr/share/ra-runner/tools.toml' "$f" &&
+        grep -Fq 'ra-tools install-apt /usr/share/ra-runner/tools.toml' "$f" &&
+        grep -Fq 'ra-tools install-downloads /usr/share/ra-runner/tools.toml /usr/local/bin' "$f" &&
+        grep -Fq 'ra-tools install-pip /usr/share/ra-runner/tools.toml /opt/ra-tools /usr/local/bin' "$f" &&
+        grep -Fq 'ra-tools record /usr/share/ra-runner/tools.toml' "$f" &&
+        ! grep -Eq 'apt-get install|pip install|uv pip install|npm (i|install)' <(grep -v '^#' "$f") &&
+        ! grep -Eq '^(RUN|\s).*\bcurl\b.*https?://' <(grep -v '^#' "$f")
+}
+check "Containerfile: installs apt, downloads and Python tools through ra-tools, and runs no install of its own" installs_from_manifest "$CF"
+grep -v 'ra-tools install-pip' "$CF" >"$T/cf-nopip"
+check_not "Containerfile: guard bites when the Python tool step is removed" installs_from_manifest "$T/cf-nopip"
+{ cat "$CF"; echo 'RUN apt-get install -y --no-install-recommends vim'; } >"$T/cf-aptget"
+check_not "Containerfile: guard bites on an unpinned apt-get install added beside the manifest" installs_from_manifest "$T/cf-aptget"
+{ cat "$CF"; echo 'RUN curl -fsSL https://example.invalid/tool -o /usr/local/bin/tool'; } >"$T/cf-curl"
+check_not "Containerfile: guard bites on a download added beside the manifest" installs_from_manifest "$T/cf-curl"
+
+wired_05() { # FILE
+    local f="$1"
+    grep -Fq '"$RA_TOOLS" validate "$MANIFEST"' "$f" &&
+        grep -Fq 'mapfile -t BUILD_ARGS < <("$RA_TOOLS" build-args "$MANIFEST")' "$f" &&
+        grep -Fq 'for kv in "${BUILD_ARGS[@]}"; do build+=(--build-arg "$kv"); done' "$f" &&
+        grep -Fq 'export RA_TOOLS_MANIFEST="$MANIFEST" RA_TOOLS' "$f"
+}
+check "05: validates the manifest and takes every build argument from it" wired_05 "$L/05-build-image.sh"
+grep -v '"$RA_TOOLS" validate' "$L/05-build-image.sh" >"$T/05-novalidate"
+check_not "05: guard bites on a copy that does not validate the manifest" wired_05 "$T/05-novalidate"
+check "04: stages ra-tools and tools.toml for the runner user and verifies them with the other source files" bash -c '
+    grep -Fq "ra-build-requires ra-tools tools.toml Containerfile.runner" "$1" && grep -Fq "\"\$BASE/build/tools.toml\"" "$1" && grep -Fq "\"\$BASE/build/ra-tools\"" "$1"' _ "$L/04-install-runner-tools.sh"
+check "setup-all: lists ra-tools and tools.toml in its checks and its record gate" bash -c '[ "$(grep -c "ra-tools\" \"\$SRC_PARENT/tools.toml" "$1")" -eq 2 ]' _ "$L/setup-all.sh"
+
+# build arguments agree with the manifest
+check "build-args: every Containerfile ARG that 05 passes is produced by the manifest" bash -c '
+    args="$("$1" build-args "$2" | cut -d= -f1 | sort | tr "\n" " ")"
+    want="DEBIAN_IMAGE NODE_IMAGE PY311_VERSION PY312_VERSION PY313_VERSION UV_IMAGE UV_VERSION "
+    [ "$args" = "$want" ] && for a in $want; do grep -Eq "^ARG $a\$" "$3" || exit 1; done' _ "$RT" "$MF" "$CF"
+check "build-args: the images are pinned by digest" bash -c '"$1" build-args "$2" | grep -E "_IMAGE=" | grep -Ec "@sha256:[0-9a-f]{64}$" | grep -qx 3' _ "$RT" "$MF"
+
+# ======================= (D) the install commands ===========================================================
+DRY() { RA_TOOLS_DRY=1 "$RT" "$@"; }
+rc_is "install-apt (dry): prints one apt-get install" 0 env RA_TOOLS_DRY=1 "$RT" install-apt "$MF"
+apt_ok() { # every apt tool at its exact version, nothing else on the install line
+    local line n=0 name ver kind
+    line="$(grep '^+ apt-get install' <<<"$1")"
+    while read -r kind name ver; do
+        [ "$kind" = apt ] || continue
+        grep -Fq -- " $name=$ver" <<<"$line" || return 1
+        n=$((n + 1))
+    done < <("$RT" record "$MF")
+    [ "$n" -ge 10 ] && [ "$(grep -o ' [a-z0-9.+-]*=' <<<"$line" | wc -l)" -eq "$n" ]
+}
+check "install-apt: every apt tool of the manifest is installed at its exact version, and nothing else" apt_ok "$OUT"
+check_not "install-apt: guard bites when one pin is missing from the line" apt_ok "${OUT//git=/gitx}"
+dl_ok() {
+    local out="$1" name ver sha n=0
+    while IFS=$'\t' read -r t i k v; do
+        case "$t.$k" in tool.sha256) grep -Fq -- "$v" <<<"$out" || return 1; n=$((n + 1)) ;; esac
+    done < <("$RT" dump "$MF")
+    [ "$n" -ge 8 ] && [ "$(grep -c '^+ install -m 0755' <<<"$out")" -eq "$n" ] && [ "$(grep -c 'tlsv1.2' <<<"$out")" -eq "$n" ]
+}
+rc_is "install-downloads (dry): plans every download" 0 env RA_TOOLS_DRY=1 "$RT" install-downloads "$MF" "$T/dry-bin"
+check "install-downloads: each download is fetched over https and checked against its manifest sha256, and installed" dl_ok "$OUT"
+check_not "install-downloads: guard bites when a checksum line is missing" dl_ok "$(grep -v 'shellcheck' <<<"$OUT")"
+rc_is "install-pip (dry): plans the venv, the hashed install and the links" 0 env RA_TOOLS_DRY=1 "$RT" install-pip "$MF" /opt/ra-tools "$T/dry-bin"
+pip_ok() {
+    local out="$1"
+    grep -Fq -- '--require-hashes --no-deps --only-binary :all:' <<<"$out" &&
+        grep -Fq -- '--python /usr/local/bin/python3.13' <<<"$out" &&
+        [ "$(grep -c '^+ ln -s /opt/ra-tools/bin/' <<<"$out")" -eq 5 ]
+}
+check "install-pip: hashes required, wheels only, no dependency resolution, five tool links" pip_ok "$OUT"
+check_not "install-pip: guard bites when --require-hashes is dropped" pip_ok "${OUT//--require-hashes/}"
+check "install-pip: the lock written for uv carries a hash for every package" bash -c '
+    RA_TOOLS_DRY=1 "$1" install-pip "$2" /opt/ra-tools "$3" >/dev/null
+    n="$("$1" dump "$2" | grep -c "^pip_dep.*name")"; h="$("$1" dump "$2" | awk -F"\t" "\$1==\"pip_dep\" && \$3==\"sha256\" { c += split(\$4, a, \",\") } END { print c }")"
+    [ "$n" -ge 10 ] && [ "$h" -ge "$n" ]' _ "$RT" "$MF" "$T/dry-bin"
+
+# the real download step, with a stub curl that serves local files: verify, unpack, install; refuse a wrong checksum
+dlroot="$T/dl"
+mkdir -p "$dlroot/srv" "$dlroot/stub" "$dlroot/bin"
+cat >"$dlroot/stub/xz" <<'EOF'
+#!/bin/sh
+# Test-only compressor/decompressor: tar still exercises its -J path, while the fixture stays independent of host xz.
+while [ $# -gt 0 ]; do shift; done
+exec cat
+EOF
+cat >"$dlroot/stub/gzip" <<'EOF'
+#!/bin/sh
+# Keep the tar.gz fixture independent of the host gzip package, as the xz fixture is above.
+while [ $# -gt 0 ]; do shift; done
+exec cat
+EOF
+cat >"$dlroot/stub/unzip" <<'EOF'
+#!/usr/bin/env python3
+import pathlib
+import sys
+import zipfile
+
+archive = pathlib.Path(sys.argv[-4])
+member = sys.argv[-3]
+dest = pathlib.Path(sys.argv[-1])
+dest.mkdir(parents=True, exist_ok=True)
+with zipfile.ZipFile(archive) as source:
+    (dest / pathlib.Path(member).name).write_bytes(source.read(member))
+EOF
+chmod +x "$dlroot/stub/gzip" "$dlroot/stub/xz" "$dlroot/stub/unzip"
+printf '#!/bin/sh\necho rawtool 1.0\n' >"$dlroot/srv/rawtool_1.0"
+mkdir -p "$dlroot/pk/tool-1.0" && printf '#!/bin/sh\necho tgz 1.0\n' >"$dlroot/pk/tool-1.0/tgztool" && chmod +x "$dlroot/pk/tool-1.0/tgztool"
+PATH="$dlroot/stub:$PATH" tar -C "$dlroot/pk" -czf "$dlroot/srv/tgz-1.0.tar.gz" tool-1.0/tgztool
+PATH="$dlroot/stub:$PATH" tar -C "$dlroot/pk" -cJf "$dlroot/srv/xz-1.0.tar.xz" tool-1.0/tgztool
+python3 -I - "$dlroot" <<'PYEOF'
+import sys, zipfile
+r = sys.argv[1]
+with zipfile.ZipFile(r + "/srv/zz_1.0.zip", "w") as z:
+    z.writestr("ziptool", "#!/bin/sh\necho zip 1.0\n")
+PYEOF
+cat >"$dlroot/stub/curl" <<'EOF'
+#!/bin/sh
+# stub curl: the last https argument names a file in $SRV; -o names the output
+while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; https://*) url="$1"; shift ;; *) shift ;; esac; done
+case "$url" in https://example.invalid/*) cp "$SRV/${url##*/}" "$out" ;; *) echo "stub curl: refused $url" >&2; exit 22 ;; esac
+EOF
+chmod +x "$dlroot/stub/curl"
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+H="$(printf 'a%.0s' $(seq 1 64))"
+dltoml() { # BADSHA -> a manifest with four download kinds (raw, tar.gz, tar.xz, zip) and the helpers they need
+    local bad="${1:-}" file="$dlroot/dl.toml" s1 s2 s3 s4
+    s1="$(sha "$dlroot/srv/rawtool_1.0")"; s2="$(sha "$dlroot/srv/tgz-1.0.tar.gz")"; s3="$(sha "$dlroot/srv/xz-1.0.tar.xz")"; s4="$(sha "$dlroot/srv/zz_1.0.zip")"
+    [ -z "$bad" ] || s2="$H"
+    {
+        cat "$HERE/tools-fixture.toml"
+        for r in "raw|rawtool|raw||$s1|https://example.invalid/rawtool_{version}" "tgz|tgztool|tar.gz|tool-{version}/tgztool|$s2|https://example.invalid/tgz-{version}.tar.gz" \
+            "xzt|xztool|tar.xz|tool-{version}/tgztool|$s3|https://example.invalid/xz-{version}.tar.xz" "zipt|ziptool|zip|ziptool|$s4|https://example.invalid/zz_{version}.zip"; do
+            IFS='|' read -r n d a m s u <<<"$r"
+            printf '\n[[tool]]\nname = "%s"\nkind = "download"\nversion = "1.0"\nreleased = "2020-01-01"\nurl = "%s"\nsha256 = "%s"\narchive = "%s"\n' "$n" "$u" "$s" "$a"
+            [ -z "$m" ] || printf 'member = "%s"\n' "$m"
+            printf 'dest = "%s"\npurpose = "download test"\ncheck = "echo %s"\nexpect = "%s"\n' "$d" "$n" "$n"
+        done
+        printf '\n[[tool]]\nname = "unzip"\nkind = "apt"\nversion = "6.0-1"\npurpose = "helper"\ncheck = "echo unzip"\nexpect = "unzip"\n'
+        printf '\n[[tool]]\nname = "xz-utils"\nkind = "apt"\nversion = "5.0-1"\npurpose = "helper"\ncheck = "echo xz"\nexpect = "xz"\n'
+    } >"$file"
+}
+dltoml
+rc_is "download test manifest validates" 0 "$RT" validate "$dlroot/dl.toml"
+rc_is "install-downloads (real, stub curl): verifies, unpacks and installs all four archive kinds" 0 env PATH="$dlroot/stub:$PATH" SRV="$dlroot/srv" "$RT" install-downloads "$dlroot/dl.toml" "$dlroot/bin"
+check "install-downloads: the four binaries are installed executable and run" bash -c 'for b in rawtool tgztool xztool ziptool; do [ -x "$1/$b" ] || exit 1; done; [ "$("$1/rawtool")" = "rawtool 1.0" ] && [ "$("$1/ziptool")" = "zip 1.0" ] && [ "$("$1/xztool")" = "tgz 1.0" ]' _ "$dlroot/bin"
+rm -rf "$dlroot/bin" && mkdir "$dlroot/bin"
+dltoml bad
+rc_is "install-downloads: a wrong sha256 stops the install (exit 2)" 2 env PATH="$dlroot/stub:$PATH" SRV="$dlroot/srv" "$RT" install-downloads "$dlroot/dl.toml" "$dlroot/bin"
+check "install-downloads: nothing from the bad download is installed" bash -c '[ ! -e "$1/tgztool" ]' _ "$dlroot/bin"
+check "install-downloads: the failure names the tool" bash -c 'grep -q "tgz: sha256 mismatch" <<<"$1"' _ "$OUT"
+
+# ======================= (E) the smoke check runs every tool ================================================
+# A fake podman runs the generated script with a stub for every tool of the manifest (each prints its `expect`),
+# after checking the isolation flags. FAKE_ROOT stands in for the image's /usr/local/bin.
+SB="$T/smoke"
+mkdir -p "$SB/bin"
+cat >"$SB/bin/podman" <<'EOF'
+#!/bin/bash
+[ "$1" = run ] || exit 9
+args=" $* "
+for want in "--network none" "--read-only" "--cap-drop ALL" "--pull=never"; do
+    case "$args" in *" $want "*) ;; *) echo "isolation flag missing: $want" >&2; exit 97 ;; esac
+done
+case "$args" in *" PATH=/usr/local/bin:/usr/bin:/bin "*) ;; *) echo "wrong PATH for the tools" >&2; exit 98 ;; esac
+last="${@: -1}"
+echo "$last" >"$SMOKE_SCRIPT_LOG"
+script="$(printf '%s' "$last" | sed "s#/usr/local/bin/#$FAKE_ROOT/usr/local/bin/#g")"
+exec env -i PATH="$FAKE_ROOT/usr/local/bin:/usr/bin:/bin" sh -c "$script"
+EOF
+chmod +x "$SB/bin/podman"
+make_tool_root() { # DIR MANIFEST [MODE name] -> stubs for every tool; MODE wrong|missing breaks one tool
+    local r="$1" mf="$2" mode="${3:-}" which="${4:-}" name check expect exe
+    mkdir -p "$r/usr/local/bin"
+    while IFS=$'\t' read -r name check expect; do
+        exe="${check%% *}"; exe="${exe##*/}"
+        [ "$name" != "$which" ] || { [ "$mode" != missing ] || continue; }
+        if [ "$name" = "$which" ] && [ "$mode" = wrong ]; then expect="0.0.0-wrong"; fi
+        # tools that share an executable (dpkg-query) print every expected string, one per line
+        printf '%s\n' "$expect" >>"$r/usr/local/bin/.out.$exe"
+        printf '#!/bin/sh\n/bin/cat "$(dirname "$0")/.out.%s"\n' "$exe" >"$r/usr/local/bin/$exe"
+        chmod +x "$r/usr/local/bin/$exe"
+    done < <("$RT" smoke-list "$mf")
+}
+smoke() { # MANIFEST ROOT -> smoke_tools through the fake podman
+    FAKE_ROOT="$2" SMOKE_SCRIPT_LOG="$SB/script.log" PATH="$SB/bin:$PATH" RA_TOOLS_MANIFEST="$1" RA_TOOLS="$RT" \
+        bash -c '. "$1"; smoke_tools localhost/fake:1' _ "$L/lib.sh"
+}
+make_tool_root "$SB/ok" "$MF"
+rc_is "smoke_tools: every tool reports its pinned version -> passes" 0 smoke "$MF" "$SB/ok"
+check "smoke_tools: one ok line per tool in the manifest" bash -c '[ "$(grep -c "^ok " <<<"$1")" -eq "$("$2" smoke-list "$3" | wc -l)" ]' _ "$OUT" "$RT" "$MF"
+check "smoke_tools: the script runs the manifest's own check for the python links and for gh" bash -c 'grep -Fq "/usr/local/bin/python3.13 --version" "$1" && grep -Fq "gh --version" "$1"' _ "$SB/script.log"
+make_tool_root "$SB/wrong" "$MF" wrong ruff
+rc_is "smoke_tools: a tool with another version -> fails" 1 smoke "$MF" "$SB/wrong"
+check "smoke_tools: the failure names the tool and the wanted version" bash -c 'grep -q "FAIL ruff: wanted \[ruff 0.17.5\]" <<<"$1"' _ "$OUT"
+make_tool_root "$SB/missing" "$MF" missing shellcheck
+rc_is "smoke_tools: a tool that is not installed -> fails" 1 smoke "$MF" "$SB/missing"
+check "smoke_tools: the failure names the missing tool" bash -c 'grep -q "FAIL shellcheck" <<<"$1"' _ "$OUT"
+make_tool_root "$SB/py" "$MF" missing python3.12
+rc_is "smoke_tools: a missing /usr/local/bin/python3.12 link -> fails" 1 smoke "$MF" "$SB/py"
+check "smoke_tools: the failure names python3.12" bash -c 'grep -q "FAIL python3.12" <<<"$1"' _ "$OUT"
+rc_is "smoke_tools: refuses to run without a manifest" 1 env FAKE_ROOT="$SB/ok" PATH="$SB/bin:$PATH" RA_TOOLS="$RT" bash -c '. "$1"; smoke_tools localhost/fake:1' _ "$L/lib.sh"
+# a podman that exits 0 and prints nothing (a swallowed run) must not pass as "all tools ok"
+mkdir -p "$SB/quiet"
+printf '#!/bin/sh\nexit 0\n' >"$SB/quiet/podman"
+chmod +x "$SB/quiet/podman"
+rc_is "smoke_tools: a run that exits 0 but reports no tool -> fails" 1 env PATH="$SB/quiet:$PATH" RA_TOOLS_MANIFEST="$MF" RA_TOOLS="$RT" bash -c '. "$1"; smoke_tools localhost/fake:1' _ "$L/lib.sh"
+check "smoke_tools: that failure says how many tools passed" bash -c 'grep -q "^0 of [0-9]* tools passed" <<<"$1"' _ "$OUT"
+# the function is reached from build_check_promote, and a copy that skips it is caught
+smoke_tools_wired() { grep -q 'tools_out="$(smoke_tools "$check")"' "$1" && grep -q 'SMOKE CHECK FAILED (tool manifest)' "$1"; }
+check "lib: build_check_promote runs smoke_tools on the image under test and fails the build with it" smoke_tools_wired "$L/lib.sh"
+grep -v 'smoke_tools "$check"' "$L/lib.sh" >"$T/lib-notools"
+check_not "lib: guard bites on a copy that never calls smoke_tools" smoke_tools_wired "$T/lib-notools"
+# a smoke check that only counted exit codes would pass this one: the stub prints nothing for ruff
+mkdir -p "$SB/silent/usr/local/bin"
+cp "$SB/ok/usr/local/bin/"* "$SB/silent/usr/local/bin/"
+printf '#!/bin/sh\nexit 0\n' >"$SB/silent/usr/local/bin/ruff"
+rc_is "smoke_tools: a tool that exits 0 but prints no version -> fails" 1 smoke "$MF" "$SB/silent"
+
+# ======================= (G) setup-all binds the install to the recorded hashes ==============================
+# Daybreak round 1 (h): setup-all printed the nine payload hashes and then ran step 04 WITHOUT --verify-sums, so
+# bytes changed after the display were installed unverified. Here setup-all really runs with --apply on a pty
+# (needs a terminal), in a copy where phases 00, 02 and 03 are stubs and step 04 is a recorder that does what the
+# real --verify-sums does with the file it is given (every sum must match). The real 04 refusal is covered
+# by run.sh ("04: ... manifest ... is refused").
+SA="$T/sa"
+mkdir -p "$SA/stub" "$SA/tmp"
+cp -a -- "$RUNNER_DIR" "$SA/runner"
+for ph in 00-bootstrap 02-user-and-key 03-packages; do printf '#!/bin/sh\necho "stub phase %s"\n[ "%s" != 03-packages ] || [ ! -e "$RA_TAMPER" ] || printf "x" >>"$RA_TAMPER_FILE"\n' "$ph" "$ph" >"$SA/runner/laptop/$ph.sh"; done
+cat >"$SA/runner/laptop/04-install-runner-tools.sh" <<'EOF2'
+#!/bin/sh
+# recorder standing in for step 04: what it was given, and the check --verify-sums performs
+echo "04 args: $*"
+sums=""
+while [ $# -gt 0 ]; do [ "$1" = --verify-sums ] && sums="$2"; shift; done
+[ -n "$sums" ] || { echo "04 stub: no --verify-sums"; exit 0; }
+sed 's/^/04 sum: /' "$sums"
+here="$(cd "$(dirname "$0")/.." && pwd)"
+(cd "$here" && sha256sum -c --quiet "$sums") || { echo "the source files do not match $sums"; exit 3; }
+echo "04 stub: sums verified"
+EOF2
+chmod +x "$SA/runner/laptop/"*.sh
+cat >"$SA/stub/sudo" <<'EOF2'
+#!/usr/bin/env bash
+case "${1:-}" in
+-v) exit 0 ;;
+-n) exit 0 ;;
+esac
+args=()
+for arg in "$@"; do
+    case "$arg" in
+    /var/lib/ra-runner-setup*) arg="$SETUP_TEST_ROOT$arg" ;;
+    esac
+    if [ "$arg" = root ]; then
+        if [ "${args[-1]:-}" = -o ]; then arg="$(id -un)"; else arg="$(id -gn)"; fi
+    fi
+    args+=("$arg")
+done
+exec "${args[@]}"
+EOF2
+chmod +x "$SA/stub/sudo"
+mkdir -p "$SA/root/var/lib"
+printf 'ssh-ed25519 %s test\n' "AAAAC3NzaC1lZDI1NTE5AAAAI$(printf 'A%.0s' $(seq 1 40))" >"$SA/runner.pub"
+cp "$SA/runner.pub" "$SA/diag.pub"
+printf 'RA_RUNNER_USER=runner1\nRA_ADMIN_USER=admin1\nRA_CLAUDE_RO_USER=diag1\nRA_HOSTNAME=runner-example\nRA_CONNECTOR_ADDRS=192.0.2.10\nRA_RESOLVER_ADDRS=198.51.100.53\nRA_VLAN_SUBNETS=198.51.100.0/24\nRA_RUNNER_KEY_FILE=runner.pub\nRA_CLAUDE_RO_KEY_FILE=diag.pub\nRA_NET_HELPER=pasta\nRA_IMAGE_TAG=localhost/test-image:1\n' >"$SA/profile.env"
+chmod 0600 "$SA/profile.env"
+setup_apply() { # [TAMPER] -> runs setup-all --apply --recorded on a pty, typing the confirmation word
+    local tamper="${1:-}"
+    rm -f "$SA/tamper"
+    [ -z "$tamper" ] || : >"$SA/tamper"
+    PTY_PROMPT="Type the word proceed to run every phase above, anything else stops: " PTY_ANSWER=proceed \
+        python3 -I "$HERE/pty-answer.py" 60 env PATH="$SA/stub:$PATH" TMPDIR="$SA/tmp" SETUP_TEST_ROOT="$SA/root" \
+        RA_TAMPER="$SA/tamper" RA_TAMPER_FILE="$SA/runner/tools.toml" \
+        bash "$SA/runner/laptop/setup-all.sh" --profile "$SA/profile.env" --apply --recorded --skip-upgrade
+}
+SETUP_OUT="$(tr -d '\r' < <(setup_apply) 2>&1)"
+phase_tools() { sed -n '/PHASE tools ====/,/PHASE image ====/p' <<<"$SETUP_OUT"; }
+check "setup-all: the tools phase runs step 04 with --verify-sums" bash -c 'grep -Eq "^04 args: .*--verify-sums /[^ ]+/payload.sha256" <<<"$1"' _ "$(phase_tools)"
+check "setup-all: the sums step 04 verified are the nine files whose hashes were displayed" bash -c '
+    sums="$(sed -n "s/^04 sum: //p" <<<"$1")"
+    [ "$(wc -l <<<"$sums")" -eq 9 ] || exit 1
+    while read -r h f; do grep -Fq "  $h  $f" <<<"$1" || exit 1; done <<<"$sums"' _ "$SETUP_OUT"
+check "setup-all: with untouched files the verified install passes" bash -c 'grep -q "04 stub: sums verified" <<<"$1"' _ "$(phase_tools)"
+SETUP_OUT="$(tr -d '\r' < <(setup_apply tamper) 2>&1)"
+check "setup-all: a checkout payload changed after confirmation does not replace the staged bytes" bash -c 'grep -q "04 stub: sums verified" <<<"$1" && ! grep -q "do not match" <<<"$1"' _ "$SETUP_OUT"
+check "setup-all: the tools phase remains DONE after a post-confirmation checkout change" bash -c 'grep -Eq "tools +DONE" <<<"$1"' _ "$SETUP_OUT"
+# negative control: a copy of setup-all that does not pass --verify-sums is caught by the same tests
+sed 's/"${VERIFY_ARG\[@\]}" //' "$SA/runner/laptop/setup-all.sh" >"$SA/setup-noverify.sh"
+cp "$SA/setup-noverify.sh" "$SA/runner/laptop/setup-all.sh"
+SETUP_OUT="$(tr -d '\r' < <(setup_apply tamper) 2>&1)"
+check_not "setup-all: guard bites when the tools phase is run without --verify-sums (args show the flag)" bash -c 'grep -Eq "^04 args: .*--verify-sums" <<<"$1"' _ "$SETUP_OUT"
+
+# ======================= (F) the docs and the example ======================================================
+DOC="$REPO/docs/runner-tools.md"
+check "docs/runner-tools.md exists and explains every key a tool entry may carry" bash -c '
+    [ -f "$1" ] && for k in name kind version purpose check expect ref digest url sha256 archive member dest schema_version pip_dep; do grep -Fq "\`$k\`" "$1" || { echo "undocumented: $k"; exit 1; }; done' _ "$DOC"
+check "docs/runner-tools.md names every kind and the commands of ra-tools" bash -c '
+    for w in apt image uv-python download pip validate build-args smoke-list record install-apt install-downloads install-pip; do grep -Fq "$w" "$1" || exit 1; done' _ "$DOC"
+check "docs/runner-tools.md says the Proxmox builder reads the same file unchanged" bash -c 'grep -Fq "Proxmox" "$1" && grep -Fq "unchanged" "$1"' _ "$DOC"
+sed 's/`sha256`//g' "$DOC" >"$T/doc-nosha"
+check_not "docs guard bites on a copy that no longer documents sha256" bash -c 'grep -Fq "\`sha256\`" "$1"' _ "$T/doc-nosha"
+check "example profile carries no tool pin" bash -c '! grep -Eq "^RA_(UV|PY3|CHROMIUM|CURL|GIT|DEBIAN|NODE)" "$1"' _ "$REPO/examples/runner.env.example"
+
+printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]
