@@ -28,10 +28,25 @@ check "manifest: it was collected (a non-trivial number of tools and locked pack
 # every tool the brief named, plus what the audit of python-ci, bash-ci, tofu-ci and arduino-ci found
 have_tool() { "$RT" smoke-list "$MF" | cut -f1 | grep -Fxq -- "$1"; }
 for t in git curl uv python3.11 python3.12 python3.13 node ruff mypy pytest gh shellcheck bats jq yq \
-    pytest-xdist yamllint shfmt actionlint zizmor tofu tflint arduino-cli chromium; do
+    pytest-xdist yamllint shfmt actionlint zizmor tofu tflint arduino-cli chromium openssh-client; do
     check "manifest: lists $t" have_tool "$t"
 done
 check_not "manifest: guard bites on a tool that is not listed" have_tool "no-such-tool"
+
+# openssh-client carries ssh-keygen, which the SAFO test suites call (chatty-kathy#35). It is an apt tool pinned to an
+# exact Debian version, and its smoke check (dpkg-query, the same form as the other library packages) must demand
+# exactly that pinned version.
+ssh_pinned() { # $1 = manifest
+    local v kind chk exp
+    kind="$("$RT" record "$1" | awk '$2 == "openssh-client" { print $1 }')"
+    v="$("$RT" record "$1" | awk '$2 == "openssh-client" { print $3 }')"
+    IFS=$'\t' read -r _ chk exp < <("$RT" smoke-list "$1" | awk -F'\t' '$1 == "openssh-client"')
+    [ "$kind" = apt ] && [[ $v == 1:*+deb13u* ]] && [ "$chk" = "dpkg-query -W openssh-client" ] && [ "$exp" = "$v" ]
+}
+check "manifest: openssh-client is an apt tool at an exact trixie version and its smoke check expects that version" ssh_pinned "$MF"
+sed 's/^name = "openssh-client"$/name = "openssh-clientx"/' "$MF" >"$T/mf-nossh"
+check_not "manifest: the openssh-client guard bites on a manifest that no longer lists it" ssh_pinned "$T/mf-nossh"
+check "docs/runner-tools.md names openssh-client and ssh-keygen" bash -c 'grep -Fq "openssh-client" "$1" && grep -Fq "ssh-keygen" "$1"' _ "$REPO/docs/runner-tools.md"
 
 # the parser must agree with a real TOML parser on every key and value
 parity() {

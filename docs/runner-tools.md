@@ -124,6 +124,44 @@ matrix jobs need `git`, `uv`, the three Pythons, `ruff`, `mypy`, `pytest`, `pyte
 `node` and Chromium. Left out on purpose: `trivy` (its check bundle comes from the network and phase 2 has none),
 GitHub Actions-only steps (checkout, cache, harden-runner), and Doppler (jobs get no secrets here).
 
+## The OpenSSH client (`openssh-client`, chatty-kathy#35)
+
+The image installs the Debian `openssh-client` package, which carries `ssh-keygen`. The SAFO test suites run
+`ssh-keygen` to make throwaway ed25519 keys and to sign and verify; without it a SAFO run on the runner ends in
+thousands of setup errors (SAFO#720). It is an `apt` entry like `git` and `curl`: `1:10.0p1-7+deb13u4`, the trixie
+version read from the Debian source data (`https://sources.debian.org/api/src/openssh/` and
+`https://security-tracker.debian.org/tracker/source-package/openssh`) on 2026-11-29. `ra-tools install-apt` installs
+it at that exact version, `/etc/ra-image-versions` records it, and the smoke check runs `dpkg-query -W openssh-client`
+and demands the pinned version. Residual: the packages `openssh-client` depends on (for example `libedit2`,
+`libfido2-1`, `libgssapi-krb5-2`) are resolved from the archive at build time and are not pinned; their versions are
+recorded after the build, like every other apt dependency (see the residual note in `Containerfile.runner`).
+
+At run time `ssh-keygen` needs no network and no root. It needs a writable directory for the key files (`/tmp` or
+`/scratch`, both tmpfs under the entrypoint) and a passwd entry for the running uid (INFERRED: podman adds one for
+`--userns=keep-id`; verify with the runbook below). The tests do not use the `ssh` binary against any host.
+
+Rebuild and verify, run ON THE RUNNER LAPTOP (the build and every `podman` line run as the unprivileged runner user;
+only the `sudo -u` wrapper needs elevated rights; the `cd /` matters because the runner cannot read your current
+directory). `<RUNNER>` is the runner account, `<IMAGE_TAG>` the tag in the pins file (`RA_IMAGE_TAG`):
+
+```
+(cd / && sudo -u <RUNNER> -H bash /srv/ra-runner/build/laptop/05-build-image.sh \
+    --pins /srv/ra-runner/build/laptop/ra-pins.env --user <RUNNER> --rebuild --apply)
+```
+
+That script builds a candidate tag, runs the smoke check (which now includes `openssh-client` at the pinned
+version), and moves the service tag only when everything passes. The same command works as the runner user itself
+without the `sudo -u <RUNNER> -H` part. Then prove `ssh-keygen` inside the image, read-only, no network, as the
+entrypoint runs it (run as the runner user, or through `sudo -u <RUNNER> -H`):
+
+```
+(cd / && sudo -u <RUNNER> -H podman run --rm --pull=never --network none --read-only --userns=keep-id \
+    --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 <IMAGE_TAG> \
+    sh -c 'dpkg-query -W openssh-client; ssh-keygen -q -t ed25519 -N "" -f /tmp/k && ssh-keygen -l -f /tmp/k.pub')
+```
+
+Expected: `openssh-client` and `1:10.0p1-7+deb13u4` on the first line, then a `256 SHA256:... (ED25519)` line, exit 0.
+
 ## Known limits
 
 - The 7-day hold trusts the build host's clock: `ra-tools` reads `date -u` on the machine that builds, so a host that controls its own clock controls the build.

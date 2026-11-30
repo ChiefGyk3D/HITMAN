@@ -11,6 +11,7 @@
 # day old), gh 2.104.0 (2.105.0 is exactly seven days old). Debian package versions are the trixie and
 # trixie-security archive state on that date; the archive offers no release date, so the hold is not
 # provable for them (stated in docs/runner-tools.md).
+# openssh-client was added on 2026-11-29 (chatty-kathy#35), read from the Debian trixie archive state that day.
 
 schema_version = "1"
 
@@ -105,6 +106,14 @@ version = "1.7.1-6+deb13u4"
 purpose = "JSON processing in shell jobs"
 check = "jq --version"
 expect = "jq-1.7.1"
+
+[[tool]]
+name = "openssh-client"
+kind = "apt"
+version = "1:10.0p1-7+deb13u4"
+purpose = "ssh-keygen for the SAFO test suites (throwaway ed25519 keys, signature checks); no ssh connection is made"
+check = "dpkg-query -W openssh-client"
+expect = "1:10.0p1-7+deb13u4"
 
 [[tool]]
 name = "bats"
