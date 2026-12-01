@@ -603,6 +603,63 @@ if "${NSRUN[@]}" python3 -I -c 'import os; os.setuid(65534)' >/dev/null 2>&1; th
     sed 's/ != 0o[0-7]*:/ != 0o700:/' "$LA/launcher.py" >"$LA/launcher-old.py"
     check "stage: negative control rewrote the mode check" bash -c '! cmp -s "$1" "$2"' _ "$LA/launcher.py" "$LA/launcher-old.py"
     rc_is "stage: guard bites: a 0700 stage dir fails for the unprivileged account with exit 126" 126 launch 0700 nobody "$LA/launcher-old.py"
+    # ---- agent-47#49: the REAL 04 as the unprivileged admin, with --src @STAGE@ (= /proc/self/fd/N) and --verify-sums.
+    # After setuid() the process is non-dumpable, so it cannot readlink /proc/self/fd/N and realpath -e fails there
+    # (exit 2, "source folder not found"). A wrapper phase puts a stub sudo first on PATH (it maps root to the current
+    # user and runs the command), and a sed'd copy of 04 keeps its verified staging directory under the temp dir;
+    # the SRC handling under test is untouched. Dry-run, so nothing else is changed.
+    cat >"$LA/inner2.sh" <<'EOF2'
+#!/usr/bin/env bash
+# LAUNCHER SRCARG SUMSMODE: SRCARG is the --src value (or "none"), SUMSMODE is sums or nosums
+# Env: LA_DIR, RUNNER_SRC (the runner folder to copy the files from)
+set -eu
+launcher="$1" srcarg="$2" sumsmode="$3"
+w="$(mktemp -d "$LA_DIR/p49.XXXXXX")"
+chmod 0777 "$w"   # the unprivileged account creates the verified staging directory (vb) in here
+mkdir -m 0755 "$w/stub"
+cat >"$w/stub/sudo" <<'EOF3'
+#!/usr/bin/env bash
+args=()
+for arg in "$@"; do
+    case "$arg" in
+    root) if [ "${args[-1]:-}" = -o ]; then arg="$(id -un)"; else arg="$(id -gn)"; fi ;;
+    esac
+    args+=("$arg")
+done
+exec "${args[@]}"
+EOF3
+chmod 0755 "$w/stub/sudo"
+pdir="$w/parent"; mkdir -m 0700 "$pdir"
+s="$pdir/verified.0123456789abcdef0123456789abcdef"; mkdir -m 0711 "$s"; mkdir -m 0755 "$s/laptop"
+for f in ra-runner-entrypoint ra-runner-sweep ra-archive-extract ra-build-requires ra-tools tools.toml Containerfile.runner laptop/lib.sh laptop/05-build-image.sh; do
+    cp "$RUNNER_SRC/$f" "$s/$f"
+done
+sed -e "s|VERIFIED_BASE=/var/lib/ra-runner-install|VERIFIED_BASE=$w/vb|" \
+    -e "s|\^/var/lib/ra-runner-install/|^$w/vb/|" "$RUNNER_SRC/laptop/04-install-runner-tools.sh" >"$s/laptop/04-install-runner-tools.sh"
+printf '%s\n' "export PATH=\"$w/stub:\$PATH\"" 'exec bash "$(dirname -- "$0")/04-install-runner-tools.sh" "$@"' >"$s/laptop/wrap.sh"
+(cd "$s" && sha256sum ra-runner-entrypoint ra-runner-sweep ra-archive-extract ra-build-requires ra-tools tools.toml Containerfile.runner laptop/lib.sh laptop/05-build-image.sh) >"$w/payload.sha256"
+printf '%s\n' RA_IMAGE_TAG=ra-runner:test RA_RUNNER_USER=daemon >"$w/profile.env"
+chmod 0644 "$w/payload.sha256" "$w/profile.env"
+chmod 0555 "$s"/laptop/* "$s"/ra-* "$s/tools.toml" "$s/Containerfile.runner"
+args=(--profile "$w/profile.env")
+case "$srcarg" in none) ;; *) args+=(--src "$srcarg") ;; esac
+[ "$sumsmode" = nosums ] || args+=(--verify-sums "$w/payload.sha256")
+digest="$(sha256sum "$s/laptop/wrap.sh")"
+exec python3 -I "$launcher" "$s" laptop/wrap.sh "${digest%% *}" nobody "${args[@]}"
+EOF2
+    # the profile and the sums file are read by name, and $T sits under a home directory the unprivileged account cannot
+    # traverse, so this block works in its own small directory under /tmp (removed by its exact path below)
+    W49="$(mktemp -d /tmp/ra-test-49.XXXXXX)"
+    chmod 0755 "$W49"
+    launch49() { LA_DIR="$W49" RUNNER_SRC="${RUNNER_SRC_OVERRIDE:-$RUNNER_DIR}" "${NSRUN[@]}" bash "$LA/inner2.sh" "$@"; }
+    rc_is "agent-47#49: the real 04 as the unprivileged admin accepts --src @STAGE@ with --verify-sums (dry-run)" 0 launch49 "$LA/launcher.py" @STAGE@ sums
+    case "$OUT" in *"checksum file matches"*) ok "agent-47#49: the staged source bytes were verified through the fd path" ;; *) bad "agent-47#49: the staged source bytes were verified through the fd path ($OUT)" ;; esac
+    case "$OUT" in *"Source folder: /proc/self/fd/"*) ok "agent-47#49: the source folder stays the fd path (not resolved)" ;; *) bad "agent-47#49: the source folder stays the fd path ($OUT)" ;; esac
+    rc_is "agent-47#49: with no --src the default source (the stage dir) works as well" 0 launch49 "$LA/launcher.py" none sums
+    rc_is "agent-47#49: an fd path without --verify-sums is refused (nothing binds the bytes)" 3 launch49 "$LA/launcher.py" @STAGE@ nosums
+    case "$OUT" in *"an inherited directory handle is not bound"*"pass --verify-sums"*) ok "agent-47#49: the refusal names the fd path and tells the admin to use --verify-sums" ;; *) bad "agent-47#49: the refusal names the fd path and tells the admin to use --verify-sums ($OUT)" ;; esac
+    rc_is "agent-47#49: a path that only starts like an fd path is not treated as one" 2 launch49 "$LA/launcher.py" /proc/self/fd/4/../../x sums
+    "${NSRUN[@]}" rm -rf --one-file-system -- "$W49" || true
     # the wrong-owner case left a directory owned by a mapped uid: remove it from inside the namespace (exact path)
     "${NSRUN[@]}" rm -rf --one-file-system -- "$LA" || true
 else

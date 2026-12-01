@@ -55,7 +55,18 @@ IMAGE_TAG="$(prof RA_IMAGE_TAG)"
 [[ $IMAGE_TAG =~ ^[a-z0-9./_:-]+$ ]] || die "RA_IMAGE_TAG is missing or malformed in the profile" 2
 
 [ -n "$SRC" ] || SRC="$(cd -- "$HERE/.." && pwd)"
-SRC="$(realpath -e -- "$SRC")" || die "source folder not found: $SRC" 2
+# setup-all hands a staged phase its source folder as /proc/self/fd/N (an inherited, already verified stage
+# directory). After the drop to the admin account the process cannot readlink that path (non-dumpable), so realpath
+# fails on it; it is also not a symlink to follow, so it is kept as is. Only this exact form is accepted; every
+# other path is resolved once with realpath -e.
+SRC_IS_FD=0
+if [[ $SRC =~ ^/proc/self/fd/[0-9]+$ ]]; then
+    [ -d "$SRC" ] || die "source folder not found: $SRC" 2
+    SRC_IS_FD=1
+    [ -n "$SUMS" ] || die "refusing to install from $SRC: an inherited directory handle is not bound by the source-trust checks; pass --verify-sums" 3
+else
+    SRC="$(realpath -e -- "$SRC")" || die "source folder not found: $SRC" 2
+fi
 SOURCE_FILES=(ra-runner-entrypoint ra-runner-sweep ra-archive-extract ra-build-requires ra-tools tools.toml Containerfile.runner laptop/lib.sh laptop/05-build-image.sh)
 for f in "${SOURCE_FILES[@]}"; do
     [ -f "$SRC/$f" ] && [ ! -L "$SRC/$f" ] || die "missing source file: $SRC/$f" 2
