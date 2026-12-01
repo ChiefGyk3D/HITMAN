@@ -107,9 +107,13 @@ LOGDIR="$RA_TMPDIR/logs"
 mkdir -m 0700 "$LOGDIR"
 KEEP_PID=""
 VERIFIED_STAGE=""
+# Root-only parent of the staged copies. No helper touches this directory: lib.sh creates and re-modes
+# /var/lib/ra-runner-setup (markers, provenance manifest) as 0755, so the stage must NOT live under it.
+STAGE_PARENT=/var/lib/ra-runner-stage
 cleanup() {
     [ -z "$KEEP_PID" ] || kill "$KEEP_PID" 2>/dev/null || true
     [ -z "$VERIFIED_STAGE" ] || sudo rm -rf --one-file-system -- "$VERIFIED_STAGE" 2>/dev/null || true
+    [ -z "$VERIFIED_STAGE" ] || sudo rmdir -- "$STAGE_PARENT" 2>/dev/null || true
     rm -rf -- "$RA_TMPDIR"
 }
 trap cleanup EXIT
@@ -146,9 +150,14 @@ STAGE_SUMS="$RA_TMPDIR/setup-stage.sha256"
 stage_apply_sources() {
     local rel source_fd actual expected stage_suffix
     stage_suffix="$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')"
-    VERIFIED_STAGE="/var/lib/ra-runner-setup/verified.$stage_suffix"
-    [[ $VERIFIED_STAGE =~ ^/var/lib/ra-runner-setup/verified\.[0-9a-f]{32}$ ]] || die "could not create a safe setup staging path" 3
-    sudo install -d -o root -g root -m 0700 -- /var/lib/ra-runner-setup "$VERIFIED_STAGE"
+    VERIFIED_STAGE="$STAGE_PARENT/verified.$stage_suffix"
+    [[ $VERIFIED_STAGE =~ ^/var/lib/ra-runner-stage/verified\.[0-9a-f]{32}$ ]] || die "could not create a safe setup staging path" 3
+    # The parent is a dedicated root-only 0700 directory that no helper touches; phases reach the stage dir through
+    # an inherited fd, never by name. The stage dir itself is 0711 (execute only): the admin or runner account a
+    # phase drops to must traverse it to open /proc/self/fd/N/<rel>, but only root can list it or write in it.
+    # Files are root-owned 0555, laptop/ 0755. The launcher re-checks the parent and the stage dir by descriptor.
+    sudo install -d -o root -g root -m 0700 -- "$STAGE_PARENT"
+    sudo install -d -o root -g root -m 0711 -- "$VERIFIED_STAGE"
     sudo install -d -o root -g root -m 0755 -- "$VERIFIED_STAGE/laptop"
     : >"$STAGE_SUMS"
     chmod 0600 "$STAGE_SUMS"
@@ -190,10 +199,17 @@ import stat
 import sys
 
 stage, rel, expected, user, *args = sys.argv[1:]
-stage_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+parent_fd = os.open(os.path.dirname(stage), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    parent_stat = os.fstat(parent_fd)
+    if not stat.S_ISDIR(parent_stat.st_mode) or parent_stat.st_uid != os.geteuid() or stat.S_IMODE(parent_stat.st_mode) & 0o077:
+        raise SystemExit("refused: verified setup staging parent changed")
+    stage_fd = os.open(os.path.basename(stage), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+finally:
+    os.close(parent_fd)
 try:
     stage_stat = os.fstat(stage_fd)
-    if not stat.S_ISDIR(stage_stat.st_mode) or stage_stat.st_uid != os.geteuid() or stat.S_IMODE(stage_stat.st_mode) != 0o700:
+    if not stat.S_ISDIR(stage_stat.st_mode) or stage_stat.st_uid != os.geteuid() or stat.S_IMODE(stage_stat.st_mode) != 0o711:
         raise SystemExit("refused: verified setup staging directory changed")
     source_fd = os.open(rel, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=stage_fd)
     try:
@@ -215,6 +231,8 @@ try:
         os.setgid(account.pw_gid)
         os.setuid(account.pw_uid)
     os.chdir("/")
+    # Intended: the target account inherits this read-only fd on the stage dir, so it can read every staged file.
+    # That is code only (no secrets), the files are root-owned 0555 and nothing is writable, and the admin has sudo.
     os.set_inheritable(stage_fd, True)
     environment = {
         "HOME": account.pw_dir,

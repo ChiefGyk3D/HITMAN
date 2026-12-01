@@ -1682,7 +1682,7 @@ esac
 args=()
 for arg in "$@"; do
     case "$arg" in
-    /var/lib/ra-runner-setup*) arg="$SETUP_TEST_ROOT$arg" ;;
+    /var/lib/ra-runner-setup* | /var/lib/ra-runner-stage*) arg="$SETUP_TEST_ROOT$arg" ;;
     esac
     if [ "$arg" = root ]; then
         if [ "${args[-1]:-}" = -o ]; then arg="$(id -un)"; else arg="$(id -gn)"; fi

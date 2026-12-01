@@ -476,6 +476,7 @@ here="$(cd "$(dirname "$0")/.." && pwd)"
 (cd "$here" && sha256sum -c --quiet "$sums") || { echo "the source files do not match $sums"; exit 3; }
 echo "04 stub: sums verified"
 EOF2
+printf 'echo "stage dir mode: $(stat -Lc %%a "$(dirname "$0")/..") owner: $(stat -Lc %%U "$(dirname "$0")/..") parent mode: $(stat -Lc %%a "$(dirname "$0")/../..") parent owner: $(stat -Lc %%U "$(dirname "$0")/../..")"\n' >>"$SA/runner/laptop/00-bootstrap.sh"
 chmod +x "$SA/runner/laptop/"*.sh
 cat >"$SA/stub/sudo" <<'EOF2'
 #!/usr/bin/env bash
@@ -486,7 +487,7 @@ esac
 args=()
 for arg in "$@"; do
     case "$arg" in
-    /var/lib/ra-runner-setup*) arg="$SETUP_TEST_ROOT$arg" ;;
+    /var/lib/ra-runner-setup* | /var/lib/ra-runner-stage*) arg="$SETUP_TEST_ROOT$arg" ;;
     esac
     if [ "$arg" = root ]; then
         if [ "${args[-1]:-}" = -o ]; then arg="$(id -un)"; else arg="$(id -gn)"; fi
@@ -517,6 +518,8 @@ check "setup-all: the sums step 04 verified are the nine files whose hashes were
     sums="$(sed -n "s/^04 sum: //p" <<<"$1")"
     [ "$(wc -l <<<"$sums")" -eq 9 ] || exit 1
     while read -r h f; do grep -Fq "  $h  $f" <<<"$1" || exit 1; done <<<"$sums"' _ "$SETUP_OUT"
+check "setup-all: stage_apply_sources creates the stage dir 0711 (execute-only for the phase account)" bash -c 'grep -Eq "^stage dir mode: 711 " <<<"$1"' _ "$SETUP_OUT"
+check "setup-all: the stage parent is 0700 and owned by the (stub) root, and is not the marker directory" bash -c 'grep -Eq "^stage dir mode: 711 owner: ([^ ]+) parent mode: 700 parent owner: \1$" <<<"$1"' _ "$SETUP_OUT"
 check "setup-all: with untouched files the verified install passes" bash -c 'grep -q "04 stub: sums verified" <<<"$1"' _ "$(phase_tools)"
 SETUP_OUT="$(tr -d '\r' < <(setup_apply tamper) 2>&1)"
 check "setup-all: a checkout payload changed after confirmation does not replace the staged bytes" bash -c 'grep -q "04 stub: sums verified" <<<"$1" && ! grep -q "do not match" <<<"$1"' _ "$SETUP_OUT"
@@ -526,6 +529,130 @@ sed 's/"${VERIFY_ARG\[@\]}" //' "$SA/runner/laptop/setup-all.sh" >"$SA/setup-nov
 cp "$SA/setup-noverify.sh" "$SA/runner/laptop/setup-all.sh"
 SETUP_OUT="$(tr -d '\r' < <(setup_apply tamper) 2>&1)"
 check_not "setup-all: guard bites when the tools phase is run without --verify-sums (args show the flag)" bash -c 'grep -Eq "^04 args: .*--verify-sums" <<<"$1"' _ "$SETUP_OUT"
+
+# ======================= (H) staged phases drop to a NON-root account (agent-47#46) ==========================
+# The suite normally runs as one user, so the real drop to the admin or runner account never ran: the staging
+# directory was root-only 0700, and after setuid() the phase account could not traverse /proc/self/fd/N/..., so
+# the first real run died with "Permission denied", exit 126. Here the real launcher python (cut out of
+# run_staged_as) runs as namespace root in a user namespace (or as real root) and setuid()s to a different,
+# unprivileged uid. The stage directory is owned by the namespace root, so the account is "other" on it.
+LA="$T/la"
+mkdir -p "$LA"
+awk -v q="'" '
+    index($0, "python3 -I -c " q) && substr($0, length($0)) == q { grab = 1; next }
+    index($0, q " \"$VERIFIED_STAGE\"") == 1 { grab = 0 }
+    grab' "$L/setup-all.sh" >"$LA/launcher.py"
+cat >"$LA/inner.sh" <<'EOF2'
+#!/usr/bin/env bash
+# MODE USER LAUNCHER [chown-uid]: build a stage dir like stage_apply_sources, then run the launcher against it
+# Env: PARENT_MODE (default 0700), PARENT_OWNER (chown the stage parent to this uid)
+set -eu
+mode="$1" user="$2" launcher="$3" owner="${4:-}"
+pdir="$(mktemp -d "$LA_DIR/parent.XXXXXX")"
+chmod "${PARENT_MODE:-0700}" "$pdir"
+s="$(mktemp -d "$pdir/verified.XXXXXX")"
+chmod "$mode" "$s"
+[ -z "${PARENT_OWNER:-}" ] || chown "$PARENT_OWNER" "$pdir"
+mkdir -m 0755 "$s/laptop"
+printf 'LIB_OK=1\n' >"$s/laptop/lib.sh"
+printf 'x = 1\n' >"$s/tools.toml"
+printf '%s\n' '. "$(dirname "$0")/lib.sh"' 'cat "$(dirname "$0")/../tools.toml" >/dev/null' 'echo "probe uid=$(id -u) lib=$LIB_OK"' >"$s/laptop/probe.sh"
+chmod 0555 "$s/laptop/lib.sh" "$s/tools.toml" "$s/laptop/probe.sh"
+[ -z "$owner" ] || chown "$owner" "$s"
+digest="$(sha256sum "$s/laptop/probe.sh")"
+exec python3 -I "$launcher" "$s" laptop/probe.sh "${digest%% *}" "$user"
+EOF2
+if [ "$(id -u)" -eq 0 ]; then
+    NSRUN=(env)
+else
+    NSRUN=(unshare --user --map-root-user --map-users=auto --map-groups=auto)
+fi
+# Without a user namespace mapping (a container with no newuidmap or --map-users) the drop test cannot run:
+# that prints a loud SKIP and is not a failure, unless RA_TEST_REQUIRE_NONROOT=1 asks for it to be one.
+stage_ns_unavailable() { # prints SKIP, or counts a failure when the capability is required
+    if [ "${RA_TEST_REQUIRE_NONROOT:-0}" = 1 ]; then
+        bad "stage: the non-root drop test could not run here (needs unshare --map-users=auto or root) and RA_TEST_REQUIRE_NONROOT=1"
+    else
+        printf 'SKIP: *** stage non-root drop tests NOT RUN: need real root or a working unshare --map-users=auto (newuidmap and /etc/subuid); set RA_TEST_REQUIRE_NONROOT=1 to fail instead ***\n'
+    fi
+}
+SKIP_OUT="$( (PASS=0 FAIL=0; RA_TEST_REQUIRE_NONROOT=0 stage_ns_unavailable; echo "fail-count=$FAIL") 2>&1)"
+case "$SKIP_OUT" in *"SKIP: ***"*"fail-count=0"*) ok "stage: an unavailable namespace prints SKIP and counts no failure" ;; *) bad "stage: an unavailable namespace prints SKIP and counts no failure ($SKIP_OUT)" ;; esac
+SKIP_OUT="$( (PASS=0 FAIL=0; RA_TEST_REQUIRE_NONROOT=1 stage_ns_unavailable; echo "fail-count=$FAIL") 2>&1)"
+case "$SKIP_OUT" in *"FAIL stage:"*"fail-count=1"*) ok "stage: with RA_TEST_REQUIRE_NONROOT=1 an unavailable namespace is a failure" ;; *) bad "stage: with RA_TEST_REQUIRE_NONROOT=1 an unavailable namespace is a failure ($SKIP_OUT)" ;; esac
+if "${NSRUN[@]}" python3 -I -c 'import os; os.setuid(65534)' >/dev/null 2>&1; then
+    launch() { LA_DIR="$LA" "${NSRUN[@]}" bash "$LA/inner.sh" "$@"; }
+    check "stage: the launcher was extracted from setup-all" test -s "$LA/launcher.py"
+    rc_is "stage: an unprivileged account (uid 65534, the admin case) runs a phase from the stage dir" 0 launch 0711 nobody "$LA/launcher.py"
+    case "$OUT" in *"probe uid=65534 lib=1"*) ok "stage: the phase ran as the unprivileged uid and read its lib and sibling file" ;; *) bad "stage: the phase ran as the unprivileged uid and read its lib and sibling file ($OUT)" ;; esac
+    rc_is "stage: a second account (daemon, the runner-user case) runs a phase from the stage dir" 0 launch 0711 daemon "$LA/launcher.py"
+    case "$OUT" in *"probe uid=1 lib=1"*) ok "stage: the second account ran as its own uid" ;; *) bad "stage: the second account ran as its own uid ($OUT)" ;; esac
+    for bad_mode in 0700 0755 0775 0717 0777 0710 0751; do
+        rc_is "stage: launcher refuses stage dir mode $bad_mode" 1 launch "$bad_mode" nobody "$LA/launcher.py"
+        case "$OUT" in *"refused: verified setup staging directory changed"*) ok "stage: mode $bad_mode refusal names the staging directory" ;; *) bad "stage: mode $bad_mode refusal names the staging directory ($OUT)" ;; esac
+    done
+    rc_is "stage: launcher refuses a stage dir owned by another account" 1 launch 0711 nobody "$LA/launcher.py" 65534
+    case "$OUT" in *"refused: verified setup staging directory changed"*) ok "stage: wrong-owner refusal names the staging directory" ;; *) bad "stage: wrong-owner refusal names the staging directory ($OUT)" ;; esac
+    for pmode in 0755 0750 0705 0777; do
+        PARENT_MODE="$pmode" rc_is "stage: launcher refuses a stage parent with mode $pmode" 1 launch 0711 nobody "$LA/launcher.py"
+        case "$OUT" in *"refused: verified setup staging parent changed"*) ok "stage: parent mode $pmode refusal names the staging parent" ;; *) bad "stage: parent mode $pmode refusal names the staging parent ($OUT)" ;; esac
+    done
+    PARENT_OWNER=65534 rc_is "stage: launcher refuses a stage parent owned by another account" 1 launch 0711 nobody "$LA/launcher.py"
+    case "$OUT" in *"refused: verified setup staging parent changed"*) ok "stage: wrong-owner parent refusal names the staging parent" ;; *) bad "stage: wrong-owner parent refusal names the staging parent ($OUT)" ;; esac
+    # negative control: a launcher that accepts only the old 0700 meets a 0700 dir, reaches bash and dies with 126
+    sed 's/ != 0o[0-7]*:/ != 0o700:/' "$LA/launcher.py" >"$LA/launcher-old.py"
+    check "stage: negative control rewrote the mode check" bash -c '! cmp -s "$1" "$2"' _ "$LA/launcher.py" "$LA/launcher-old.py"
+    rc_is "stage: guard bites: a 0700 stage dir fails for the unprivileged account with exit 126" 126 launch 0700 nobody "$LA/launcher-old.py"
+    # the wrong-owner case left a directory owned by a mapped uid: remove it from inside the namespace (exact path)
+    "${NSRUN[@]}" rm -rf --one-file-system -- "$LA" || true
+else
+    stage_ns_unavailable
+fi
+
+# ---- the lib.sh helpers that create /var/lib/ra-runner-setup must leave the stage parent alone -------------------
+# file_provenance_finish and write_account_marker (ensure_dir) run install -d -m 0755 on the marker directory. If the
+# stage lived under it, its parent would become world-listable (Daybreak F-01). The helpers run for real on a temp
+# prefix (paths rewritten like uploads.sh does); the stage parent path is read from setup-all.sh.
+HP="$T/helpers"
+mkdir -p "$HP/stub" "$HP/tmp" "$HP/root/var/lib"
+sed -e "s|/var/lib/ra-runner-setup|$HP/root/var/lib/ra-runner-setup|g" "$L/lib.sh" >"$HP/lib.sh"
+cat >"$HP/stub/sudo" <<'EOF2'
+#!/usr/bin/env bash
+args=()
+for arg in "$@"; do
+    case "$arg" in
+    root) if [ "${args[-1]:-}" = -o ]; then arg="$(id -un)"; else arg="$(id -gn)"; fi ;;
+    root:root) arg="$(id -un):$(id -gn)" ;;
+    esac
+    args+=("$arg")
+done
+exec "${args[@]}"
+EOF2
+chmod +x "$HP/stub/sudo"
+stage_parent_mode_after_helpers() { # PARENT-PATH -> prints the mode of that directory after the helpers ran
+    local parent="$1"
+    rm -rf -- "$HP/root/var/lib/ra-runner-setup" "$HP/root/var/lib/ra-runner-stage"
+    mkdir -p -m 0700 -- "$HP/root$parent"
+    chmod 0700 "$HP/root$parent"
+    PATH="$HP/stub:$PATH" HP="$HP" bash -c '
+        . "$HP/lib.sh"
+        APPLY=1 RA_YES=1 PRIV=(sudo) RA_TMPDIR="$HP/tmp"
+        write_account_marker runner "$(id -un)" >/dev/null
+        PROV_TRACK=1 PROV_EXISTED=0 LAST=done
+        file_provenance_finish /usr/local/lib/ra-test-file >/dev/null
+    ' >"$HP/helpers.out" 2>&1 || { cat "$HP/helpers.out"; return 1; }
+    stat -c %a -- "$HP/root$parent"
+}
+STAGE_PARENT_PATH="$(sed -n 's/^STAGE_PARENT=//p' "$L/setup-all.sh")"
+check "stage: setup-all names a stage parent" test -n "$STAGE_PARENT_PATH"
+check "stage: the stage parent is not the marker directory the helpers manage" test "$STAGE_PARENT_PATH" != /var/lib/ra-runner-setup
+if [ -n "$STAGE_PARENT_PATH" ]; then
+    rc_is "stage: the lib.sh helpers run on the temp prefix" 0 stage_parent_mode_after_helpers "$STAGE_PARENT_PATH"
+    [ "$OUT" = 700 ] && ok "stage: the stage parent is still 0700 after file_provenance_finish and write_account_marker" || bad "stage: the stage parent is still 0700 after file_provenance_finish and write_account_marker (mode $OUT)"
+fi
+# negative control: pointed at the old parent, the same helpers turn it 0755, so the assertion bites
+OUT="$(stage_parent_mode_after_helpers /var/lib/ra-runner-setup 2>&1)" || true
+[ "$OUT" = 755 ] && ok "stage: guard bites: the old parent (/var/lib/ra-runner-setup) ends 0755 after the helpers" || bad "stage: guard bites: the old parent ends 0755 after the helpers (mode $OUT)"
 
 # ======================= (F) the docs and the example ======================================================
 DOC="$REPO/docs/runner-tools.md"
