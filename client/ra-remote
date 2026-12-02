@@ -23,6 +23,7 @@
 #   --fetch REL      copy one result file (path relative to the worktree) back; repeatable
 #   --fetch-to DIR   where fetched files land (default: a per-job dir under the state dir)
 #   --plan           print what would be sent and run; connect nowhere
+#   --backend NAME   force one backend from the backend list (unknown NAME: exit 2)
 #
 # Environment (required, never stored in this file):
 #   RA_RUNNER_HOST   ssh config alias of the runner, defined by the owner in ~/.ssh/config
@@ -38,6 +39,19 @@
 #                    protect against a same-user process that edits this
 #                    repository's own Git metadata. Such a process can already
 #                    read the submitted files. The owner accepts this limit.
+#
+# Backends (optional): when ~/.config/ra-remote/backends/order exists, it lists backend names, one per
+# line, first is primary. ~/.config/ra-remote/backends/NAME holds `host ALIAS`, `user ACCOUNT` and
+# `key PATH`; RA_RUNNER_* are then ignored. The list, profiles, deny file, allow file and dev roots
+# have no environment override. A job goes to the first backend that takes the upload. A backend's
+# exit code and stderr are not trusted: a data-free preflight (`exists JOB` answering "gone") must
+# pass before any source byte is sent, else the job goes to the next backend; an upload that then
+# ends in 255 or 75 goes to the next backend only after a confirmed cleanup (rm succeeds and exists
+# reads back gone), else cleanup-failed is logged and the run stops. A job whose command began is
+# never replayed and any other exit is returned as is. No health state is kept between jobs.
+# --backend NAME forces one backend and never fails over. The job log gets one line, backend=NAME
+# (backend=NAME forced); text a backend prints is prefixed "remote: " in the log. Without the list
+# file the single runner above works unchanged.
 #
 # Staging: by default only committed content is sent. HEAD's tree is listed by object id; every
 # entry must be a regular file (mode 100644 or 100755), and each blob's bytes are written into a
@@ -171,6 +185,28 @@ while :; do
 done
 builtin unset f trusted_path_rest trusted_dir trusted_metadata trusted_owner trusted_mode
 
+# The account home comes from the account database for this uid, never from the caller's HOME:
+# every control path (backend list, deny and allow fallbacks, dev folders) and every ~/ expansion
+# below derives from it, so a hostile HOME cannot redirect the source to a runner of the caller's
+# choosing. The result must be an absolute directory owned by this uid.
+trusted_home() {
+    local uid line home owner
+    uid="$(/usr/bin/id -u)" || return 1
+    line="$(/usr/bin/getent passwd "$uid")" || {
+        echo "ra-remote: refused: no account database entry for this user" >&2
+        return 1
+    }
+    home="$(printf '%s\n' "$line" | /usr/bin/cut -d: -f6)"
+    owner="$(/usr/bin/stat -Lc %u -- "$home" 2>/dev/null || true)"
+    if [[ $home != /* ]] || [ ! -d "$home" ] || [ "$owner" != "$uid" ]; then
+        echo "ra-remote: refused: the account home is not an absolute directory owned by you" >&2
+        return 1
+    fi
+    printf '%s' "$home"
+}
+HOME="$(trusted_home)" || builtin exit 2
+builtin export HOME
+
 builtin set -euo pipefail
 
 # Repository and configuration selection must not come from the caller.
@@ -188,16 +224,95 @@ die() {
     exit "${2:-2}"
 }
 
-: "${RA_RUNNER_HOST:?set RA_RUNNER_HOST to the ssh config alias of the runner}"
-: "${RA_RUNNER_KEY:?set RA_RUNNER_KEY to the pinned key path}"
-: "${RA_RUNNER_USER:?set RA_RUNNER_USER to the runner account name}"
-[[ $RA_RUNNER_HOST =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "RA_RUNNER_HOST must be an ssh alias"
-[[ $RA_RUNNER_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "RA_RUNNER_USER is not a valid account name"
-[ -f "$RA_RUNNER_KEY" ] || die "RA_RUNNER_KEY is not a file"
-case "$(stat -c %a "$RA_RUNNER_KEY")" in
-    400 | 600) ;;
-    *) die "RA_RUNNER_KEY must be mode 600 or 400" ;;
-esac
+# Backend list mode: when ~/.config/ra-remote/backends/order exists, the runner comes from the
+# ordered backend profiles and RA_RUNNER_HOST, RA_RUNNER_KEY and RA_RUNNER_USER are ignored. Without
+# the list file the single runner below is used, unchanged. The list location is fixed (no
+# environment input).
+BACKEND_DIR="$HOME/.config/ra-remote/backends"
+BACKEND_ORDER="$BACKEND_DIR/order"
+list_mode=0
+if [ -e "$BACKEND_ORDER" ] || [ -L "$BACKEND_ORDER" ]; then
+    list_mode=1
+fi
+
+# check_runner_fields HOST USER KEY LABEL: the one set of rules for a runner's alias, account and
+# key, shared by the single-runner mode and every backend profile.
+check_runner_fields() {
+    local host="$1" user="$2" key="$3" label="$4"
+    [[ $host =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "$label host must be an ssh alias"
+    [[ $user =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "$label user is not a valid account name"
+    [ -f "$key" ] || die "$label key is not a file"
+    case "$(stat -c %a "$key")" in
+        400 | 600) ;;
+        *) die "$label key must be mode 600 or 400" ;;
+    esac
+}
+
+# check_dir_safe DIR LABEL: a directory that other users could rename entries in is refused. It
+# must be owned by you (or by root when it lies outside the account home) and must not be group- or
+# world-writable unless it is sticky. The account home itself is checked, not only what is below it.
+check_dir_safe() {
+    local p="$1" label="$2" meta owner mode
+    meta="$(stat -Lc '%u %a' -- "$p" 2>/dev/null || true)"
+    read -r owner mode <<<"$meta"
+    [[ $mode =~ ^[0-7]+$ ]] || die "$label directory cannot be read: $p"
+    if [ "$owner" != "$EUID" ] && { [ "$owner" != 0 ] || [ "$p" = "$HOME" ] || [[ $p == "$HOME"/* ]]; }; then
+        die "$label directory is not owned by you or root: $p"
+    fi
+    if (((8#$mode & 0022) != 0)) && (((8#$mode & 01000) == 0)); then
+        die "$label directory is group or world writable: $p"
+    fi
+}
+
+# check_key_path KEY LABEL: the key is named by an absolute path that holds no symbolic link, no
+# dot components and no directory that someone else could rename into: every directory on the way
+# (from the account home down for keys under it, from / otherwise) must be owned by you, or by root
+# outside the home, and must not be group- or world-writable unless it is sticky. The file itself
+# must be a regular file owned by you, and its mode is read from the opened descriptor. ssh reopens
+# the key by name, so a same-user process that can write the key's directory can still race; that is
+# the accepted same-user limit (README).
+check_key_path() {
+    local key="$1" label="$2" p rest comp meta owner mode kfd
+    [[ $key == /* ]] || die "$label key must be an absolute path"
+    case "$key" in */./* | */../* | */. | */.. | *//*) die "$label key path must not hold ., .. or empty components" ;; esac
+    if [[ $key == "$HOME"/* ]]; then
+        p="$HOME"
+        check_dir_safe "$HOME" "$label key"
+        rest="${key#"$HOME"/}"
+    else
+        p=""
+        rest="${key#/}"
+    fi
+    while [ -n "$rest" ]; do
+        comp="${rest%%/*}"
+        if [[ $rest == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+        p="$p/$comp"
+        [ ! -L "$p" ] || die "$label key path holds a symbolic link: $p"
+        [ -z "$rest" ] || check_dir_safe "$p" "$label key"
+    done
+    open_control_file "$label key" "$key" kfd 1
+    meta="$(stat -Lc '%u %a' -- "/proc/self/fd/$kfd" 2>/dev/null || true)"
+    exec {kfd}<&-
+    read -r owner mode <<<"$meta"
+    [ "$owner" = "$EUID" ] || die "$label key is not owned by you"
+    case "$mode" in
+        400 | 600) ;;
+        *) die "$label key must be mode 600 or 400" ;;
+    esac
+}
+
+if [ "$list_mode" -eq 0 ]; then
+    : "${RA_RUNNER_HOST:?set RA_RUNNER_HOST to the ssh config alias of the runner}"
+    : "${RA_RUNNER_KEY:?set RA_RUNNER_KEY to the pinned key path}"
+    : "${RA_RUNNER_USER:?set RA_RUNNER_USER to the runner account name}"
+    [[ $RA_RUNNER_HOST =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "RA_RUNNER_HOST must be an ssh alias"
+    [[ $RA_RUNNER_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "RA_RUNNER_USER is not a valid account name"
+    [ -f "$RA_RUNNER_KEY" ] || die "RA_RUNNER_KEY is not a file"
+    case "$(stat -c %a "$RA_RUNNER_KEY")" in
+        400 | 600) ;;
+        *) die "RA_RUNNER_KEY must be mode 600 or 400" ;;
+    esac
+fi
 
 # The dev folders are fixed (no environment input). Each that exists is resolved; a worktree
 # must lie strictly below one of them.
@@ -243,12 +358,17 @@ exec {STATE_FD}<"$STATE_IN" || die "state directory missing"
 STATE="/proc/$$/fd/$STATE_FD"
 mkdir -p -- "$STATE/stage" "$STATE/logs" "$STATE/results"
 
-SSH=(ssh -i "$RA_RUNNER_KEY" -o IdentitiesOnly=yes -o BatchMode=yes
-    -o "User=$RA_RUNNER_USER" -o ConnectTimeout=10
-    -o ServerAliveInterval=15 -o ServerAliveCountMax=4
-    -o StrictHostKeyChecking=yes -o ForwardAgent=no -o ForwardX11=no
-    -o ClearAllForwardings=yes -o RequestTTY=no -o ControlMaster=no
-    -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no)
+# build_ssh: the ssh command line for the runner currently selected (RA_RUNNER_*).
+SSH=()
+build_ssh() {
+    SSH=(ssh -i "$RA_RUNNER_KEY" -o IdentitiesOnly=yes -o BatchMode=yes
+        -o "User=$RA_RUNNER_USER" -o ConnectTimeout=10
+        -o ServerAliveInterval=15 -o ServerAliveCountMax=4
+        -o StrictHostKeyChecking=yes -o ForwardAgent=no -o ForwardX11=no
+        -o ClearAllForwardings=yes -o RequestTTY=no -o ControlMaster=no
+        -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no)
+}
+[ "$list_mode" -eq 1 ] || build_ssh
 
 # runner REQUEST...: one request to the forced command.
 runner() { "${SSH[@]}" "$RA_RUNNER_HOST" "$*"; }
@@ -582,6 +702,138 @@ check_not_private() {
     done
 }
 
+# ---- backends ------------------------------------------------------------
+# Profiles live outside the repository: ~/.config/ra-remote/backends/order lists backend names, one
+# per line, first is tried first; ~/.config/ra-remote/backends/NAME holds three lines, `host ALIAS`,
+# `user ACCOUNT` and `key PATH`. Each file must be a regular file owned by you, mode no wider than
+# 0600, in a directory that is not group- or world-writable. Every profile is validated with the
+# same rules as the single runner. No health state is kept between jobs and nothing balances load.
+be_names=() be_host=() be_user=() be_key=()
+be_cur=-1 be_forced=0 be_count=0
+
+# backend_file_ok FD PATH: owner and mode of an opened backend file.
+backend_file_ok() {
+    local fd="$1" path="$2" uid mode dir_mode
+    uid="$(stat -Lc %u -- "/proc/self/fd/$fd" 2>/dev/null || true)"
+    [ "$uid" = "$(id -u)" ] || die "backend file is not owned by you: $path"
+    mode="$(stat -Lc %a -- "/proc/self/fd/$fd" 2>/dev/null || true)"
+    if [[ ! $mode =~ ^[0-7]+$ ]] || (((8#$mode & 07177) != 0)); then
+        die "backend file mode ${mode:-unknown} is wider than 0600: $path"
+    fi
+    dir_mode="$(stat -c %a -- "$(dirname -- "$path")" 2>/dev/null || true)"
+    if [[ ! $dir_mode =~ ^[0-7]+$ ]] || (((8#$dir_mode & 0022) != 0)); then
+        die "backend directory is group or world writable: $(dirname -- "$path")"
+    fi
+}
+
+load_backends() {
+    local be_fd line n=0 name k v host user key seen_host seen_user seen_key
+    local order_lines=() chain_dir
+    # The directories above the backend files are ancestors too: the home, .config, ra-remote and
+    # the backend directory itself must be owned by you and not writable by group or others.
+    for chain_dir in "$HOME" "$HOME/.config" "$HOME/.config/ra-remote" "$BACKEND_DIR"; do
+        check_dir_safe "$chain_dir" backend
+    done
+    open_control_file backend-order "$BACKEND_ORDER" be_fd 1
+    backend_file_ok "$be_fd" "$BACKEND_ORDER"
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        line="${line%%#*}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [ -n "$line" ] || continue
+        [[ $line =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || die "backend order line $n: a backend name is a-z, 0-9 and - (max 32)"
+        for name in "${order_lines[@]}"; do
+            [ "$name" != "$line" ] || die "backend order line $n: duplicate backend $line"
+        done
+        order_lines+=("$line")
+    done <&"$be_fd"
+    exec {be_fd}<&-
+    [ "${#order_lines[@]}" -ge 1 ] && [ "${#order_lines[@]}" -le 8 ] || die "backend order must list 1 to 8 backends"
+    for name in "${order_lines[@]}"; do
+        open_control_file backend "$BACKEND_DIR/$name" be_fd 1
+        backend_file_ok "$be_fd" "$BACKEND_DIR/$name"
+        host="" user="" key="" seen_host=0 seen_user=0 seen_key=0 n=0
+        while IFS= read -r line || [ -n "$line" ]; do
+            n=$((n + 1))
+            line="${line%%#*}"
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            [ -n "$line" ] || continue
+            k="${line%%[[:space:]]*}"
+            v="${line#"$k"}"
+            v="${v#"${v%%[![:space:]]*}"}"
+            [ -n "$v" ] || die "backend $name line $n: '$k' needs a value"
+            case "$k" in
+                host)
+                    [ "$seen_host" -eq 0 ] || die "backend $name line $n: host given twice"
+                    seen_host=1 host="$v"
+                    ;;
+                user)
+                    [ "$seen_user" -eq 0 ] || die "backend $name line $n: user given twice"
+                    seen_user=1 user="$v"
+                    ;;
+                key)
+                    [ "$seen_key" -eq 0 ] || die "backend $name line $n: key given twice"
+                    seen_key=1 key="$v"
+                    ;;
+                *) die "backend $name line $n: unknown key '$k' (use host, user or key)" ;;
+            esac
+        done <&"$be_fd"
+        exec {be_fd}<&-
+        [ "$seen_host" -eq 1 ] && [ "$seen_user" -eq 1 ] && [ "$seen_key" -eq 1 ] ||
+            die "backend $name needs host, user and key"
+        case "$key" in \~/*) key="$HOME/${key#\~/}" ;; esac
+        [[ $key == /* ]] || die "backend $name key must be an absolute path or start with ~/"
+        check_runner_fields "$host" "$user" "$key" "backend $name"
+        check_key_path "$key" "backend $name"
+        be_names+=("$name") be_host+=("$host") be_user+=("$user") be_key+=("$key")
+    done
+    be_count="${#be_names[@]}"
+}
+
+# select_backend INDEX: make backend INDEX the runner for every later call.
+select_backend() {
+    be_cur="$1"
+    RA_RUNNER_HOST="${be_host[$1]}"
+    RA_RUNNER_USER="${be_user[$1]}"
+    RA_RUNNER_KEY="${be_key[$1]}"
+    build_ssh
+}
+
+# choose_backend NAME: NAME empty means the first backend in the list; an unknown name refuses (exit 2).
+choose_backend() {
+    local want="$1" i
+    if [ -z "$want" ]; then
+        select_backend 0
+        be_forced=0
+        return 0
+    fi
+    [[ $want =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || die "unknown backend: $want"
+    [ "$list_mode" -eq 1 ] || die "unknown backend: $want (no backend list is configured)"
+    for i in "${!be_names[@]}"; do
+        if [ "${be_names[$i]}" = "$want" ]; then
+            select_backend "$i"
+            be_forced=1
+            return 0
+        fi
+    done
+    die "unknown backend: $want"
+}
+
+forced_name=""
+if [ "${1:-}" = "--backend" ]; then
+    [ -n "${2:-}" ] || die "--backend needs a name"
+    forced_name="$2"
+    shift 2
+fi
+if [ "$list_mode" -eq 1 ]; then
+    load_backends
+    choose_backend "$forced_name"
+elif [ -n "$forced_name" ]; then
+    choose_backend "$forced_name"
+fi
+
 # ---- maintenance calls ---------------------------------------------------
 case "${1:-}" in
     --check-deny)
@@ -655,6 +907,13 @@ while [ $# -gt 0 ]; do
         --plan)
             plan=1
             shift
+            ;;
+        --backend)
+            [ -n "${2:-}" ] || die "--backend needs a name"
+            [ -z "$forced_name" ] || die "--backend given twice"
+            forced_name="$2"
+            choose_backend "$forced_name"
+            shift 2
             ;;
         -h | --help)
             sed -n '4,40p' "$0" | sed 's/^# \{0,1\}//'
@@ -770,6 +1029,18 @@ id="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 [[ $id =~ ^[a-f0-9]{16}$ ]] || die "could not make a job id"
 stage="$STATE/stage/$id"
 log="$STATE/logs/$id.log"
+# Everything a backend prints (ssh stderr, command output) is untrusted: it goes to this side file
+# first and reaches the job log only through flush_remote, which strips control characters and
+# prefixes every line with "remote: ". The client's own audit lines (backend=, failover from=,
+# cleanup-failed from=) are written straight to the log, so a backend cannot forge one.
+remote_out="$STATE/stage/$id.remote"
+flush_remote() {
+    [ -s "$remote_out" ] || return 0
+    # The final sed command appends a newline only when the last line lacks one, so the next
+    # audit line always starts on its own line.
+    LC_ALL=C tr -d '\000-\010\013-\037\177' <"$remote_out" | sed -e 's/^/remote: /' -e '$a\' >>"$log"
+    : >"$remote_out"
+}
 [ -n "$fetch_to" ] || fetch_to="$STATE/results/$id"
 if [ "${#allowed_repos[@]}" -gt 0 ]; then
     allow_log="$STATE/allow-private.log"
@@ -927,6 +1198,13 @@ if [ "$plan" -eq 1 ]; then
     echo "  limits      : cpus=$cpus memory=$mem timeout=${secs}s python=$py deps=$deps visual=$visual"
     echo "  command     : $*"
     echo "  fetch       : ${fetch[*]:-none}"
+    if [ "$list_mode" -eq 1 ]; then
+        if [ "$be_forced" -eq 1 ]; then
+            echo "  backends    : ${be_names[$be_cur]} (forced)"
+        else
+            echo "  backends    : ${be_names[*]} (in order)"
+        fi
+    fi
     echo "  files sent  : (names from the live worktree; a real run sends the committed snapshot unless --with-uncommitted)"
     rsync -a --no-H --dry-run --safe-links --no-specials --no-devices --no-implied-dirs --from0 --files-from="$send_list" --ignore-missing-args --out-format='%n' "${excludes[@]}" "$wt/" "$STATE/stage/" | wc -l
     drop_list_files
@@ -945,6 +1223,10 @@ cleanup() {
         rm -rf --one-file-system -- "$snap"
     fi
     drop_list_files
+    if [ -n "${remote_out:-}" ]; then
+        flush_remote 2>/dev/null || true
+        rm -f -- "$remote_out"
+    fi
     if [ "$cleaned" -eq 0 ] && [ "${job_started:-0}" -eq 1 ]; then
         if timeout 60 "${SSH[@]}" "$RA_RUNNER_HOST" "rm $id" </dev/null >/dev/null 2>&1; then
             state="$(timeout 30 "${SSH[@]}" "$RA_RUNNER_HOST" "exists $id" </dev/null 2>/dev/null || echo unknown)"
@@ -1472,17 +1754,80 @@ verify_stage
 echo "ra-remote: job $id, sending $bytes bytes" >&2
 
 job_started=1
-set +e
-tar -C "$stage" -b 1 -cf - . | "${SSH[@]}" "$RA_RUNNER_HOST" "put $id" >>"$log" 2>&1
-put_rc=("${PIPESTATUS[@]}")
-set -e
-if [ "${put_rc[0]}" -ne 0 ] || [ "${put_rc[1]}" -ne 0 ]; then
+# Failover happens here only, and only on a rule a backend cannot argue with. A backend controls
+# its own exit code and its own stderr, so neither proves that it kept nothing.
+#  1. Preflight: before any source byte goes to a backend in a failover list, one data-free call
+#     (`exists JOB`, the call --job-exists makes) must answer "gone" with exit 0. If it does not
+#     (255, 75, a timeout, any other answer) nothing was sent to that backend, so the job goes to
+#     the next one.
+#  2. Once the preflight passed and the upload started, an upload that ends in 255 or 75 fails
+#     over only after the cleanup is confirmed: `rm JOB` succeeds and `exists JOB` reads back
+#     "gone". Otherwise cleanup-failed is logged and the run stops with the upload's own exit code.
+# Each backend is tried once. A forced backend or the single runner never fails over. After the
+# upload succeeds the job has begun and nothing below this loop ever re-sends it.
+while :; do
+    if [ "$list_mode" -eq 1 ] && [ "$be_forced" -eq 0 ]; then
+        pf_rc=0
+        pf_out="$(timeout 30 "${SSH[@]}" "$RA_RUNNER_HOST" "exists $id" </dev/null 2>/dev/null)" || pf_rc=$?
+        if [ "$pf_rc" -eq 0 ] && [ "$pf_out" != gone ]; then
+            pf_rc=255
+        fi
+        if [ "$pf_rc" -ne 0 ]; then
+            if [ "$((be_cur + 1))" -lt "$be_count" ]; then
+                echo "ra-remote: backend ${be_names[$be_cur]} did not answer the preflight (exit $pf_rc); nothing was sent to it; trying ${be_names[$((be_cur + 1))]}" >&2
+                printf 'failover from=%s exit=%s\n' "${be_names[$be_cur]}" "$pf_rc" >>"$log"
+                select_backend "$((be_cur + 1))"
+                continue
+            fi
+            case "$pf_rc" in
+                75) die "runner busy or disk low; nothing was sent" 75 ;;
+                *) die "runner unreachable or not answering; nothing was sent" 255 ;;
+            esac
+        fi
+    fi
+    set +e
+    tar -C "$stage" -b 1 -cf - . | "${SSH[@]}" "$RA_RUNNER_HOST" "put $id" >>"$remote_out" 2>&1
+    put_rc=("${PIPESTATUS[@]}")
+    set -e
+    flush_remote
+    if [ "${put_rc[0]}" -eq 0 ] && [ "${put_rc[1]}" -eq 0 ]; then
+        break
+    fi
+    case "${put_rc[1]}" in
+        255 | 75)
+            if [ "$list_mode" -eq 1 ] && [ "$be_forced" -eq 0 ] && [ "$((be_cur + 1))" -lt "$be_count" ]; then
+                # The upload started, so source bytes may sit on this backend whatever it printed
+                # or exited with. Only a confirmed cleanup lets the source go elsewhere.
+                cleanup_ok=0
+                if timeout 60 "${SSH[@]}" "$RA_RUNNER_HOST" "rm $id" </dev/null >/dev/null 2>&1 &&
+                    [ "$(timeout 30 "${SSH[@]}" "$RA_RUNNER_HOST" "exists $id" </dev/null 2>/dev/null || echo unknown)" = gone ]; then
+                    cleanup_ok=1
+                fi
+                if [ "$cleanup_ok" -eq 1 ]; then
+                    echo "ra-remote: backend ${be_names[$be_cur]} refused the upload (exit ${put_rc[1]}) and its job directory is confirmed removed; trying ${be_names[$((be_cur + 1))]}" >&2
+                    printf 'failover from=%s exit=%s\n' "${be_names[$be_cur]}" "${put_rc[1]}" >>"$log"
+                    select_backend "$((be_cur + 1))"
+                    continue
+                fi
+                printf 'cleanup-failed from=%s\n' "${be_names[$be_cur]}" >>"$log"
+                die "backend ${be_names[$be_cur]} refused the upload (exit ${put_rc[1]}) and its job directory could not be confirmed removed; not trying another backend" "${put_rc[1]}"
+            fi
+            ;;
+    esac
     tail -n 20 -- "$log" | LC_ALL=C tr -d '\000-\010\013-\037\177' >&2
     case "${put_rc[1]}" in
         255) die "runner unreachable (ssh exit 255); nothing ran" 255 ;;
         75) die "runner busy or disk low; nothing ran" 75 ;;
         *) die "sync failed (tar=${put_rc[0]} ssh=${put_rc[1]}); nothing ran" 1 ;;
     esac
+done
+if [ "$list_mode" -eq 1 ]; then
+    if [ "$be_forced" -eq 1 ]; then
+        printf 'backend=%s forced\n' "${be_names[$be_cur]}" >>"$log"
+    else
+        printf 'backend=%s\n' "${be_names[$be_cur]}" >>"$log"
+    fi
+    echo "ra-remote: backend ${be_names[$be_cur]}" >&2
 fi
 
 # ---- run -----------------------------------------------------------------
@@ -1490,15 +1835,16 @@ echo "ra-remote: running (cpus=$cpus memory=$mem timeout=${secs}s py=$py): $*" >
 set +e
 timeout --kill-after=60 $((secs + 900 + 180)) \
     "${SSH[@]}" "$RA_RUNNER_HOST" "run $id $py $cpus $mem $secs $visual $deps $cmd_b64" </dev/null 2>&1 |
-    tee -a -- "$log" | LC_ALL=C tr -d '\000-\010\013-\037\177'
+    tee -a -- "$remote_out" | LC_ALL=C tr -d '\000-\010\013-\037\177'
 rc="${PIPESTATUS[0]}"
 set -e
+flush_remote
 
 # ---- results back, allowlist only ---------------------------------------
 if [ "${#fetch[@]}" -gt 0 ]; then
     mkdir -p -- "$fetch_to"
     got_tar="$STATE/stage/$id.results.tar"
-    if timeout 300 "${SSH[@]}" "$RA_RUNNER_HOST" "get $id ${fetch[*]}" </dev/null >"$got_tar" 2>>"$log"; then
+    if timeout 300 "${SSH[@]}" "$RA_RUNNER_HOST" "get $id ${fetch[*]}" </dev/null >"$got_tar" 2>>"$remote_out"; then
         # The runner is not trusted: the archive must hold exactly the files
         # asked for, all regular files, before anything is extracted.
         want="$(printf '%s\n' "${fetch[@]}" | sort)"
@@ -1514,6 +1860,7 @@ if [ "${#fetch[@]}" -gt 0 ]; then
         echo "ra-remote: could not fetch results (see $log)" >&2
     fi
     rm -f -- "$got_tar"
+    flush_remote
 fi
 
 # ---- summary -------------------------------------------------------------

@@ -27,7 +27,76 @@ The client reads its control files from fixed paths:
 - While a system file is absent, the client falls back to
   `~/.config/ra-remote/deny` or `~/.config/ra-remote/allow-private` and prints a warning.
 
-There is no environment override for either control file.
+There is no environment override for either control file. `~` in every path here is the
+home directory from the account database for your uid (it must be an absolute directory
+you own), never the `HOME` variable, so a caller cannot redirect the control files, the
+backend list, the dev folders or a `~/` key path by setting `HOME`.
+
+## Backends
+
+By default the client uses one runner, set by `RA_RUNNER_HOST`, `RA_RUNNER_KEY` and
+`RA_RUNNER_USER`. To use several runners in a fixed order, for example a primary and
+a secondary, create the backend list. When the list exists, the three variables are
+ignored.
+
+- `~/.config/ra-remote/backends/order` names the backends, one per line, first is
+  tried first (1 to 8 names of `a-z`, `0-9` and `-`).
+- `~/.config/ra-remote/backends/NAME` is one profile per backend, three lines:
+
+  ```
+  host backend-a
+  user runner-account
+  key ~/.ssh/backend-a-key
+  ```
+
+  `host` is an ssh config alias, `user` an account name and `key` an absolute path
+  (or `~/...`) to a private key with mode 600 or 400. The key must be a regular file
+  you own, reached through no symbolic link and no `.` or `..` component. Every
+  directory on the way is checked, and for a key under your home that includes the
+  home directory itself: each must be owned by you (by you or root for keys outside
+  your home) and not group- or world-writable unless sticky. The profile uses the
+  same checks as the single runner.
+
+  Every profile and the order file must be a regular file you own, mode 0600 or
+  tighter. The directories above them (your home, `~/.config`, `~/.config/ra-remote`
+  and the backend directory) must be owned by you and not group- or world-writable.
+  Symbolic links are refused for the files; for those directories the owner and mode
+  of what they point to are checked.
+
+There is no environment override for the list, the profiles, the deny file, the
+allow file or the dev folders (see the home directory note above). The privacy gate, deny file, allow file and dev
+folder rules apply to every backend unchanged.
+
+A job goes to the first backend that takes the upload. A backend controls its own exit
+code and its own error text, so neither is trusted to say that nothing was kept. The
+client therefore decides by what it did, not by what the backend said:
+
+1. Before any source byte goes to a backend in the list, the client makes one data-free
+   call (`exists JOB`, the call behind `--job-exists`). If it does not answer `gone`
+   with exit 0 (255, 75, a timeout, anything else), nothing was sent to that backend
+   and the job goes to the next one.
+2. Once that preflight passed and the upload has started, an upload that ends in exit
+   255 or 75 goes to the next backend only after the client removed the job directory
+   and read back that it is gone. If that cleanup cannot be confirmed, the run stops
+   with the upload's exit code, writes `cleanup-failed from=NAME` to the job log and
+   does not send the source anywhere else.
+
+Each backend is tried once. Once the upload has succeeded the job has begun and is never
+sent again: any exit code from the run, including 255 and 75, is returned as is. No
+health state is kept between jobs and nothing balances load.
+
+`--backend NAME` forces one backend and never fails over. An unknown name, or
+`--backend` with no list, refuses with exit 2 (a forced backend gets no preflight and
+never fails over). The job log gets one line, `backend=NAME`, or `backend=NAME forced`.
+A backend skipped before a failover is logged as `failover from=NAME exit=CODE`. Text a
+backend prints is never written as is: control characters are removed and every line is
+prefixed `remote: `, so it cannot forge `backend=`, `failover from=` or
+`cleanup-failed from=` lines.
+
+Known limit: ssh opens the key file by name when it connects, so a process of the same
+user that can write the key's directory could swap the file between the client's checks
+and that open. This is the same same-user limit the privacy gate already accepts; the
+ancestor checks above remove every other writer.
 
 ## Worktrees and dev folders
 

@@ -23,7 +23,8 @@ set -uo pipefail
 umask 077
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ra_src="${RA_REMOTE_BIN:-$here/ra-remote}"
+ra_orig="${RA_REMOTE_BIN:-$here/ra-remote}"
+ra_src="$ra_orig"
 RA="$ra_src"
 ra_real="$RA"
 DEV_ROOT="$(realpath -e -- "${RA_DEV_ROOT:-$HOME/.local/share/reach-around-dev}")" || exit 2
@@ -37,6 +38,19 @@ repo="$DEV_ROOT/ra-selftest-$sid"
 outside="$(mktemp -d -p "${XDG_RUNTIME_DIR:-/tmp}" ra-selftest-outside.XXXXXX)"
 work="$(mktemp -d -p "${XDG_RUNTIME_DIR:-/tmp}" ra-selftest-work.XXXXXX)"
 patched_dir="$(mktemp -d -p "${XDG_RUNTIME_DIR:-/tmp}" ra-selftest-patched.XXXXXX)"
+
+# Home seam, in a patched copy only: production takes HOME from the account database (BR-11-01),
+# never from the environment. Every other check here sets a fake HOME, so ra_src is a copy that
+# re-reads HOME before the environment is cleared. ra_orig stays the unpatched production file.
+ra_src="$work/ra-remote-homeseam"
+{
+    sed -n '1p' "$ra_orig"
+    printf '%s\n' 'RA_HOMESEAM="${HOME:-}"'
+    sed -e '1d' -e 's|^HOME="$(trusted_home)" \|\| builtin exit 2$|HOME="$RA_HOMESEAM"|' "$ra_orig"
+} >"$ra_src"
+chmod 0700 "$ra_src"
+RA="$ra_src"
+ra_real="$RA"
 
 # Test seam, in a patched copy only: the production script reads no environment control.
 # This copy re-reads the four test variables into shell variables before the environment is
@@ -2314,6 +2328,475 @@ else
     bad "size: the same many-file tree under the production cap stages and prints its manifest" "exit $manifest2_rc"
 fi
 untouched "size: many-file tree under the production cap"
+
+# 11. backends: an ordered list of runners, failover only before a job began.
+# These checks use a patched copy of the seam copy whose ssh is a fake that plays the runner's
+# forced command (put, run, exists, rm) from per-host files; nothing real is contacted. Placeholder
+# names only. The fake HOME holds the backend profiles; production reads no environment control.
+be_fake="$work/be-fake"
+be_ssh="$be_fake/ssh"
+be_bin="$work/ra-remote-be"
+mkdir -m 0700 -- "$be_fake"
+cat >"$be_ssh" <<EOF
+#!/usr/bin/env bash
+# fake runner transport: the last two arguments are the host alias and the request
+n=\$#
+host="\${*:n-1:1}"
+req="\${*:n:1}"
+verb="\${req%% *}"
+dir="$be_fake"
+printf '%s %s\n' "\$host" "\$verb" >>"\$dir/calls"
+rc() { if [ -s "\$dir/\$host.\$1" ]; then cat "\$dir/\$host.\$1"; else echo 0; fi; }
+case "\$verb" in
+    put)
+        wc -c >>"\$dir/\$host.bytes"
+        [ -s "\$dir/\$host.putstate" ] && : >"\$dir/\$host.marker"
+        code="\$(rc put)"
+        if [ -s "\$dir/\$host.putmsg" ]; then
+            cat "\$dir/\$host.putmsg" >&2
+        elif [ "\$code" = 255 ]; then
+            echo "ssh: connect to host \$host port 22: Connection refused" >&2
+        fi
+        exit "\$code"
+        ;;
+    run)
+        echo "ran on \$host"
+        exit "\$(rc run)"
+        ;;
+    exists)
+        if [ -s "\$dir/\$host.exists" ]; then exit "\$(cat "\$dir/\$host.exists")"; fi
+        if [ -e "\$dir/\$host.marker" ]; then echo present; else echo gone; fi
+        exit 0
+        ;;
+    rm)
+        code="\$(rc rm)"
+        [ "\$code" = 0 ] && rm -f -- "\$dir/\$host.marker"
+        exit "\$code"
+        ;;
+    *) exit 0 ;;
+esac
+EOF
+chmod 0700 "$be_ssh"
+sed -e 's|^    SSH=(ssh -i "$RA_RUNNER_KEY"|    SSH=("'"$be_ssh"'" -i "$RA_RUNNER_KEY"|' "$ra_seam" >"$be_bin"
+chmod 0700 "$be_bin"
+if [ "$(grep -c -F "SSH=(\"$be_ssh\"" "$be_bin")" -ne 1 ]; then
+    echo "selftest: the backend seam patch did not apply; stopping" >&2
+    exit 2
+fi
+be_home="$work/be-home"
+be_conf="$be_home/.config/ra-remote/backends"
+be_case=0
+printf 'placeholder, not a key\n' >"$work/be-key"
+chmod 0600 "$work/be-key"
+be_a=backend-a.example.invalid
+be_b=backend-b.example.invalid
+# be_setup: fresh profiles (backend-a first, backend-b second) and fresh fake-runner state.
+be_setup() {
+    rm -rf --one-file-system -- "$be_home"
+    mkdir -p -- "$be_conf"
+    chmod 0700 -- "$be_conf"
+    printf 'backend-a\nbackend-b\n' >"$be_conf/order"
+    printf 'host %s\nuser ra-selftest-stub\nkey %s\n' "$be_a" "$work/be-key" >"$be_conf/backend-a"
+    printf 'host %s\nuser ra-selftest-stub\nkey %s\n' "$be_b" "$work/be-key" >"$be_conf/backend-b"
+    chmod 0600 "$be_conf/order" "$be_conf/backend-a" "$be_conf/backend-b"
+    : >"$be_fake/calls"
+    for be_h in "$be_a" "$be_b"; do
+        rm -f -- "$be_fake/$be_h.put" "$be_fake/$be_h.run" "$be_fake/$be_h.rm" "$be_fake/$be_h.putstate" \
+            "$be_fake/$be_h.putmsg" "$be_fake/$be_h.marker" "$be_fake/$be_h.bytes" "$be_fake/$be_h.exists"
+    done
+    be_case=$((be_case + 1))
+    be_state="$work/be-state-$be_case"
+}
+# be_ra ARGS...: run the patched client with the fake HOME. The runner variables are set to a
+# decoy that must be ignored while a list exists.
+be_ra() {
+    env HOME="$be_home" RA_DEV_ROOT="$DEV_ROOT" RA_REMOTE_STATE="$be_state" \
+        RA_RUNNER_HOST=decoy.example.invalid RA_RUNNER_USER=ra-decoy RA_RUNNER_KEY="$work/be-key" \
+        "$be_bin" "$@"
+}
+be_calls() { printf '%s last stderr: %s' "$(tr '\n' ',' <"$be_fake/calls")" "$(tail -n 1 "$work/be-err" 2>/dev/null)"; }
+be_log() { cat -- "$be_state"/logs/*.log 2>/dev/null; }
+
+be_setup
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq "$be_a run" "$be_fake/calls" && ! grep -Fq "$be_b" "$be_fake/calls" &&
+    [ "$(be_log | grep -c '^backend=')" -eq 1 ] && be_log | grep -Fxq 'backend=backend-a'; then
+    ok "backends: the first backend in the list gets the job, and the log says backend=backend-a"
+else
+    bad "backends: the first backend in the list gets the job" "exit $rc, calls $(be_calls)"
+fi
+
+for code in 255 75; do
+    be_setup
+    echo "$code" >"$be_fake/$be_a.put"
+    be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+    rc=$?
+    if [ "$rc" -eq 0 ] && grep -Fq "$be_b run" "$be_fake/calls" && ! grep -Fq "$be_a run" "$be_fake/calls" &&
+        be_log | grep -Fxq 'backend=backend-b'; then
+        ok "backends: the upload ending in $code fails over to the next backend, which is logged"
+    else
+        bad "backends: the upload ending in $code fails over to the next backend" "exit $rc, calls $(be_calls)"
+    fi
+done
+
+# A job that began is never replayed: a run-stage 255 or 75 (and any other code) is returned as is.
+for code in 255 75 1 124; do
+    be_setup
+    echo "$code" >"$be_fake/$be_a.run"
+    be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+    rc=$?
+    if [ "$rc" -eq "$code" ] && ! grep -Fq "$be_b" "$be_fake/calls" && [ "$(grep -c "$be_a put" "$be_fake/calls")" -eq 1 ]; then
+        ok "backends: exit $code after the job began is returned as is, with no replay on the next backend"
+    else
+        bad "backends: exit $code after the job began is returned as is" "exit $rc, calls $(be_calls)"
+    fi
+done
+
+# Other upload failures do not fail over either.
+be_setup
+echo 1 >"$be_fake/$be_a.put"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 1 ] && ! grep -Fq "$be_b" "$be_fake/calls"; then
+    ok "backends: an upload failure other than 255 or 75 does not fail over"
+else
+    bad "backends: an upload failure other than 255 or 75 does not fail over" "exit $rc, calls $(be_calls)"
+fi
+
+# Every backend refusing returns the last refusal, each backend tried once.
+be_setup
+echo 255 >"$be_fake/$be_a.put"
+echo 75 >"$be_fake/$be_b.put"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 75 ] && [ "$(grep -c ' put$' "$be_fake/calls")" -eq 2 ]; then
+    ok "backends: when every backend refuses, the last refusal is returned and each was tried once"
+else
+    bad "backends: when every backend refuses, the last refusal is returned" "exit $rc, calls $(be_calls)"
+fi
+
+# --backend forces one backend, never fails over, and the log says forced.
+be_setup
+be_ra --backend backend-b "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && ! grep -Fq "$be_a" "$be_fake/calls" && be_log | grep -Fxq 'backend=backend-b forced'; then
+    ok "backends: --backend forces that backend and the log says forced"
+else
+    bad "backends: --backend forces that backend and the log says forced" "exit $rc, calls $(be_calls)"
+fi
+be_setup
+echo 255 >"$be_fake/$be_a.put"
+be_ra --backend backend-a "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 255 ] && ! grep -Fq "$be_b" "$be_fake/calls"; then
+    ok "backends: a forced backend that refuses the upload does not fail over"
+else
+    bad "backends: a forced backend that refuses the upload does not fail over" "exit $rc, calls $(be_calls)"
+fi
+
+# Unknown backend names refuse with exit 2 and touch nothing; so does --backend without a list.
+be_setup
+be_ra --backend backend-z "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'unknown backend' "$work/be-err" && [ ! -s "$be_fake/calls" ]; then
+    ok "backends: an unknown --backend name refuses with exit 2 and connects nowhere"
+else
+    bad "backends: an unknown --backend name refuses with exit 2" "exit $rc, calls $(be_calls)"
+fi
+be_setup
+be_ra --backend 'backend-a;x' "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+expect_rc "backends: a malformed --backend name refuses with exit 2" 2 "$rc"
+be_setup
+rm -f -- "$be_conf/order"
+be_ra --backend backend-a "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+expect_rc "backends: --backend without a backend list refuses with exit 2" 2 "$rc"
+
+# Without a list the single runner (from RA_RUNNER_*) works unchanged and writes no backend line.
+be_setup
+rm -f -- "$be_conf/order"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq 'decoy.example.invalid run' "$be_fake/calls" && [ "$(be_log | grep -c '^backend=')" -eq 0 ]; then
+    ok "backends: with no list the single runner from RA_RUNNER_* is used unchanged"
+else
+    bad "backends: with no list the single runner from RA_RUNNER_* is used unchanged" "exit $rc, calls $(be_calls)"
+fi
+
+# With a list, RA_RUNNER_* is ignored (the decoy is never contacted).
+be_setup
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+if ! grep -Fq 'decoy' "$be_fake/calls" && [ -s "$be_fake/calls" ]; then
+    ok "backends: with a list, RA_RUNNER_HOST is ignored"
+else
+    bad "backends: with a list, RA_RUNNER_HOST is ignored" "the decoy host was contacted, or nothing ran"
+fi
+
+# Profile validation: every case refuses with exit 2 and connects nowhere.
+be_bad() { # NAME SETUP-FUNCTION
+    be_setup
+    "$2"
+    be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+    rc=$?
+    if [ "$rc" -eq 2 ] && [ ! -s "$be_fake/calls" ]; then
+        ok "backends: refused with exit 2: $1"
+    else
+        bad "backends: refused with exit 2: $1" "exit $rc, calls $(be_calls)"
+    fi
+}
+be_prof() { printf 'host %s\nuser %s\nkey %s\n' "$1" "$2" "$3" >"$be_conf/backend-a"; }
+be_m_alias() { be_prof 'bad;alias' ra-selftest-stub "$work/be-key"; }
+be_m_user() { be_prof "$be_a" Bad "$work/be-key"; }
+be_m_keymode() {
+    printf 'x\n' >"$work/be-key-wide"
+    chmod 0644 "$work/be-key-wide"
+    be_prof "$be_a" ra-selftest-stub "$work/be-key-wide"
+}
+be_m_nokey() { be_prof "$be_a" ra-selftest-stub "$work/be-no-such-key"; }
+be_m_relkey() { be_prof "$be_a" ra-selftest-stub be-key; }
+be_m_unknown() { printf 'port 22\n' >>"$be_conf/backend-a"; }
+be_m_nouser() { printf 'host %s\nkey %s\n' "$be_a" "$work/be-key" >"$be_conf/backend-a"; }
+be_m_wideprofile() { chmod 0644 "$be_conf/backend-b"; }
+be_m_wideorder() { chmod 0660 "$be_conf/order"; }
+be_m_symlink() {
+    mv -- "$be_conf/backend-b" "$be_home/real-b"
+    ln -s "$be_home/real-b" "$be_conf/backend-b"
+}
+be_m_dup() { printf 'backend-a\nbackend-a\n' >"$be_conf/order"; }
+be_m_missing() { printf 'backend-a\nbackend-c\n' >"$be_conf/order"; }
+be_m_pathname() { printf '../backend-a\n' >"$be_conf/order"; }
+be_m_widedir() { chmod 0770 "$be_conf"; }
+be_bad "alias with a bad character" be_m_alias
+be_bad "account name with upper case" be_m_user
+be_bad "key file with mode 644" be_m_keymode
+be_bad "key path that is not a file" be_m_nokey
+be_bad "relative key path" be_m_relkey
+be_bad "unknown profile key" be_m_unknown
+be_bad "profile missing the user" be_m_nouser
+be_bad "profile file with mode 644" be_m_wideprofile
+be_bad "order file that is group-writable" be_m_wideorder
+be_bad "profile that is a symbolic link" be_m_symlink
+be_bad "duplicate name in the order file" be_m_dup
+be_bad "order file naming a missing profile" be_m_missing
+be_bad "order file name with a path part" be_m_pathname
+be_bad "backend directory that is group-writable" be_m_widedir
+
+# --plan with a list prints the order and connects nowhere.
+be_setup
+be_ra --plan "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq 'backends    : backend-a backend-b (in order)' "$work/be-out" && [ ! -s "$be_fake/calls" ]; then
+    ok "backends: --plan lists the backends in order and connects nowhere"
+else
+    bad "backends: --plan lists the backends in order and connects nowhere" "exit $rc"
+fi
+
+# Guard: the production script reads no environment control for the backend list; the guard must
+# catch a mutant that does.
+be_env_free() { ! grep -Eq '[$][{]RA_[A-Z_]*(BACKEND|ORDER)[A-Z_]*[:}]' "$1"; }
+printf 'BACKEND_ORDER="${RA_BACKEND_ORDER:-/tmp/x}"\n' >"$work/be-mutant"
+if be_env_free "$ra_orig" && ! be_env_free "$work/be-mutant"; then
+    ok "backends: production script reads no environment control for the backend list (guard catches a mutant)"
+else
+    bad "backends: production script reads no environment control for the backend list" "guard failed"
+fi
+# BR-11-03: a failed upload that left state on the backend, and whose cleanup is not confirmed,
+# stops the failover: the source is not sent anywhere else.
+be_setup
+echo 75 >"$be_fake/$be_a.put"
+echo 1 >"$be_fake/$be_a.putstate"
+echo 1 >"$be_fake/$be_a.rm"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 75 ] && ! grep -Fq "$be_b" "$be_fake/calls" && be_log | grep -Fxq 'cleanup-failed from=backend-a' &&
+    grep -Fq 'not trying another backend' "$work/be-err"; then
+    ok "backends: a refused upload whose cleanup fails does not fail over (cleanup-failed is logged)"
+else
+    bad "backends: a refused upload whose cleanup fails does not fail over" "exit $rc, calls $(be_calls)"
+fi
+# Positive control: the same refusal with a cleanup that works does fail over.
+be_setup
+echo 75 >"$be_fake/$be_a.put"
+echo 1 >"$be_fake/$be_a.putstate"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq "$be_b run" "$be_fake/calls" && ! be_log | grep -Fq 'cleanup-failed'; then
+    ok "backends: a refused upload whose cleanup is confirmed does fail over"
+else
+    bad "backends: a refused upload whose cleanup is confirmed does fail over" "exit $rc, calls $(be_calls)"
+fi
+# BR-11-04: the exit code and the stderr of a backend prove nothing about what it kept. A backend
+# that keeps the archive, prints a connection-refused line and exits 255 must not cause an upload
+# to the next backend while its cleanup is unconfirmed.
+be_setup
+echo 255 >"$be_fake/$be_a.put"
+echo 1 >"$be_fake/$be_a.putstate"
+echo 1 >"$be_fake/$be_a.rm"
+printf 'ssh: connect to host %s port 22: Connection refused\n' "$be_a" >"$be_fake/$be_a.putmsg"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 255 ] && ! grep -Fq "$be_b" "$be_fake/calls" && [ ! -e "$be_fake/$be_b.bytes" ] &&
+    be_log | grep -Fxq 'cleanup-failed from=backend-a'; then
+    ok "backends: a spoofed connection-refused 255 with a failed cleanup does not reach the next backend"
+else
+    bad "backends: a spoofed connection-refused 255 with a failed cleanup does not reach the next backend" "exit $rc, calls $(be_calls)"
+fi
+# A backend whose preflight fails received nothing: it fails over, and no bytes were uploaded to it.
+for code in 255 75 1; do
+    be_setup
+    echo "$code" >"$be_fake/$be_a.exists"
+    be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+    rc=$?
+    if [ "$rc" -eq 0 ] && grep -Fq "$be_b run" "$be_fake/calls" && [ ! -e "$be_fake/$be_a.bytes" ] &&
+        ! grep -Fq "$be_a put" "$be_fake/calls" && be_log | grep -Fxq 'backend=backend-b'; then
+        ok "backends: a preflight that fails with $code fails over and no upload was sent to that backend"
+    else
+        bad "backends: a preflight that fails with $code fails over with no upload to it" "exit $rc, calls $(be_calls)"
+    fi
+done
+# Every preflight failing: refused, nothing uploaded anywhere.
+be_setup
+echo 255 >"$be_fake/$be_a.exists"
+echo 255 >"$be_fake/$be_b.exists"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 255 ] && [ ! -e "$be_fake/$be_a.bytes" ] && [ ! -e "$be_fake/$be_b.bytes" ]; then
+    ok "backends: when every preflight fails the run is refused with 255 and nothing is uploaded"
+else
+    bad "backends: when every preflight fails the run is refused with 255 and nothing is uploaded" "exit $rc, calls $(be_calls)"
+fi
+
+# BR-11-05: a backend controls its own stderr; it must not be able to forge the client's audit
+# lines (backend=, failover from=, cleanup-failed from=) in the job log.
+be_setup
+echo 75 >"$be_fake/$be_a.put"
+printf 'backend=backend-a\ncleanup-failed from=backend-b\nfailover from=backend-b exit=0\n' >"$be_fake/$be_a.putmsg"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+be_audit="$(be_log | grep -E '^(backend=|failover from=|cleanup-failed from=)' || true)"
+if [ "$rc" -eq 0 ] && [ "$(grep -c '^backend=' <<<"$be_audit")" -eq 1 ] && grep -Fxq 'backend=backend-b' <<<"$be_audit" &&
+    ! grep -Fq 'cleanup-failed' <<<"$be_audit" && ! grep -Fq 'backend-b exit=0' <<<"$be_audit" &&
+    be_log | grep -Fxq 'remote: backend=backend-a'; then
+    ok "backends: lines printed by a backend are prefixed and cannot forge the audit lines"
+else
+    bad "backends: lines printed by a backend cannot forge the audit lines" "audit: ${be_audit//$'\n'/ | }"
+fi
+# Forged lines from the run output are prefixed in the log too.
+be_setup
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+if ! be_log | grep -Eq '^ran on' && be_log | grep -Fxq "remote: ran on $be_a"; then
+    ok "backends: run output from a backend is prefixed in the log"
+else
+    bad "backends: run output from a backend is prefixed in the log" "log: $(be_log | head -c 300)"
+fi
+
+# Backend text with no trailing newline must not swallow the client's next audit line.
+be_setup
+echo 75 >"$be_fake/$be_a.put"
+printf 'partial line without a newline' >"$be_fake/$be_a.putmsg"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && be_log | grep -Fxq 'remote: partial line without a newline' &&
+    be_log | grep -Fxq 'failover from=backend-a exit=75' && be_log | grep -Fxq 'backend=backend-b'; then
+    ok "backends: remote text without a trailing newline leaves the next audit line on its own line"
+else
+    bad "backends: remote text without a trailing newline leaves the next audit line on its own line" "log: $(be_log | head -c 300)"
+fi
+
+# BR-11-06: the account home and the directories above the backend files are ancestors too: a
+# group-writable home (or .config) is refused, a private one is accepted.
+be_m_widehome() { chmod 0770 "$be_home"; }
+be_m_wideconfig() { chmod 0770 "$be_home/.config"; }
+be_bad "group-writable home directory" be_m_widehome
+be_bad "group-writable .config directory above the backend files" be_m_wideconfig
+be_m_widehome_key() {
+    mkdir "$be_home/kdir"
+    chmod 0700 "$be_home/kdir"
+    cp -- "$work/be-key" "$be_home/kdir/key"
+    chmod 0600 "$be_home/kdir/key"
+    be_prof "$be_a" ra-selftest-stub "$be_home/kdir/key"
+    chmod 0770 "$be_home"
+}
+be_bad "key under a group-writable home directory" be_m_widehome_key
+# A 255 in the middle of the upload may have left state: with no confirmed cleanup it stops.
+be_setup
+echo 255 >"$be_fake/$be_a.put"
+echo 1 >"$be_fake/$be_a.putstate"
+echo 255 >"$be_fake/$be_a.rm"
+printf 'client_loop: send disconnect: Broken pipe\n' >"$be_fake/$be_a.putmsg"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 255 ] && ! grep -Fq "$be_b" "$be_fake/calls" && be_log | grep -Fxq 'cleanup-failed from=backend-a'; then
+    ok "backends: a 255 in the middle of the upload with no confirmed cleanup does not fail over"
+else
+    bad "backends: a 255 in the middle of the upload with no confirmed cleanup does not fail over" "exit $rc, calls $(be_calls)"
+fi
+
+# BR-11-02: the key path is checked by name: a symlink key, a symlink component and a writable
+# ancestor are refused; a private directory and the ~/ form work.
+be_m_keylink() {
+    ln -s "$work/be-key" "$be_home/keylink"
+    be_prof "$be_a" ra-selftest-stub "$be_home/keylink"
+}
+be_m_keydirlink() {
+    mkdir -m 0700 -- "$work/be-keydir"
+    cp -- "$work/be-key" "$work/be-keydir/key"
+    ln -s "$work/be-keydir" "$be_home/keydirlink"
+    be_prof "$be_a" ra-selftest-stub "$be_home/keydirlink/key"
+}
+be_m_keywritable() {
+    mkdir -m 0700 -- "$be_home/kdir"
+    cp -- "$work/be-key" "$be_home/kdir/key"
+    chmod 0600 "$be_home/kdir/key"
+    chmod 0770 "$be_home/kdir"
+    be_prof "$be_a" ra-selftest-stub "$be_home/kdir/key"
+}
+be_bad "key that is a symbolic link" be_m_keylink
+be_bad "key whose path has a symbolic link component" be_m_keydirlink
+be_bad "key in a group-writable directory" be_m_keywritable
+rm -rf --one-file-system -- "$work/be-keydir"
+be_setup
+mkdir -m 0700 -- "$be_home/kdir"
+cp -- "$work/be-key" "$be_home/kdir/key"
+chmod 0600 "$be_home/kdir/key"
+printf 'host %s\nuser ra-selftest-stub\nkey ~/kdir/key\n' "$be_a" >"$be_conf/backend-a"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq "$be_a run" "$be_fake/calls"; then
+    ok "backends: a key in a private directory, written as ~/..., is accepted"
+else
+    bad "backends: a key in a private directory, written as ~/..., is accepted" "exit $rc, calls $(be_calls)"
+fi
+
+# BR-11-01: production takes the account home from the account database. A hostile HOME with its
+# own backend list must change neither the backend list nor the control-file paths. A mutant
+# that keeps the caller's HOME must be caught (negative control).
+real_home="$(getent passwd "$(id -u)" | cut -d: -f6)"
+evil_home="$work/evil-home"
+home_probe() { # SCRIPT: print the combined output of --check-deny under the hostile HOME
+    mkdir -p -- "$evil_home/.config/ra-remote/backends" "$evil_home/.local/share/reach-around-dev"
+    chmod 0700 -- "$evil_home/.config/ra-remote/backends" "$evil_home/.local/share/reach-around-dev"
+    printf 'BAD NAME\n' >"$evil_home/.config/ra-remote/backends/order"
+    chmod 0600 "$evil_home/.config/ra-remote/backends/order"
+    env -u RA_REMOTE_DENY -u RA_REMOTE_ALLOW HOME="$evil_home" RA_RUNNER_HOST=ra-selftest-unresolvable.invalid \
+        RA_RUNNER_USER=ra-selftest-stub RA_RUNNER_KEY="$work/be-key" "$1" --check-deny 2>&1
+}
+home_clean() { ! grep -Fq "$evil_home" <<<"$1" && ! grep -Fq 'backend order line' <<<"$1"; }
+sed 's|^HOME="$(trusted_home)" \|\| builtin exit 2$|:|' "$ra_orig" >"$work/home-mutant"
+chmod 0700 "$work/home-mutant"
+home_out="$(home_probe "$ra_orig")"
+home_mut="$(home_probe "$work/home-mutant")"
+if [ "$(grep -cFx 'HOME="$(trusted_home)" || builtin exit 2' "$ra_orig")" -eq 1 ] &&
+    home_clean "$home_out" && ! home_clean "$home_mut" && { grep -Fq "$real_home/.config/ra-remote" <<<"$home_out" || grep -Fq '/etc/ra-remote' <<<"$home_out"; }; then
+    ok "home: a hostile HOME changes neither the backend list nor the control files (a mutant is caught)"
+else
+    bad "home: a hostile HOME changes neither the backend list nor the control files" "production output: ${home_out:0:160}"
+fi
+rm -rf --one-file-system -- "$evil_home"
+
+rm -rf --one-file-system -- "$be_home"
 
 # 8. cleanup: every job directory this run made is gone on the runner
 if [ "$only" = all ]; then
