@@ -60,7 +60,7 @@ ra_seam="$work/ra-remote-seam"
     sed -n '1p' "$ra_src"
     printf '%s\n' 'RA_SEAM_DENY="${RA_REMOTE_DENY:-}"; RA_SEAM_ALLOW="${RA_REMOTE_ALLOW:-}"; RA_SEAM_CHECK="${RA_REMOTE_PRIVATE_CHECK:-}"; RA_SEAM_DEV="${RA_DEV_ROOT:-}"; RA_SEAM_GITSYS="${RA_TEST_GIT_SYSTEM:-}"; RA_SEAM_CAP="${RA_REMOTE_CAP:-}"'
     sed -e '1d' \
-        -e 's|^for dr_path in "$HOME/.local/share/reach-around-dev" "$HOME/.local/share/safo-dev/agents" "$HOME/.local/share/chatty-kathy-dev" "$HOME/.local/share/homelab-identity-dev"; do|for dr_path in "${RA_SEAM_DEV:-$HOME/.local/share/reach-around-dev}" "$HOME/.local/share/safo-dev/agents" "$HOME/.local/share/chatty-kathy-dev" "$HOME/.local/share/homelab-identity-dev"; do|' \
+        -e 's|^for dr_path in "$HOME/.local/share/reach-around-dev" "$HOME/.local/share/safo-dev/agents" "$HOME/.local/share/chatty-kathy-dev" "$HOME/.local/share/homelab-identity-dev" "$HOME/.local/share/fafo-dev"; do|for dr_path in "${RA_SEAM_DEV:-$HOME/.local/share/reach-around-dev}" "$HOME/.local/share/safo-dev/agents" "$HOME/.local/share/chatty-kathy-dev" "$HOME/.local/share/homelab-identity-dev" "$HOME/.local/share/fafo-dev"; do|' \
         -e 's|^DENY_FILE="$(select_control_file deny "$RA_USER_CONF_DIR/deny")"|DENY_FILE="${RA_SEAM_DENY:-$(select_control_file deny "$RA_USER_CONF_DIR/deny")}"|' \
         -e 's|^ALLOW_FILE="$(select_control_file allow "$RA_USER_CONF_DIR/allow-private")"|ALLOW_FILE="${RA_SEAM_ALLOW:-$(select_control_file allow "$RA_USER_CONF_DIR/allow-private")}"|' \
         -e 's|^PRIVATE_CHECK=strict$|PRIVATE_CHECK="${RA_SEAM_CHECK:-strict}"|' \
@@ -1416,13 +1416,15 @@ fi
 rm -f -- "$a4_user/allow-private"
 
 # Dev roots are fixed: ~/.local/share/reach-around-dev, ~/.local/share/safo-dev/agents,
-# ~/.local/share/chatty-kathy-dev and ~/.local/share/homelab-identity-dev. A worktree must lie
+# ~/.local/share/chatty-kathy-dev, ~/.local/share/homelab-identity-dev and ~/.local/share/fafo-dev. A worktree must lie
 # strictly below one of them; RA_DEV_ROOT is ignored. Run with the fake HOME.
 a4_agents="$a4_home/.local/share/safo-dev/agents"
 a4_ck="$a4_home/.local/share/chatty-kathy-dev"
 a4_hi="$a4_home/.local/share/homelab-identity-dev"
+a4_fa="$a4_home/.local/share/fafo-dev"
+a4_fa_evil="$a4_home/.local/share/fafo-dev-evil"
 a4_other="$a4_home/.local/share/other-dev"
-mkdir -p -- "$a4_agents" "$a4_home/elsewhere" "$a4_ck" "$a4_hi" "$a4_other"
+mkdir -p -- "$a4_agents" "$a4_home/elsewhere" "$a4_ck" "$a4_hi" "$a4_fa" "$a4_fa_evil" "$a4_other"
 a4_mkwt() {
     mkdir -p -- "$1"
     git -C "$1" init -q
@@ -1437,7 +1439,10 @@ a4_mkwt "$a4_home/elsewhere/wt-out"
 a4_mkwt "$a4_ck/wt-ck"
 a4_mkwt "$a4_hi/wt-hi"
 a4_mkwt "$a4_other/wt-other"
+a4_mkwt "$a4_fa/wt-fa"
+a4_mkwt "$a4_fa_evil/wt-evil"
 ln -s -- "$a4_home/elsewhere" "$a4_agents/escape"
+ln -s -- "$a4_home/elsewhere" "$a4_fa/escape"
 a4_plan() { a4_prod "$ra_prod" --plan "$1" -- true >/dev/null 2>"$work/e-root"; }
 a4_plan "$a4_agents/wt-agents"
 rc=$?
@@ -1451,6 +1456,9 @@ if [ "$rc" -eq 0 ]; then ok "dev roots: a worktree under ~/.local/share/chatty-k
 a4_plan "$a4_hi/wt-hi"
 rc=$?
 if [ "$rc" -eq 0 ]; then ok "dev roots: a worktree under ~/.local/share/homelab-identity-dev passes"; else bad "dev roots: a worktree under ~/.local/share/homelab-identity-dev passes" "exit $rc: $(head -n 1 "$work/e-root")"; fi
+a4_plan "$a4_fa/wt-fa"
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "dev roots: a worktree under ~/.local/share/fafo-dev passes"; else bad "dev roots: a worktree under ~/.local/share/fafo-dev passes" "exit $rc: $(head -n 1 "$work/e-root")"; fi
 for case_name in "outside both roots:$a4_home/elsewhere/wt-out" \
     "a root not in the fixed list:$a4_other/wt-other" \
     "a .. path that leaves both roots:$a4_agents/../../../../elsewhere/wt-out" \
@@ -1458,6 +1466,9 @@ for case_name in "outside both roots:$a4_home/elsewhere/wt-out" \
     "the agents root itself:$a4_agents" \
     "the chatty-kathy root itself:$a4_ck" \
     "the homelab-identity root itself:$a4_hi" \
+    "the fafo root itself:$a4_fa" \
+    "a sibling prefix folder of the fafo root:$a4_fa_evil/wt-evil" \
+    "a symlink that escapes the fafo root:$a4_fa/escape/wt-out" \
     "the reach-around root itself:$a4_dev"; do
     label="${case_name%%:*}"
     target="${case_name#*:}"
@@ -1475,6 +1486,156 @@ if [ "$rc" -eq 2 ] && grep -Fq 'dev folder' "$work/e-env"; then
     ok "dev roots: RA_DEV_ROOT is ignored (a worktree outside the fixed roots is still refused)"
 else
     bad "dev roots: RA_DEV_ROOT is ignored (a worktree outside the fixed roots is still refused)" "exit $rc, wanted 2"
+fi
+
+# A root whose own name is a symlink to a wider folder is refused outright, never followed.
+a4_mkwt "$a4_home/unrelated/wt-un"
+a4_symtest() {
+    # $1 root path, $2 link target, $3 label
+    mv -- "$1" "$1.real"
+    ln -s -- "$2" "$1"
+    a4_plan "$a4_home/unrelated/wt-un"
+    rc=$?
+    if [ "$rc" -eq 2 ] && grep -Fq 'symbolic link' "$work/e-root"; then
+        ok "dev roots: $3 as a symlink to a wider folder is refused"
+    else
+        bad "dev roots: $3 as a symlink to a wider folder is refused" "exit $rc, wanted 2 with 'symbolic link'"
+    fi
+    rm -- "$1"
+    mv -- "$1.real" "$1"
+}
+a4_symtest "$a4_fa" "$a4_home" "the fafo root (to HOME)"
+a4_symtest "$a4_ck" "$work" "the chatty-kathy root (to a scratch folder)"
+a4_symtest "$a4_agents" "$a4_home" "the agents root (to HOME)"
+a4_plan "$a4_fa/wt-fa"
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "dev roots: real directories still pass after the symlink cases"; else bad "dev roots: real directories still pass after the symlink cases" "exit $rc: $(head -n 1 "$work/e-root")"; fi
+
+# Cross-user swap guard: a folder above a root that others can write to is refused, naming it.
+# 0755 chain passes (every case above); world-writable parent and world-writable root refuse.
+for case_name in "a world-writable folder above a root:$a4_home/.local/share" \
+    "a world-writable root:$a4_fa"; do
+    label="${case_name%%:*}"
+    target="${case_name#*:}"
+    chmod 0777 "$target"
+    a4_plan "$a4_fa/wt-fa"
+    rc=$?
+    chmod 0755 "$target"
+    if [ "$rc" -eq 2 ] && grep -Fq "dev folder directory is group or world writable: $target" "$work/e-root"; then
+        ok "dev roots: $label is refused, naming the folder"
+    else
+        bad "dev roots: $label is refused, naming the folder" "exit $rc: $(head -n 1 "$work/e-root")"
+    fi
+done
+chmod 0700 "$a4_home"
+a4_plan "$a4_fa/wt-fa"
+rc=$?
+chmod 0755 "$a4_home"
+if [ "$rc" -eq 0 ]; then ok "dev roots: a 0700 account home with a 0755 chain passes"; else bad "dev roots: a 0700 account home with a 0755 chain passes" "exit $rc: $(head -n 1 "$work/e-root")"; fi
+a4_plan "$a4_fa/wt-fa"
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "dev roots: a 0755 chain passes"; else bad "dev roots: a 0755 chain passes" "exit $rc: $(head -n 1 "$work/e-root")"; fi
+
+# check_dir_safe group rule, run from the production text in a scratch harness with fixture tools
+# (the only seam: the function text has /usr/bin/getent, getfacl and ls swapped for fixtures).
+cd_fx="$work/cd-fx"
+mkdir -p -- "$cd_fx/d"
+cd_me="$(id -un)"
+cd_gid="$(id -g)"
+cat >"$cd_fx/getent" <<'GETENT'
+#!/bin/bash
+[ "${FX_FAIL:-}" = "$1" ] && exit 2
+cat -- "$FX_DIR/$1"
+GETENT
+printf '#!/bin/bash\nprintf "%%s" "$FX_ACL"\n' >"$cd_fx/getfacl"
+printf '#!/bin/bash\nprintf "%%s\\n" "$FX_LS"\n' >"$cd_fx/ls"
+chmod 0700 "$cd_fx/getent" "$cd_fx/getfacl" "$cd_fx/ls"
+cd_harness() { # $1 = how to treat the getfacl test
+    {
+        printf 'die() { echo "$1" >&2; exit 2; }\n'
+        sed -n '/^check_dir_safe()/,/^}/p;/^private_group()/,/^}/p' "$ra_src" |
+            sed -e "s|/usr/bin/getent|$cd_fx/getent|g" -e "s|/usr/bin/getfacl|$cd_fx/getfacl$1|g" -e "s|/usr/bin/ls|$cd_fx/ls|g"
+        printf 'HOME=/nonexistent-home; check_dir_safe "$1" fx $2\n'
+    } >"$cd_fx/harness.sh"
+}
+cd_harness ""
+# cd_run MODE [passwd-extra] [group-line] [acl] [ls-line] [getfacl-suffix]: defaults describe a clean private group.
+cd_run() {
+    local mode="$1" pwx="${2-}" grp="${3-$cd_me:x:$cd_gid:}" acl="${4-}" lsl="${5-drwxrwxr-x 2 x x 4096 Jan 1 00:00 d}" gfx="${6-}"
+    mkdir -p -- "$cd_fx/db"
+    printf '%s:x:%s:%s::/home/x:/bin/sh\n%s' "$cd_me" "$EUID" "$cd_gid" "$pwx" >"$cd_fx/db/passwd"
+    printf '%s\n' "$grp" >"$cd_fx/db/group"
+    chmod "$mode" "$cd_fx/d"
+    cd_harness "$gfx"
+    FX_DIR="$cd_fx/db" FX_ACL="$acl" FX_LS="$lsl" FX_FAIL="${FX_FAIL-}" bash "$cd_fx/harness.sh" "$cd_fx/d" "${CD_STICKY-}" >/dev/null 2>"$work/cd-err"
+}
+cd_expect() { # want-rc label
+    local rc=$?
+    if [ "$rc" -eq "$1" ]; then ok "check_dir_safe: $2"; else bad "check_dir_safe: $2" "exit $rc, wanted $1: $(head -n 1 "$work/cd-err")"; fi
+}
+cd_run 0775
+cd_expect 0 "group-writable with the private group passes"
+cd_run 0775 "" "$cd_me:x:$cd_gid:$cd_me"
+cd_expect 0 "group-writable with the private group listing only the account passes"
+cd_run 0775 "" "$cd_me:x:$cd_gid:$cd_me,other"
+cd_expect 2 "group-writable with a group that has another member is refused"
+cd_run 0775 "" "$cd_me:x:$((cd_gid + 1)):"
+cd_expect 2 "group-writable when no group entry has the directory gid is refused"
+cd_run 0775 "" "shared:x:$cd_gid:"
+cd_expect 2 "group-writable when the group name differs from the account is refused"
+cd_run 0777
+cd_expect 2 "world-writable is refused even with the private group"
+cd_run 0755 "" "shared:x:$cd_gid:a,b"
+cd_expect 0 "a 0755 directory passes whatever the group"
+cd_run 1777 "" "shared:x:$cd_gid:a,b"
+cd_expect 2 "a sticky world-writable directory is refused for a dev folder"
+cd_run 1770 "" "shared:x:$cd_gid:a,b"
+cd_expect 2 "a sticky 1770 directory with a shared group is refused for a dev folder"
+cd_run 1775
+cd_expect 0 "a sticky 1775 directory with the private group and no ACL passes"
+cd_run 0700
+cd_expect 0 "a 0700 directory passes"
+CD_STICKY=sticky-ok cd_run 1777 "" "shared:x:$cd_gid:a,b"
+cd_expect 0 "a sticky world-writable directory passes where sticky-ok is passed (backend callers)"
+CD_STICKY=sticky-ok cd_run 0777
+cd_expect 2 "a world-writable directory without the sticky bit is refused even with sticky-ok"
+# 1. another account whose primary group is this group (not shown in the member list)
+cd_run 0775 "other:x:4242:$cd_gid::/home/o:/bin/sh
+"
+cd_expect 2 "another account with this primary group is refused"
+cd_run 0775 "garbage line
+"
+cd_expect 2 "a malformed passwd line (truncated output) is refused"
+FX_FAIL=passwd cd_run 0775
+cd_expect 2 "a failed passwd enumeration is refused"
+FX_FAIL=group cd_run 0775
+cd_expect 2 "a failed group enumeration is refused"
+cd_run 0775 "" ""
+cd_expect 2 "an empty group enumeration is refused"
+# 3. duplicate gid or name entries
+cd_run 0775 "" "$cd_me:x:$cd_gid:
+dup:x:$cd_gid:"
+cd_expect 2 "two group entries with the directory gid are refused"
+cd_run 0775 "" "$cd_me:x:$cd_gid:
+$cd_me:x:$((cd_gid + 7)):"
+cd_expect 2 "the account name mapping to a second gid is refused"
+# 2. extended ACL: the group bit may be the mask
+cd_run 0775 "" "$cd_me:x:$cd_gid:" "user:other:rwx
+"
+cd_expect 2 "a directory with an extended ACL entry is refused"
+cd_run 0775 "" "$cd_me:x:$cd_gid:" "" "drwxrwxr-x+ 2 x x 4096 Jan 1 00:00 d" "-missing"
+cd_expect 2 "without getfacl, a trailing + in ls -ld is refused"
+cd_run 0775 "" "$cd_me:x:$cd_gid:" "" "drwxrwxr-x 2 x x 4096 Jan 1 00:00 d" "-missing"
+cd_expect 0 "without getfacl, a plain ls -ld passes"
+cd_run 0775 "" "$cd_me:x:$cd_gid:" "" "" "-missing"
+cd_expect 2 "without getfacl, an ls that cannot decide is refused"
+
+a4_prod RA_FAFO_DEV_ROOT="$a4_home/elsewhere" RA_DEV_ROOT="$a4_home/elsewhere" "$ra_prod" --plan "$a4_home/elsewhere/wt-out" -- true >/dev/null 2>"$work/e-env2"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'dev folder' "$work/e-env2"; then
+    ok "dev roots: an environment variable named like a root override changes nothing"
+else
+    bad "dev roots: an environment variable named like a root override changes nothing" "exit $rc, wanted 2"
 fi
 
 # Index-driven staging. The exclude names apply to listed paths too; an index entry whose parent
@@ -1910,7 +2071,7 @@ drc=$?
 chmod 0700 "$race_src"
 race_seam_sed=(
     -e '1d'
-    -e 's|^for dr_path in "$HOME/.local/share/reach-around-dev" "$HOME/.local/share/safo-dev/agents" "$HOME/.local/share/chatty-kathy-dev" "$HOME/.local/share/homelab-identity-dev"; do|for dr_path in "${RA_SEAM_DEV:-$HOME/.local/share/reach-around-dev}" "$HOME/.local/share/safo-dev/agents" "$HOME/.local/share/chatty-kathy-dev" "$HOME/.local/share/homelab-identity-dev"; do|'
+    -e 's|^for dr_path in "$HOME/.local/share/reach-around-dev" "$HOME/.local/share/safo-dev/agents" "$HOME/.local/share/chatty-kathy-dev" "$HOME/.local/share/homelab-identity-dev" "$HOME/.local/share/fafo-dev"; do|for dr_path in "${RA_SEAM_DEV:-$HOME/.local/share/reach-around-dev}" "$HOME/.local/share/safo-dev/agents" "$HOME/.local/share/chatty-kathy-dev" "$HOME/.local/share/homelab-identity-dev" "$HOME/.local/share/fafo-dev"; do|'
     -e 's|^DENY_FILE="$(select_control_file deny "$RA_USER_CONF_DIR/deny")"|DENY_FILE="${RA_SEAM_DENY:-$(select_control_file deny "$RA_USER_CONF_DIR/deny")}"|'
     -e 's|^ALLOW_FILE="$(select_control_file allow "$RA_USER_CONF_DIR/allow-private")"|ALLOW_FILE="${RA_SEAM_ALLOW:-$(select_control_file allow "$RA_USER_CONF_DIR/allow-private")}"|'
     -e 's|^PRIVATE_CHECK=strict$|PRIVATE_CHECK="${RA_SEAM_CHECK:-strict}"|'
@@ -2706,20 +2867,20 @@ else
 fi
 
 # BR-11-06: the account home and the directories above the backend files are ancestors too: a
-# group-writable home (or .config) is refused, a private one is accepted.
-be_m_widehome() { chmod 0770 "$be_home"; }
-be_m_wideconfig() { chmod 0770 "$be_home/.config"; }
-be_bad "group-writable home directory" be_m_widehome
-be_bad "group-writable .config directory above the backend files" be_m_wideconfig
+# world-writable home (or .config) is refused, a private one is accepted.
+be_m_widehome() { chmod 0777 "$be_home"; }
+be_m_wideconfig() { chmod 0777 "$be_home/.config"; }
+be_bad "world-writable home directory" be_m_widehome
+be_bad "world-writable .config directory above the backend files" be_m_wideconfig
 be_m_widehome_key() {
     mkdir "$be_home/kdir"
     chmod 0700 "$be_home/kdir"
     cp -- "$work/be-key" "$be_home/kdir/key"
     chmod 0600 "$be_home/kdir/key"
     be_prof "$be_a" ra-selftest-stub "$be_home/kdir/key"
-    chmod 0770 "$be_home"
+    chmod 0777 "$be_home"
 }
-be_bad "key under a group-writable home directory" be_m_widehome_key
+be_bad "key under a world-writable home directory" be_m_widehome_key
 # A 255 in the middle of the upload may have left state: with no confirmed cleanup it stops.
 be_setup
 echo 255 >"$be_fake/$be_a.put"
@@ -2750,12 +2911,12 @@ be_m_keywritable() {
     mkdir -m 0700 -- "$be_home/kdir"
     cp -- "$work/be-key" "$be_home/kdir/key"
     chmod 0600 "$be_home/kdir/key"
-    chmod 0770 "$be_home/kdir"
+    chmod 0777 "$be_home/kdir"
     be_prof "$be_a" ra-selftest-stub "$be_home/kdir/key"
 }
 be_bad "key that is a symbolic link" be_m_keylink
 be_bad "key whose path has a symbolic link component" be_m_keydirlink
-be_bad "key in a group-writable directory" be_m_keywritable
+be_bad "key in a world-writable directory" be_m_keywritable
 rm -rf --one-file-system -- "$work/be-keydir"
 be_setup
 mkdir -m 0700 -- "$be_home/kdir"

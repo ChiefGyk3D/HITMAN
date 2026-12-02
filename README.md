@@ -100,13 +100,36 @@ ancestor checks above remove every other writer.
 
 ## Worktrees and dev folders
 
-The client sends only worktrees that lie strictly below one of two fixed dev
-folders, after symlinks and `..` are resolved:
+The client sends only worktrees that lie strictly below one of the fixed dev
+folders, after symlinks and `..` are resolved. Each folder must also be where its
+name says: after resolution its path must equal its lexical path (with the account
+home resolved), so no folder may be a symbolic link or lie below one:
 
 - `~/.local/share/reach-around-dev`
 - `~/.local/share/safo-dev/agents`
+- `~/.local/share/chatty-kathy-dev`
+- `~/.local/share/homelab-identity-dev`
+- `~/.local/share/fafo-dev`
 
-A folder that does not exist is skipped. The client refuses to run if neither exists.
+Each existing folder, and every folder above it up to and including the account home, must
+be owned by you (or by root outside the home) and must not be world-writable. The sticky bit
+gives no exemption here: a sticky folder (for example mode 1777 or 1770) is checked like any
+other, because a sticky folder still lets another user add an entry of their own and swap it
+for a symlink later. (Only the backend key and control-file checks described above accept
+sticky folders, as before.) A group-writable folder is accepted only when you own it and
+its group is your own user-private group. That means: the group is your primary group and is
+named like your account; exactly one group entry has that gid and exactly one has that name;
+no other account has it as its primary group (the group's member list does not show those, so
+every passwd entry is checked); its member list holds at most you; and the folder has no
+extended ACL (the group bit can be the ACL mask), checked with `getfacl` or, if that is
+missing, a trailing `+` in `ls -ld`. All lookups use `getent` and fixed tools, never the
+environment. If a lookup fails, is empty or looks truncated, or the ACL cannot be decided, the
+folder is refused. Any other group-writable folder is refused. A refusal names the folder. This
+stops another local user from swapping a checked folder for a symlink. A race by the same
+user (swapping a path between the check and its use) is accepted under the existing
+threat model, and no descriptor or inode binding is done.
+
+A folder that does not exist is skipped. A folder that is a symbolic link, or lies below one, is refused with an error (the client stops; it does not skip, so tampering is not hidden). The client refuses to run if none of them exists.
 There is no `RA_DEV_ROOT` override.
 
 ## Design notes

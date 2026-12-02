@@ -83,7 +83,8 @@
 # or ~/.config/ra-remote/allow-private), and it prints a warning when it does.
 # The dev folders are fixed: ~/.local/share/reach-around-dev and ~/.local/share/safo-dev/agents,
 # and ~/.local/share/chatty-kathy-dev (added 2026-11-26 on the owner's instruction, issue #154) and
-# ~/.local/share/homelab-identity-dev (added 2026-11-26 on the owner's instruction, issue #158).
+# ~/.local/share/homelab-identity-dev (added 2026-11-26 on the owner's instruction, issue #158) and
+# ~/.local/share/fafo-dev (added 2026-12-01, issue #13).
 # A worktree must lie strictly below one of them, after symlinks and .. are resolved.
 #
 # Privacy gate (required): a deny file, made from ra-remote-deny.template. Worktrees under
@@ -248,20 +249,67 @@ check_runner_fields() {
     esac
 }
 
-# check_dir_safe DIR LABEL: a directory that other users could rename entries in is refused. It
-# must be owned by you (or by root when it lies outside the account home) and must not be group- or
-# world-writable unless it is sticky. The account home itself is checked, not only what is below it.
+# check_dir_safe DIR LABEL [sticky-ok]: a directory that other users could rename entries in is refused. It
+# must be owned by you (or by root when it lies outside the account home) and must not be world-
+# writable. Group-writable is accepted only when the directory is yours and its
+# group is your own user-private group (see private_group); any other group-writable
+# directory is refused. The sticky bit grants no exemption unless the third argument is the word
+# sticky-ok (only the backend key and control-file callers pass it); the dev-root loop never does.
+# The account home itself is checked, not only what is below it.
 check_dir_safe() {
-    local p="$1" label="$2" meta owner mode
-    meta="$(stat -Lc '%u %a' -- "$p" 2>/dev/null || true)"
-    read -r owner mode <<<"$meta"
+    local p="$1" label="$2" sticky_ok="${3:-}" meta owner mode gid
+    meta="$(stat -Lc '%u %a %g' -- "$p" 2>/dev/null || true)"
+    read -r owner mode gid <<<"$meta"
     [[ $mode =~ ^[0-7]+$ ]] || die "$label directory cannot be read: $p"
     if [ "$owner" != "$EUID" ] && { [ "$owner" != 0 ] || [ "$p" = "$HOME" ] || [[ $p == "$HOME"/* ]]; }; then
         die "$label directory is not owned by you or root: $p"
     fi
-    if (((8#$mode & 0022) != 0)) && (((8#$mode & 01000) == 0)); then
-        die "$label directory is group or world writable: $p"
+    if [ "$sticky_ok" != sticky-ok ] || (((8#$mode & 01000) == 0)); then
+        if (((8#$mode & 0002) != 0)); then
+            die "$label directory is group or world writable: $p"
+        fi
+        if (((8#$mode & 0020) != 0)); then
+            { [ "$owner" = "$EUID" ] && private_group "$gid" "$p"; } || die "$label directory is group or world writable: $p"
+        fi
     fi
+}
+
+# private_group GID DIR: true only when GID is the account's primary group, named like the account,
+# and nobody else can reach it: exactly one group entry has this gid and exactly one has this name,
+# no other passwd entry has it as primary group (getent's member list does not show those), the
+# member list holds at most the account, and DIR has no extended ACL (a group-write bit can be the
+# ACL mask). Everything is read with getent and fixed tools, never from the environment; any lookup
+# that fails, is empty or looks truncated or malformed refuses.
+private_group() {
+    local gid="$1" dir="$2" pws grs acct pgid n bad other gname members acl lsl
+    pws="$(/usr/bin/getent passwd)" || return 1
+    grs="$(/usr/bin/getent group)" || return 1
+    [ -n "$pws" ] && [ -n "$grs" ] || return 1
+    # Every line must have all fields; a short or odd line means truncated or garbled output.
+    bad="$(printf '%s\n' "$pws" | /usr/bin/awk -F: 'NF != 7 || $1 == "" || $3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ { print "x"; exit }')" || return 1
+    [ -z "$bad" ] || return 1
+    bad="$(printf '%s\n' "$grs" | /usr/bin/awk -F: 'NF != 4 || $1 == "" || $3 !~ /^[0-9]+$/ { print "x"; exit }')" || return 1
+    [ -z "$bad" ] || return 1
+    acct="$(printf '%s\n' "$pws" | /usr/bin/awk -F: -v u="$EUID" '$3 == u { print $1; n++ } END { exit n == 1 ? 0 : 1 }')" || return 1
+    pgid="$(printf '%s\n' "$pws" | /usr/bin/awk -F: -v u="$EUID" '$3 == u { print $4 }')"
+    [ -n "$acct" ] && [ "$gid" = "$pgid" ] || return 1
+    other="$(printf '%s\n' "$pws" | /usr/bin/awk -F: -v g="$gid" -v u="$EUID" '$4 == g && $3 != u { print "x"; exit }')"
+    [ -z "$other" ] || return 1
+    n="$(printf '%s\n' "$grs" | /usr/bin/awk -F: -v g="$gid" -v a="$acct" '$3 == g || $1 == a { c++; if ($3 != g || $1 != a) d = 1 } END { print (c == 1 && !d) ? "one" : "no" }')"
+    [ "$n" = one ] || return 1
+    gname="$(printf '%s\n' "$grs" | /usr/bin/awk -F: -v g="$gid" '$3 == g { print $1 }')"
+    members="$(printf '%s\n' "$grs" | /usr/bin/awk -F: -v g="$gid" '$3 == g { print $4 }')"
+    [ "$gname" = "$acct" ] || return 1
+    [ -z "$members" ] || [ "$members" = "$acct" ] || return 1
+    if [ -x /usr/bin/getfacl ]; then
+        acl="$(/usr/bin/getfacl -cp --skip-base -- "$dir" 2>/dev/null)" || return 1
+        [ -z "$acl" ] || return 1
+    else
+        lsl="$(/usr/bin/ls -ld -- "$dir" 2>/dev/null)" || return 1
+        [ -n "$lsl" ] || return 1
+        case "${lsl%% *}" in *+) return 1 ;; esac
+    fi
+    return 0
 }
 
 # check_key_path KEY LABEL: the key is named by an absolute path that holds no symbolic link, no
@@ -277,7 +325,7 @@ check_key_path() {
     case "$key" in */./* | */../* | */. | */.. | *//*) die "$label key path must not hold ., .. or empty components" ;; esac
     if [[ $key == "$HOME"/* ]]; then
         p="$HOME"
-        check_dir_safe "$HOME" "$label key"
+        check_dir_safe "$HOME" "$label key" sticky-ok
         rest="${key#"$HOME"/}"
     else
         p=""
@@ -288,7 +336,7 @@ check_key_path() {
         if [[ $rest == */* ]]; then rest="${rest#*/}"; else rest=""; fi
         p="$p/$comp"
         [ ! -L "$p" ] || die "$label key path holds a symbolic link: $p"
-        [ -z "$rest" ] || check_dir_safe "$p" "$label key"
+        [ -z "$rest" ] || check_dir_safe "$p" "$label key" sticky-ok
     done
     open_control_file "$label key" "$key" kfd 1
     meta="$(stat -Lc '%u %a' -- "/proc/self/fd/$kfd" 2>/dev/null || true)"
@@ -316,13 +364,31 @@ fi
 
 # The dev folders are fixed (no environment input). Each that exists is resolved; a worktree
 # must lie strictly below one of them.
+home_real="$(realpath -e -- "$HOME")" || die "the account home cannot be resolved"
 DEV_ROOTS=()
-for dr_path in "$HOME/.local/share/reach-around-dev" "$HOME/.local/share/safo-dev/agents" "$HOME/.local/share/chatty-kathy-dev" "$HOME/.local/share/homelab-identity-dev"; do
+for dr_path in "$HOME/.local/share/reach-around-dev" "$HOME/.local/share/safo-dev/agents" "$HOME/.local/share/chatty-kathy-dev" "$HOME/.local/share/homelab-identity-dev" "$HOME/.local/share/fafo-dev"; do
     if dr_real="$(realpath -e -- "$dr_path" 2>/dev/null)"; then
+        # The root must be where its name says: after symlinks are resolved, the path must equal the
+        # lexical path (with the account home resolved). A root, or a folder above it, that is a
+        # symbolic link is refused, never followed: it could widen the root to HOME or /tmp.
+        case "$dr_path" in
+            "$HOME"/*) dr_expect="$home_real/${dr_path#"$HOME"/}" ;;
+            *) dr_expect="$dr_path" ;;
+        esac
+        [ "$dr_real" = "$dr_expect" ] || die "refused: dev folder $dr_path resolves to $dr_real; a dev folder must not be a symbolic link or lie below one"
+        # No other user may be able to rename entries in the root or in any folder above it up to the
+        # account home (it could swap the validated root for a symlink). Same-user races are accepted.
+        dr_chain="$dr_path"
+        while :; do
+            check_dir_safe "$dr_chain" "dev folder"
+            [ "$dr_chain" != "$HOME" ] || break
+            dr_chain="$(dirname -- "$dr_chain")"
+            case "$dr_chain" in "$HOME" | "$HOME"/*) ;; *) break ;; esac
+        done
         DEV_ROOTS+=("$dr_real")
     fi
 done
-[ "${#DEV_ROOTS[@]}" -gt 0 ] || die "no dev folder exists (expected ~/.local/share/reach-around-dev, ~/.local/share/safo-dev/agents, ~/.local/share/chatty-kathy-dev or ~/.local/share/homelab-identity-dev)"
+[ "${#DEV_ROOTS[@]}" -gt 0 ] || die "no dev folder exists (expected ~/.local/share/reach-around-dev, ~/.local/share/safo-dev/agents, ~/.local/share/chatty-kathy-dev, ~/.local/share/homelab-identity-dev or ~/.local/share/fafo-dev)"
 # ---- state chain ---------------------------------------------------------
 # The state directory and every ancestor are checked by lstat, by name, before anything is written
 # under them: no ancestor may be a symbolic link or be group- or world-writable; the state
@@ -732,7 +798,7 @@ load_backends() {
     # The directories above the backend files are ancestors too: the home, .config, ra-remote and
     # the backend directory itself must be owned by you and not writable by group or others.
     for chain_dir in "$HOME" "$HOME/.config" "$HOME/.config/ra-remote" "$BACKEND_DIR"; do
-        check_dir_safe "$chain_dir" backend
+        check_dir_safe "$chain_dir" backend sticky-ok
     done
     open_control_file backend-order "$BACKEND_ORDER" be_fd 1
     backend_file_ok "$be_fd" "$BACKEND_ORDER"
