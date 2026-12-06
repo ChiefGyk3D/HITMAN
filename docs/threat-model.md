@@ -624,6 +624,11 @@ mitigation, see the fixture go red, restore.
   INFERRED; must be tested with the T5 packet-level matrix (agent, runner, phase-one
   container, helper, proxy; IPv4 and IPv6). Do not assume uid inheritance; if the helper's
   socket is not attributed to `<RUNNER_USER>`, use a namespace or cgroup match (R1 F6).
+  2026-12-06: On a rootless-podman laptop using pasta, a container's outbound
+  TCP over IPv4 connection appeared on the host as a socket owned by the runner's
+  uid (`ss -tne` showed `uid:1000`; the helper process uid was 1000). UDP, IPv6,
+  ICMP, DNS helper traffic, slirp4netns, and the AI server's own podman and passt
+  versions remain unverified. Do not generalize this observation to those cases.
 - Q6. The exact Linux path for managed settings. INFERRED (`/etc/claude-code/`); read the
   managed-settings page in Phase 3.
 

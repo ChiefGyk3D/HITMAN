@@ -1792,6 +1792,15 @@ FAIL=$((FAIL + $(grep -c '^FAIL ' <<<"$LAPTOP_OUT")))
 if ! grep -Eq '^[0-9]+ passed, [0-9]+ failed$' <<<"$LAPTOP_OUT"; then bad "laptop.sh ran to its summary line (exit $laptop_rc)"; fi
 if [ "$laptop_rc" -ne 0 ] && ! grep -q '^FAIL ' <<<"$LAPTOP_OUT"; then bad "laptop.sh exit code $laptop_rc without a FAIL line"; fi
 
+# server.sh is a focused test script, counted like laptop.sh.
+SERVER_OUT="$(RUNNER_DIR="$RUNNER_DIR" bash "$HERE/server.sh" 2>&1)"
+server_rc=$?
+printf '%s\n' "$SERVER_OUT" | grep -v '^[0-9]* passed, [0-9]* failed$'
+PASS=$((PASS + $(grep -c '^PASS ' <<<"$SERVER_OUT")))
+FAIL=$((FAIL + $(grep -c '^FAIL ' <<<"$SERVER_OUT")))
+if ! grep -Eq '^[0-9]+ passed, [0-9]+ failed$' <<<"$SERVER_OUT"; then bad "server.sh ran to its summary line (exit $server_rc)"; fi
+if [ "$server_rc" -ne 0 ] && ! grep -q '^FAIL ' <<<"$SERVER_OUT"; then bad "server.sh exit code $server_rc without a FAIL line"; fi
+
 # ======================= python3.NN image links, smoke check, selftest mount allowlist ========================
 # pylinks.sh is a test script of its own (bash tests/runner/pylinks.sh runs it alone), counted here like uploads.sh.
 PYLINKS_OUT="$(RUNNER_DIR="$RUNNER_DIR" bash "$HERE/pylinks.sh" 2>&1)"
