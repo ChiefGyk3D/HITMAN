@@ -38,13 +38,15 @@ if [ "$1" = -c ] && [ "$2" = %a ]; then echo 755; exit 0; fi
 exec /usr/bin/stat "$@"
 EOF
 chmod +x "$STUB/podman" "$STUB/timeout" "$STUB/stat"
+# $STUB is also the BIN directory of the entrypoint copy (tools called by absolute path): the real tools, linked in
+for tool in realpath dirname ls grep getent id cut env awk; do ln -sf "$(command -v "$tool")" "$STUB/$tool"; done
 : >"$T/podman.log"
 DEFAULTS="$T/defaults/admission.defaults"
 mkdir -p "$T/defaults"
 : >"$DEFAULTS"
 chmod 0644 "$DEFAULTS"
 EP="$T/entrypoint"
-sed "s|/etc/ra-runner/admission.defaults|$DEFAULTS|" "$EP_PROD" >"$EP"
+sed -e "s|/etc/ra-runner/admission.defaults|$DEFAULTS|" -e "s|^BIN=.*\$|BIN=$STUB|" "$EP_PROD" >"$EP"
 chmod +x "$EP"
 export XDG_RUNTIME_DIR="$T/runtime"
 # The harness, and only the harness, lets the entrypoint take its settings from the environment.

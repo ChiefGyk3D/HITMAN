@@ -1820,5 +1820,23 @@ FAIL=$((FAIL + $(grep -c '^FAIL ' <<<"$TOOLS_OUT")))
 if ! grep -Eq '^[0-9]+ passed, [0-9]+ failed$' <<<"$TOOLS_OUT"; then bad "tools.sh ran to its summary line (exit $tools_rc)"; fi
 if [ "$tools_rc" -ne 0 ] && ! grep -q '^FAIL ' <<<"$TOOLS_OUT"; then bad "tools.sh exit code $tools_rc without a FAIL line"; fi
 
+# profiles.sh is a test script of its own (bash tests/runner/profiles.sh runs it alone), counted here like tools.sh.
+PROFILES_OUT="$(RUNNER_DIR="$RUNNER_DIR" bash "$HERE/profiles.sh" 2>&1)"
+profiles_rc=$?
+printf '%s\n' "$PROFILES_OUT" | grep -v '^[0-9]* passed, [0-9]* failed$'
+PASS=$((PASS + $(grep -c '^PASS ' <<<"$PROFILES_OUT")))
+FAIL=$((FAIL + $(grep -c '^FAIL ' <<<"$PROFILES_OUT")))
+if ! grep -Eq '^[0-9]+ passed, [0-9]+ failed$' <<<"$PROFILES_OUT"; then bad "profiles.sh ran to its summary line (exit $profiles_rc)"; fi
+if [ "$profiles_rc" -ne 0 ] && ! grep -q '^FAIL ' <<<"$PROFILES_OUT"; then bad "profiles.sh exit code $profiles_rc without a FAIL line"; fi
+
+# install-profiles.sh is a test script of its own (bash tests/runner/install-profiles.sh runs it alone), counted here like tools.sh.
+INSTALLPROF_OUT="$(RUNNER_DIR="$RUNNER_DIR" bash "$HERE/install-profiles.sh" 2>&1)"
+installprof_rc=$?
+printf '%s\n' "$INSTALLPROF_OUT" | grep -v '^[0-9]* passed, [0-9]* failed$'
+PASS=$((PASS + $(grep -c '^PASS ' <<<"$INSTALLPROF_OUT")))
+FAIL=$((FAIL + $(grep -c '^FAIL ' <<<"$INSTALLPROF_OUT")))
+if ! grep -Eq '^[0-9]+ passed, [0-9]+ failed$' <<<"$INSTALLPROF_OUT"; then bad "install-profiles.sh ran to its summary line (exit $installprof_rc)"; fi
+if [ "$installprof_rc" -ne 0 ] && ! grep -q '^FAIL ' <<<"$INSTALLPROF_OUT"; then bad "install-profiles.sh exit code $installprof_rc without a FAIL line"; fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

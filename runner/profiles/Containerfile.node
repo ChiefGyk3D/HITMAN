@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: Apache-2.0
+# Runner image profile "node" (Node.js LTS, no Python). Built ON THE RUNNER by the unprivileged runner user, rootless, by
+# laptop/11-install-profiles.sh, and tagged localhost/ra-runner-node:<16 hex of the content hash of this file,
+# tools.toml, ra-tools and ra-build-requires>. A job never names an image: ra-runner-entrypoint (run2) reads the
+# tag from the root-owned /etc/ra-runner/profile-images.
+#
+# Pins: every base image is name@sha256:<64 hex>, taken from tools.toml by `ra-tools build-args` and checked
+# below (the build stops on a tag-only reference or on a value that differs from the manifest). The build
+# arguments have no defaults. Dependencies of a job (pip, npm) are NOT baked in: they are installed in phase 1
+# of a run from hash-pinned files (package-lock.json with npm ci --ignore-scripts).
+#
+#   podman build -f profiles/Containerfile.node <build args from `ra-tools build-args tools.toml`> -t <TAG> .
+#   (11-install-profiles.sh passes only the arguments this file declares)
+#
+# Residual, as in Containerfile.runner: apt dependencies beside the pinned packages are resolved at build time.
+
+ARG DEBIAN_IMAGE
+ARG NODE_IMAGE
+
+FROM ${NODE_IMAGE} AS node
+
+FROM ${DEBIAN_IMAGE}
+ARG DEBIAN_IMAGE
+ARG NODE_IMAGE
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+# The manifest and its reader stay in the image (read-only): the record of what was built is inside what was built.
+COPY --chmod=0755 ra-tools /usr/local/bin/ra-tools
+COPY --chmod=0444 tools.toml /usr/share/ra-runner/tools.toml
+
+# Pin gate: stop before anything is downloaded if the manifest is invalid or a pin is missing, malformed or different from it.
+RUN set -eu; \
+    chk_img() { printf '%s' "$2" | grep -Eq '@sha256:[0-9a-f]{64}$' || { echo "unpinned base image (need name@sha256:<64 hex>): $1" >&2; exit 1; }; }; \
+    chk_img DEBIAN_IMAGE "$DEBIAN_IMAGE"; \
+    chk_img NODE_IMAGE "$NODE_IMAGE"; \
+    ra-tools validate /usr/share/ra-runner/tools.toml; \
+    for pair in "DEBIAN_IMAGE=$DEBIAN_IMAGE" "NODE_IMAGE=$NODE_IMAGE"; do \
+      ra-tools build-args /usr/share/ra-runner/tools.toml | grep -Fxq -- "$pair" || { echo "build argument differs from the manifest: ${pair%%=*}" >&2; exit 1; }; \
+    done
+
+# The apt packages of this profile at their exact manifest versions; the build fails if the archive no longer carries one.
+RUN ra-tools install-apt /usr/share/ra-runner/tools.toml ca-certificates git curl tini procps \
+ && ra-tools record /usr/share/ra-runner/tools.toml > /etc/ra-image-versions
+
+# Node from the digest-pinned node image. npm runs only in phase 1 of a run, with `npm ci --ignore-scripts`.
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+ && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+ && node --version >> /etc/ra-image-versions
+
+WORKDIR /job
+# tini reaps zombies from test runners that fork browsers.
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["bash"]

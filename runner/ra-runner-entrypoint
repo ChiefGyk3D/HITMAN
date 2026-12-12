@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash -p
 # SPDX-License-Identifier: Apache-2.0
 #
 # ra-runner-entrypoint: the ONLY thing the runner key may execute. It is the sshd forced command
@@ -13,6 +13,10 @@
 #   run    ID PY CPUS MEM SECS VIS DEPS B64
 #                                    install deps (network, optional) then run the command
 #                                    (no network) in the rootless container
+#   run2   ID PROFILE CPUS MEM SECS DEPS B64
+#                                    the same two phases in a per-profile image. PROFILE is exactly one of
+#                                    py311 py312 py313 node visual, matched by exact string; the image comes
+#                                    from the root-owned /etc/ra-runner/profile-images, never from the caller
 #   get    ID RELPATH...             tar the named result files to stdout
 #   canary ID | canary-rm ID         selftest only: plant or remove two empty marker files named
 #                                    .ra-canary-ID in the runner's home and base directory
@@ -29,7 +33,7 @@
 #
 # Host configuration: /etc/ra-runner.conf (root owned, optional, sourced):
 #   RA_BASE       base directory           (default /srv/ra-runner)
-#   RA_IMAGE      container image          (default localhost/ra-runner:2)
+#   RA_IMAGE      container image of the old `run` verb (default localhost/ra-runner:2)
 #   RA_NET_MODE   network for the DEPS phase only (default pasta, or slirp4netns:allow_host_loopback=false)
 #   RA_ARCHIVE_EXTRACT, RA_MAX_ACTIVE_JOBS, RA_MAX_ACTIVE_BYTES   (see below)
 #   RA_UPLOAD_IDLE_TIMEOUT   seconds with no new upload data before it is cut off (default 120, 1..9999)
@@ -61,6 +65,17 @@
 # Exit codes: the container's own code for run (124 timeout, 125 podman error); 2 refused request;
 # 75 busy or disk low; other values pass through.
 
+# Defense in depth, before anything else: no alias and no shell function that came from the environment (BASH_FUNC_*
+# variables) may stand in for a command. The shebang is `bash -p`, which does not import such functions at all; this
+# loop covers a run as `bash script`. An sshd forced command does not normally carry them; the check is cheap. If a function
+# named like a builtin used here existed, `bash -p` is what protects; the check below refuses when anything is left over.
+builtin unalias -a
+for ra_fn in $(builtin compgen -A function); do builtin unset -f -- "$ra_fn"; done
+builtin unset ra_fn
+if [ -n "$(builtin compgen -A function)" ]; then
+    builtin echo "ra-runner: refused: a shell function from the environment could not be removed" >&2
+    builtin exit 2
+fi
 set -euo pipefail
 umask 077
 
@@ -89,6 +104,37 @@ LOAD_GUARD=0
 TMPFS_MB=1024
 ADMISSION_CONFIG="${RA_ADMISSION_CONFIG:-/etc/ra-runner/admission.conf}"
 ADMISSION_DEFAULTS=/etc/ra-runner/admission.defaults
+# Image of each run2 profile, one `profile=localhost/ra-runner-PROFILE:<16 hex> <64 hex image ID>` line per profile, written by
+# the installer (11-install-profiles.sh) after it built the images; each line also carries the 64 hex image ID. Fixed path, root-owned, never from the
+# environment or the request.
+PROFILE_IMAGES=/etc/ra-runner/profile-images
+# The storage configuration of run2 (root-owned, installed by 11-install-profiles.sh): it keeps the runner's own graph
+# and run roots and lists the ROOT-OWNED image store (additionalimagestores), which holds the profile images. The
+# runner account cannot edit it, so it cannot point run2 at another store.
+PROFILE_STORAGE_CONF=/etc/ra-runner/storage.conf
+# run2 also uses root-owned files instead of anything in the runner's home: the runner can write ~/.config/containers/
+# containers.conf, and podman applies it to every run (mounts, env, volumes, devices, cap_add, sysctls, seccomp profile).
+# CONTAINERS_CONF replaces the user file (measured on podman 5.4.2); the registries file and an EMPTY config home keep the
+# other user files out; every security setting is also an explicit flag below, never a default.
+PROFILE_CONTAINERS_CONF=/etc/ra-runner/containers.conf
+PROFILE_REGISTRIES_CONF=/etc/ra-runner/registries.conf
+PROFILE_XDG_DIR=/etc/ra-runner/xdg-empty
+# The root-owned additional image store. The WHOLE path must be root-owned, closed to group and others and free of
+# symlinks on every run2: a runner-writable parent could rename the store and put a symlink to a writable one in its place.
+PROFILE_STORE=/var/lib/ra-runner/images
+# run2 runs podman only as an ABSOLUTE root-owned binary (first of this list that exists), with --remote=false and an env -i
+# whitelist: a fixed PATH, LANG, the runner's HOME and runtime directory, and the four root-owned configuration variables.
+# Nothing else of the caller's environment reaches podman (CONTAINER_HOST and CONTAINER_CONNECTION would make it a remote
+# client of a socket the runner controls; measured on podman 5.4.2). The helper binaries (conmon, crun, pasta, netavark) are
+# found through helper_binaries_dir of the root-owned containers.conf and the fixed PATH; every one of these directories must
+# be root-owned and closed.
+PROFILE_PATH=/usr/bin:/bin
+# Directory of the external tools the run2 checks use (stat, realpath, dirname, ls, grep, getent, id, cut, env, timeout), by
+# absolute path, so nothing in the caller's PATH can stand in for them.
+BIN=/usr/bin
+PROFILE_PODMAN_LIST="/usr/bin/podman /bin/podman"
+PROFILE_HELPER_DIRS="/usr/libexec/podman /usr/lib/podman /usr/bin"
+PROFILE_RUNTIME_BASE=/run/user
 MIN_FREE_GB=10
 MAX_TAR_BYTES=$((2 * 1024 * 1024 * 1024))
 EXTRACTION_ALLOWANCE_BYTES=$MAX_TAR_BYTES
@@ -110,7 +156,9 @@ TIMEOUT_BIN=/usr/bin/timeout
 GET_TIMEOUT="${RA_GET_TIMEOUT:-600}"
 MAX_GET_BYTES="${RA_MAX_GET_BYTES:-$((200 * 1024 * 1024))}"
 DEPS_TIMEOUT=900
-ARCHIVE_EXTRACT="${RA_ARCHIVE_EXTRACT:-$(dirname -- "$0")/ra-archive-extract}"
+# No external command runs before the request is read: the directory of this script is cut with parameter expansion, not dirname.
+case "$0" in */*) ra_self_dir="${0%/*}" ;; *) ra_self_dir=. ;; esac
+ARCHIVE_EXTRACT="${RA_ARCHIVE_EXTRACT:-$ra_self_dir/ra-archive-extract}"
 
 die() {
     echo "ra-runner: $1" >&2
@@ -123,19 +171,32 @@ busy() {
     exit 75
 }
 
+validate_trusted_dir_chain() { # PATH MESSAGE: a directory whose every component from / is root-owned, closed, not a symlink
+    local path="$1" message="$2" d mode
+    [ -d "$path" ] && [ ! -L "$path" ] || die "$message"
+    [ "$("$BIN/realpath" -e -- "$path")" = "$path" ] || die "$message"
+    d="$path"
+    while :; do
+        [ "$("$BIN/stat" -c %u -- "$d")" -eq 0 ] || die "$message"
+        mode="$("$BIN/stat" -c %a -- "$d")"
+        [ $((8#$mode & 022)) -eq 0 ] || die "$message"
+        [ "$d" != / ] || break
+        d="$("$BIN/dirname" -- "$d")"
+    done
+}
 validate_trusted_file() {
     local path="$1" message="$2" mode directory
     [ -f "$path" ] && [ ! -L "$path" ] || die "$message"
-    [ "$(stat -c %u -- "$path")" -eq 0 ] || die "$message"
-    mode="$(stat -c %a -- "$path")"
+    [ "$("$BIN/stat" -c %u -- "$path")" -eq 0 ] || die "$message"
+    mode="$("$BIN/stat" -c %a -- "$path")"
     [ $((8#$mode & 022)) -eq 0 ] || die "$message"
-    directory="$(realpath -e -- "$(dirname -- "$path")")" || die "$message"
+    directory="$("$BIN/realpath" -e -- "$("$BIN/dirname" -- "$path")")" || die "$message"
     while :; do
-        [ "$(stat -c %u -- "$directory")" -eq 0 ] || die "$message"
-        mode="$(stat -c %a -- "$directory")"
+        [ "$("$BIN/stat" -c %u -- "$directory")" -eq 0 ] || die "$message"
+        mode="$("$BIN/stat" -c %a -- "$directory")"
         [ $((8#$mode & 022)) -eq 0 ] || die "$message"
         [ "$directory" != / ] || break
-        directory="$(dirname -- "$directory")"
+        directory="$("$BIN/dirname" -- "$directory")"
     done
 }
 
@@ -174,7 +235,7 @@ load_admission_config() {
             ;;
         RA_LOAD_GUARD)
             [ "$seen_load" -eq 0 ] &&
-                awk -v n="$value" 'BEGIN { exit !(n >= 0 && n <= 1000) }' || die "refused: invalid admission config"
+                "$BIN/awk" -v n="$value" 'BEGIN { exit !(n >= 0 && n <= 1000) }' || die "refused: invalid admission config"
             LOAD_GUARD="$value"
             seen_load=1
             ;;
@@ -208,6 +269,39 @@ load_admission_config() {
     done <"$ADMISSION_CONFIG"
 }
 
+# resolve_profile NAME: sets PROFILE_PY (interpreter version or empty), PROFILE_VIS (0 or 1), PROFILE_KIND
+# (python, node or full) and PROFILE_IMAGE: the full image ID (64 hex) the installer recorded when it built the image.
+# The job runs that ID, never the tag (a tag is a mutable name in the runner's image store). The name is matched as an exact string against the five profiles;
+# the image is read from the root-owned mapping file, which is checked as a whole (every line, no duplicate,
+# no unknown profile, image name tied to its own profile, a 16 hex content tag). Any doubt refuses.
+resolve_profile() {
+    local name="$1" line key value want hex iid n=0
+    local -A seen=()
+    case "$name" in
+    py311) PROFILE_PY=3.11 PROFILE_VIS=0 PROFILE_KIND=python ;;
+    py312) PROFILE_PY=3.12 PROFILE_VIS=0 PROFILE_KIND=python ;;
+    py313) PROFILE_PY=3.13 PROFILE_VIS=0 PROFILE_KIND=python ;;
+    node) PROFILE_PY="" PROFILE_VIS=0 PROFILE_KIND=node ;;
+    visual) PROFILE_PY=3.13 PROFILE_VIS=1 PROFILE_KIND=full ;;
+    *) die "refused: unknown profile" ;;
+    esac
+    validate_trusted_file "$PROFILE_IMAGES" "refused: profile images are not installed or not trusted"
+    PROFILE_IMAGE=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        [ "$n" -le 5 ] || die "refused: invalid profile image list"
+        [[ $line =~ ^([a-z0-9]+)=(localhost/ra-runner-[a-z0-9]+):([0-9a-f]{16})\ ([0-9a-f]{64})$ ]] || die "refused: invalid profile image list"
+        key="${BASH_REMATCH[1]}" value="${BASH_REMATCH[2]}" hex="${BASH_REMATCH[3]}" iid="${BASH_REMATCH[4]}"
+        case "$key" in py311 | py312 | py313 | node | visual) ;; *) die "refused: invalid profile image list" ;; esac
+        [ -z "${seen[$key]:-}" ] || die "refused: invalid profile image list"
+        seen[$key]=1
+        want="localhost/ra-runner-$key"
+        [ "$value" = "$want" ] || die "refused: invalid profile image list"
+        if [ "$key" = "$name" ]; then PROFILE_IMAGE="$iid"; fi
+    done <"$PROFILE_IMAGES"
+    [ "$n" -eq 5 ] && [ -n "$PROFILE_IMAGE" ] || die "refused: invalid profile image list"
+}
+
 # The only two modes the installer writes (step 04). Anything else would reach --network unchecked.
 [[ $NET_MODE =~ ^(pasta|slirp4netns:allow_host_loopback=false)$ ]] || die "refused: invalid network mode"
 
@@ -215,10 +309,10 @@ load_admission_config
 
 # The installer supplies the systemd user runtime directory. Preserve an explicit value so callers
 # running the entrypoint in an isolated container can provide the equivalent private runtime path.
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$EUID}"
 [ -d "$XDG_RUNTIME_DIR" ] || die "no $XDG_RUNTIME_DIR: enable linger for this user (step 02)" 75
 
-BASE="$(realpath -e -- "$BASE")" || die "base directory missing"
+BASE="$("$BIN/realpath" -e -- "$BASE")" || die "base directory missing"
 [ -d "$BASE/jobs" ] && [ ! -L "$BASE/jobs" ] || die "base directory not initialised"
 
 cmd="${SSH_ORIGINAL_COMMAND:-}"
@@ -603,10 +697,20 @@ put)
     echo "ra-runner: put ok ${argv[1]} (${size} bytes)"
     ;;
 
-run)
-    [ "${#argv[@]}" -eq 9 ] || die "usage: run ID PY CPUS MEM SECS VIS DEPS B64"
-    id="${argv[1]}" py="${argv[2]}" cpus="${argv[3]}" mem="${argv[4]}"
-    secs="${argv[5]}" vis="${argv[6]}" deps="${argv[7]}" b64="${argv[8]}"
+run | run2)
+    if [ "$verb" = run2 ]; then
+        [ "${#argv[@]}" -eq 8 ] || die "usage: run2 ID PROFILE CPUS MEM SECS DEPS B64"
+        id="${argv[1]}" profile="${argv[2]}" cpus="${argv[3]}" mem="${argv[4]}"
+        secs="${argv[5]}" deps="${argv[6]}" b64="${argv[7]}"
+        # The profile and its image are settled before the job is looked at, locked or touched.
+        resolve_profile "$profile"
+        py="$PROFILE_PY" vis="$PROFILE_VIS" run_image="$PROFILE_IMAGE" kind="$PROFILE_KIND"
+    else
+        [ "${#argv[@]}" -eq 9 ] || die "usage: run ID PY CPUS MEM SECS VIS DEPS B64"
+        id="${argv[1]}" py="${argv[2]}" cpus="${argv[3]}" mem="${argv[4]}"
+        secs="${argv[5]}" vis="${argv[6]}" deps="${argv[7]}" b64="${argv[8]}"
+        run_image="$IMAGE" kind=full
+    fi
     job="$(job_path "$id")"
     assert_job_dir "$job"
     # The per-job lock: held (the descriptor stays open) until this run exits, so the sweep, which takes
@@ -615,7 +719,9 @@ run)
     open_job_lock "$id"
     flock -w "$ADMISSION_LOCK_WAIT" "$jobfd" || busy lock
     [ -d "$job/src" ] || die "refused: no source tree"
-    [[ $py =~ ^3\.(11|12|13)$ ]] || die "refused: python must be 3.11, 3.12 or 3.13"
+    if [ "$kind" != node ]; then
+        [[ $py =~ ^3\.(11|12|13)$ ]] || die "refused: python must be 3.11, 3.12 or 3.13"
+    fi
     # Canonical forms only (no leading zero): the value that is checked is the value that is written
     # to the admission record, handed to podman and used in arithmetic, where 08 is an error and 016
     # would be read as octal 14.
@@ -627,6 +733,65 @@ run)
     # Length first, then a class with no counted repetition (see re_chars above).
     { [ "${#b64}" -ge 4 ] && [ "${#b64}" -le 6000 ] && [[ $b64 =~ ^[A-Za-z0-9+/=]+$ ]]; } || die "refused: bad command encoding"
     [ "$(free_gb)" -ge "$MIN_FREE_GB" ] || die "disk low: less than ${MIN_FREE_GB} GB free" 75
+    podman_cmd=(podman)
+    timeout_cmd=(timeout)
+    if [ "$verb" = run2 ]; then
+        # The old verbs run podman exactly as before (inherited PATH and environment, unchanged). run2 does not:
+        unset CONTAINERS_STORAGE_CONF CONTAINERS_CONF CONTAINERS_CONF_OVERRIDE CONTAINERS_REGISTRIES_CONF
+        # The profile image must come from the root-owned read-only store, not from the runner's own store (which
+        # the runner account can modify). ReadOnly is not a field of `podman image inspect` (measured on podman 5.4.2:
+        # "can't evaluate field ReadOnly"); `podman images` prints it. With the root-owned configuration the list holds
+        # one "sha256:<64 hex> <bool>" line per image of every store; podman marks an image of an additional store true.
+        # EXACTLY ONE line must carry the recorded ID and say exactly `true`: no line, two lines (the same ID also in the
+        # runner's own store) or any other value is refused before anything starts.
+        validate_trusted_file "$PROFILE_STORAGE_CONF" "refused: profile storage configuration is not installed or not trusted"
+        validate_trusted_file "$PROFILE_CONTAINERS_CONF" "refused: profile containers.conf is not installed or not trusted"
+        validate_trusted_file "$PROFILE_REGISTRIES_CONF" "refused: profile registries.conf is not installed or not trusted"
+        validate_trusted_dir_chain "$PROFILE_XDG_DIR" "refused: profile config home is not trusted"
+        [ -z "$("$BIN/ls" -A -- "$PROFILE_XDG_DIR")" ] || die "refused: profile config home is not empty"
+        validate_trusted_dir_chain "$PROFILE_STORE" "refused: profile image store path is not trusted"
+        "$BIN/grep" -Fxq -- "additionalimagestores = [\"$PROFILE_STORE\"]" "$PROFILE_STORAGE_CONF" || die "refused: storage configuration does not name the checked image store"
+        # podman: an absolute, root-owned binary; every directory above it, on the fixed PATH and the helper directories root-owned
+        podman_bin=""
+        for podman_candidate in $PROFILE_PODMAN_LIST; do
+            [ -e "$podman_candidate" ] || continue
+            validate_trusted_dir_chain "$("$BIN/realpath" -e -- "$("$BIN/dirname" -- "$podman_candidate")")" "refused: podman directory is not trusted"
+            podman_real="$("$BIN/realpath" -e -- "$podman_candidate")" || die "refused: podman path does not resolve"
+            validate_trusted_file "$podman_real" "refused: podman binary is not root-owned and closed"
+            [ -x "$podman_real" ] || die "refused: podman binary is not executable"
+            podman_bin="$podman_candidate"
+            break
+        done
+        [ -n "$podman_bin" ] || die "refused: no trusted podman binary"
+        IFS=: read -r -a podman_path_dirs <<<"$PROFILE_PATH"
+        for podman_dir in "${podman_path_dirs[@]}" $PROFILE_HELPER_DIRS; do
+            [ -d "$podman_dir" ] || continue
+            validate_trusted_dir_chain "$("$BIN/realpath" -e -- "$podman_dir")" "refused: a podman PATH or helper directory is not trusted"
+        done
+        podman_uid="$("$BIN/id" -u)"
+        podman_home="$("$BIN/getent" passwd "$podman_uid" | "$BIN/cut" -d: -f6)"
+        [ -n "$podman_home" ] && [ -d "$podman_home" ] || die "refused: the runner's home directory is unknown"
+        podman_runtime="$PROFILE_RUNTIME_BASE/$podman_uid"
+        [ -d "$podman_runtime" ] || die "refused: the runner's runtime directory does not exist"
+        timeout_cmd=("$BIN/timeout")
+        podman_cmd=("$BIN/env" -i "PATH=$PROFILE_PATH" LANG=C "HOME=$podman_home" "XDG_RUNTIME_DIR=$podman_runtime"
+            "CONTAINERS_STORAGE_CONF=$PROFILE_STORAGE_CONF" "CONTAINERS_CONF=$PROFILE_CONTAINERS_CONF"
+            "CONTAINERS_REGISTRIES_CONF=$PROFILE_REGISTRIES_CONF" "XDG_CONFIG_HOME=$PROFILE_XDG_DIR"
+            "$podman_bin" --remote=false)
+        # From here on nothing is looked up through the caller's PATH any more (timeout, rm, mkdir ... too).
+        export PATH="$PROFILE_PATH"
+        # podman must not be a remote client (CONTAINER_HOST and friends are gone, and the flag is explicit; verified again here)
+        [ "$("${podman_cmd[@]}" info --format '{{.Host.ServiceIsRemote}}' 2>/dev/null)" = false ] || die "refused: podman is in remote mode or does not answer"
+        image_list="$("${podman_cmd[@]}" images --all --no-trunc --format '{{.ID}} {{.ReadOnly}}' 2>/dev/null)" || die "refused: cannot list the images of the read-only image store"
+        image_hits=0 image_ro=""
+        while read -r image_listed_id image_listed_ro; do
+            if [ "${image_listed_id#sha256:}" = "$run_image" ]; then
+                image_hits=$((image_hits + 1))
+                image_ro="$image_listed_ro"
+            fi
+        done <<<"$image_list"
+        [ "$image_hits" -eq 1 ] && [ "$image_ro" = true ] || die "refused: profile image is not exactly one read-only image of the read-only image store"
+    fi
 
     mkdir -p -- "$BASE/locks"
     for mountdir in cache host; do
@@ -645,7 +810,7 @@ run)
     command_file="$job/host/command.sh"
     command_created=0
     cleanup_run() {
-        podman rm -f -t 2 "$cname" >/dev/null 2>&1 || true
+        "${podman_cmd[@]}" rm -f -t 2 "$cname" >/dev/null 2>&1 || true
         [ "$command_created" -ne 1 ] || rm -f -- "$command_file"
         rm -f -- "${admission_record:-}" "${admission_tmp:-}"
     }
@@ -682,9 +847,9 @@ run)
         rm -rf --one-file-system -- "$job/deps"
         mkdir -m 0700 -- "$job/deps"
         echo "ra-runner: phase 1 (dependencies, network on, wheels only)" >&2
-        deps_script='set -euo pipefail
-/usr/bin/mkdir -p /scratch/home /scratch/tmp /scratch/manifests
-if [ -f /job/src/requirements-dev.txt ] || [ -f /job/src/pyproject.toml ]; then
+        deps_pre='set -euo pipefail
+/usr/bin/mkdir -p /scratch/home /scratch/tmp /scratch/manifests'
+        deps_py='if [ -f /job/src/requirements-dev.txt ] || [ -f /job/src/pyproject.toml ]; then
   /usr/local/bin/uv venv --no-config --python "$RA_PY" /job/deps/venv
 fi
 if [ -f /job/src/requirements-dev.txt ]; then
@@ -696,8 +861,8 @@ if [ -f /job/src/pyproject.toml ]; then
   if [ -s /scratch/manifests/build-requirements.txt ]; then
     /usr/local/bin/uv pip install --no-config --python /job/deps/venv/bin/python --only-binary :all: -r /scratch/manifests/build-requirements.txt
   fi
-fi
-if [ -f /job/src/package-lock.json ]; then
+fi'
+        deps_npm='if [ -f /job/src/package-lock.json ]; then
   /usr/bin/mkdir -p /job/deps/root
   /usr/bin/cp /job/src/package.json /job/src/package-lock.json /job/deps/root/
   (cd /job/deps/root && /usr/bin/npm ci --ignore-scripts)
@@ -707,12 +872,21 @@ if [ -f /job/src/worker/package-lock.json ]; then
   /usr/bin/cp /job/src/worker/package.json /job/src/worker/package-lock.json /job/deps/worker/
   (cd /job/deps/worker && /usr/bin/npm ci --ignore-scripts)
 fi'
+        # The old verb and the visual profile run both parts in the old order (the old script, byte for byte).
+        # A python profile has no npm in its image, a node profile has no uv.
+        case "$kind" in
+        python) deps_script="$deps_pre"$'\n'"$deps_py" ;;
+        node) deps_script="$deps_pre"$'\n'"$deps_npm" ;;
+        *) deps_script="$deps_pre"$'\n'"$deps_py"$'\n'"$deps_npm" ;;
+        esac
+        py_env=()
+        if [ "$kind" != node ]; then py_env=(-e "RA_PY=/usr/local/bin/python$py"); fi
         set +e
-        timeout --kill-after=30 "$DEPS_TIMEOUT" podman "${base_args[@]}" "${phase1_args[@]}" \
+        "${timeout_cmd[@]}" --kill-after=30 "$DEPS_TIMEOUT" "${podman_cmd[@]}" "${base_args[@]}" "${phase1_args[@]}" \
             --network "$NET_MODE" \
-            "${phase1_env[@]}" -e "RA_PY=/usr/local/bin/python$py" -e UV_CACHE_DIR=/cache/uv -e npm_config_cache=/cache/npm \
+            "${phase1_env[@]}" "${py_env[@]}" -e UV_CACHE_DIR=/cache/uv -e npm_config_cache=/cache/npm \
             -e npm_config_ignore_scripts=true \
-            "$IMAGE" /bin/bash -c "$deps_script"
+            "$run_image" /bin/bash -c "$deps_script"
         rc=$?
         set -e
         echo "ra-runner: phase 1 exit=$rc" >&2
@@ -731,14 +905,20 @@ if [ -f pyproject.toml ] && [ -x /job/deps/venv/bin/python ]; then
   /usr/local/bin/uv pip install --no-config --python /job/deps/venv/bin/python --no-build-isolation --no-deps --no-index -e .
 fi
 exec bash /run/ra-command'
+    if [ "$kind" = node ]; then
+        phase2_setup='set -euo pipefail
+mkdir -p /scratch/home /scratch/tmp
+cd /job/src
+exec bash /run/ra-command'
+    fi
     set +e
-    timeout --kill-after=30 "$secs" podman "${base_args[@]}" "${phase2_args[@]}" \
+    "${timeout_cmd[@]}" --kill-after=30 "$secs" "${podman_cmd[@]}" "${base_args[@]}" "${phase2_args[@]}" \
         --network none \
         "${phase2_env[@]}" "${vis_env[@]}" \
         -e GATE_VENV=/job/deps/venv \
         -e "PYTEST_ADDOPTS=--basetemp=/scratch/pytest -p no:cacheprovider" \
         -e "PYTEST_XDIST_AUTO_NUM_WORKERS=$cpus" \
-        "$IMAGE" bash -c "$phase2_setup" </dev/null
+        "$run_image" bash -c "$phase2_setup" </dev/null
     rc=$?
     set -e
     if [ "$rc" -eq 124 ]; then

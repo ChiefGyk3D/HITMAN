@@ -13,7 +13,8 @@
 #   build-args MANIFEST                        KEY=VALUE lines for the image build (base images, uv, Pythons)
 #   smoke-list MANIFEST                        NAME, CHECK and EXPECT for every tool, tab separated
 #   record MANIFEST                            "name version" for every tool (the image version record)
-#   install-apt MANIFEST                       apt-get install every kind=apt tool at its exact version (root)
+#   install-apt MANIFEST [NAME...]             apt-get install every kind=apt tool at its exact version (root);
+#                                              with names, only those (each must be an apt tool of the manifest)
 #   install-downloads MANIFEST [BINDIR]        fetch, sha256-verify and unpack every kind=download tool
 #   install-pip MANIFEST VENV [BINDIR]         install every kind=pip tool and its locked closure, hashes required
 #
@@ -251,9 +252,26 @@ run() {
 expand() { printf '%s' "${1//\{version\}/$2}"; }
 
 cmd_install_apt() {
-    local i args=()
+    local i args=() want n found
+    # Names given: install exactly those, and refuse a name that is not an apt tool of the manifest.
+    for want in "$@"; do
+        found=0
+        for ((i = 1; i <= NT; i++)); do
+            n="$(f tool "$i" name)"
+            if [ "$n" = "$want" ] && [ "$(f tool "$i" kind)" = apt ]; then found=1; fi
+        done
+        [ "$found" -eq 1 ] || die "install-apt: not an apt tool of the manifest: $want"
+    done
     for ((i = 1; i <= NT; i++)); do
-        [ "$(f tool "$i" kind)" = apt ] && args+=("$(f tool "$i" name)=$(f tool "$i" version)")
+        [ "$(f tool "$i" kind)" = apt ] || continue
+        n="$(f tool "$i" name)"
+        if [ "$#" -eq 0 ]; then
+            args+=("$n=$(f tool "$i" version)")
+        else
+            for want in "$@"; do
+                [ "$want" = "$n" ] && args+=("$n=$(f tool "$i" version)")
+            done
+        fi
     done
     [ "${#args[@]}" -gt 0 ] || die "no apt tools in the manifest"
     run apt-get update
@@ -338,7 +356,7 @@ main() {
         ;;
     smoke-list) for ((i = 1; i <= NT; i++)); do printf '%s\t%s\t%s\n' "$(f tool "$i" name)" "$(f tool "$i" check)" "$(f tool "$i" expect)"; done ;;
     record) for ((i = 1; i <= NT; i++)); do printf '%s %s %s\n' "$(f tool "$i" kind)" "$(f tool "$i" name)" "$(f tool "$i" version)"; done ;;
-    install-apt) cmd_install_apt ;;
+    install-apt) shift 2; cmd_install_apt "$@" ;;
     install-downloads) cmd_install_downloads "${3:-/usr/local/bin}" ;;
     install-pip) [ -n "${3:-}" ] || die "usage: install-pip MANIFEST VENV [BINDIR]"; cmd_install_pip "$3" "${4:-/usr/local/bin}" ;;
     *) die "unknown command: $cmd" ;;

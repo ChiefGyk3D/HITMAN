@@ -107,9 +107,136 @@ installation.
 | `laptop/99-uninstall.sh` | exact-path removal |
 | `laptop/setup-all.sh` | the whole series, one confirmation |
 | `ra-runner-entrypoint`, `ra-runner-sweep`, `Containerfile.runner` | the forced command, the sweeper, the image |
+| `profiles/Containerfile.*`, `laptop/11-install-profiles.sh` | the five `run2` profile images and the script that builds, installs and proves them |
 | `DESIGN.md` | threat model and failure modes |
 | `../docs/runner-install-phase.md` | implemented Option A interim and Option B target for dependency installation |
-| `../tests/runner/run.sh` | tests (plain bash; stubs `sudo`; changes nothing) |
+| `../tests/runner/run.sh` | tests (plain bash; stubs `sudo`; changes nothing); it also runs `profiles.sh` and `install-profiles.sh` |
+
+## Image profiles: the `run2` verb (agent-47#60)
+
+`run2 ID PROFILE CPUS MEM SECS DEPS B64` runs the same two phases as `run` (phase 1 with the network and no job
+command, phase 2 with no network) in a per-profile image. `PROFILE` is exactly one of `py311 py312 py313 node
+visual`; the entrypoint matches it as an exact string, refuses anything else with exit 2 before it looks at the
+job, takes a lock, writes a file or calls podman, and never trusts the client's choice beyond that. The old `run`
+verb is unchanged (a golden test pins its podman arguments).
+
+| Profile | Image holds | Phase 1 installs | Phase 2 |
+| --- | --- | --- | --- |
+| `py311`, `py312`, `py313` | that one uv Python and the CI tools of `tools.toml` | `requirements-dev.txt` with hashes, wheels only, and build requirements | the project install, then the command |
+| `node` | Node from the pinned node image, no Python | `npm ci --ignore-scripts` | the command |
+| `visual` | Python 3.13, Node, Chromium and the `ra-chromium` wrapper (what `--visual` used) | both of the above | the command, with `RA_CHROMIUM` set |
+
+The image of a profile is never named by the caller. `profiles/Containerfile.PROFILE` pins every base image by
+digest (from `tools.toml`, checked in the build). `laptop/11-install-profiles.sh` copies the sources into a fresh
+root-owned stage and builds each image from the stage AS ROOT into a root-owned image store
+(`/var/lib/ra-runner/images`, 0755; always built, an existing tag is never trusted). It tags the image
+`localhost/ra-runner-PROFILE:<16 hex of the hash of its Containerfile, tools.toml, ra-tools and ra-build-requires>`
+and records tag AND the full image ID the build reported in the root-owned `/etc/ra-runner/profile-images` (one
+`profile=tag <64 hex image ID>` line per profile). The installer refuses the tag if it resolves to a different ID
+than its own build made. The entrypoint checks that file as a whole on every `run2` (trusted owner and mode, five
+lines, no duplicate, each image name tied to its own profile, a 16 hex tag, a 64 hex ID) and runs the image BY ID
+with `--pull=never`. A runner without that file refuses `run2` and keeps serving `run`.
+
+The root-owned additional image store. The installer also writes the root-owned
+`/etc/ra-runner/storage.conf` (the runner's own `graphroot` and `runroot`, read from the runner's `podman info`,
+plus `additionalimagestores = ["/var/lib/ra-runner/images"]`). For `run2` only, the entrypoint sets
+`CONTAINERS_STORAGE_CONF` to that file (after the same trust check as the profile list) and, before it starts
+anything, runs `podman images --all --no-trunc --format '{{.ID}} {{.ReadOnly}}'` (`--all` also lists intermediate and dangling images, so a same-ID shadow in the runner's own store cannot hide; measured on podman 5.4.2 that it still prints the full `sha256:` ID and the ReadOnly column; ReadOnly is NOT a field of
+`podman image inspect`: measured on podman 5.4.2 that template fails with "can't evaluate field ReadOnly"; the
+`images` command prints one `sha256:<64 hex> <true|false>` line per image) and requires EXACTLY ONE line whose ID
+(after removing the `sha256:` prefix) is the recorded ID and whose value is exactly `true`. podman reports an image
+of an additional store as read-only. No line, two lines (the same ID also in the runner's own store, which lists it
+as `false`) or any other value makes `run2` refuse (exit 2, no container, no job file). The environment of the caller is
+cleared of `CONTAINERS_STORAGE_CONF` on every request, so a forged value never reaches podman. The old `run` verb
+does not use this store or file.
+
+The runner's own podman configuration cannot reach `run2`. The runner account can write
+`~/.config/containers/containers.conf`, and podman applies it to every run (mounts, env, volumes, devices,
+`cap_add`, sysctls, seccomp profile). Measured on podman 5.4.2 on a laptop: a user `containers.conf` (and a file under
+`containers.conf.d`) with `mounts=[...]` IS applied to a created container; with `CONTAINERS_CONF` naming another file it
+is NOT applied; `CONTAINERS_CONF_OVERRIDE` is applied even on top of `CONTAINERS_CONF`, so the entrypoint unsets it (and
+the other `CONTAINERS_*` variables) on every request. For `run2` the entrypoint sets `CONTAINERS_CONF`,
+`CONTAINERS_REGISTRIES_CONF` and `XDG_CONFIG_HOME` to root-owned files and an EMPTY root-owned directory that the installer
+writes (`/etc/ra-runner/containers.conf`, `registries.conf`, `xdg-empty`), and refuses when any of them is missing, not
+root-owned, writable by group or others, or (the directory) not empty. A real `podman run` with the minimal
+configuration, the empty config home and the flags of the entrypoint worked on that laptop. Every security setting is
+still an explicit flag (`--cap-drop ALL`, `--security-opt no-new-privileges`, `--read-only`, `--pids-limit`, the memory
+and cpu limits, `--userns=keep-id`, the tmpfs mounts); none relies on a default of a configuration file.
+
+podman itself cannot be substituted or redirected for `run2`. Every `run2` podman call is an absolute, root-owned binary
+(`/usr/bin/podman` or `/bin/podman`; the file and every directory above it must be root-owned and closed; a symlink must
+resolve to such a file), run as `env -i` with ONLY a fixed `PATH` (`/usr/bin:/bin`), `LANG=C`, the runner's `HOME` and
+`/run/user/UID`, and the four root-owned configuration variables, plus `--remote=false`; every other variable of the caller
+(`CONTAINER_HOST`, `CONTAINER_CONNECTION`, `DOCKER_*`, `LD_*`, `TMPDIR`, `XDG_*`) is dropped, and the entrypoint also
+refuses when `podman info --format '{{.Host.ServiceIsRemote}}'` is not `false`. Measured on podman 5.4.2: with
+`CONTAINER_HOST` pointing at a missing socket `podman images` fails to connect (remote mode); with `--remote=false` the
+same call lists the local images and ignores the variable; `CONTAINER_CONNECTION=nosuch` fails the same way and
+`--remote=false` overrides it. Measured helper lookup: with `PATH=/nonexistent` a `run --network pasta` fails
+("could not find pasta") unless the root-owned `containers.conf` pins `helper_binaries_dir`; with the pin it works, so the
+installer writes `helper_binaries_dir = ["/usr/libexec/podman", "/usr/lib/podman", "/usr/bin"]` (the list of the
+entrypoint, which also checks that these directories are root-owned and closed). The old `run` verb is not changed at all:
+it still runs `podman` through the inherited PATH and environment, as before this work (a test pins its environment).
+
+The whole path of the image store is trusted, not only the directory. The installer checks every component from `/` to the
+store, to `/etc/ra-runner` and to the lib folder (no symlink, root-owned, closed to group and others), creates missing
+parents root-owned 0755 itself, refuses a pre-existing parent that fails, and checks the store path again after every
+build. The entrypoint repeats the walk on every `run2` (the path resolves to itself, every component is root-owned and
+closed) and requires `storage.conf` to name exactly that store, so a runner-writable parent cannot swap the store for
+a symlink to a writable one.
+
+The rollback never forces anything. A listing of the images that fails is never read as an empty list: a failed listing before a build refuses the build, and a failed listing after it ends the rollback with exit 5 (the new images are unknown and are said to be possibly left). It records the image IDs before and after each build (`podman images --all
+--no-trunc`, as root, in the root store), so an image a build committed without a tag, or a build that died after the
+commit, is found and removed; it removes only images that no container (any state, `podman ps -a --filter ancestor=ID`)
+references, children first, never with `-f`. An image that is still there or in use gives exit 5 and is named.
+
+What the offline tests prove and what they do not. The stubbed tests prove that the installer builds with
+`--root` against the store path and never as the runner, that the store and the files are checked, that the
+entrypoint passes the root-owned configuration to every podman call of `run2` (and to none of `run`), and that it
+refuses `run2` unless the inspect answer is exactly `true`. They do not prove podman's own behavior. NOT verified on
+a real host (and so this does NOT claim the residual is closed): that podman resolves the ID from the additional
+store with the runner's configuration, that the `images` listing shows such an image as `true` (the output FORMAT was measured on a real podman 5.4.2, the
+additional-store behavior was not), that rootless podman runs an image
+from an additional store whose layers it cannot write, that a copy of the same ID in the runner's own store is
+listed as a second, `false` line (the check relies on this), and that a real layer tree passes the full-depth
+store check (a real base image may hold entries the check flags; the installer then refuses and names them).
+The installer checks the store at full depth: nothing the runner could change (owned by the runner, writable by other,
+or writable by a group of the runner), and ZERO sticky or world-writable directories, with no exemption. After each
+build the installer, as root, clears the world-write and sticky bits (`chmod go-w,-t`) on every root-owned directory
+of the store (`find -xdev -type d`, symlinks are never followed), then scans; a directory it could not clear (or a
+file a process created there in between, which is runner-owned) refuses the install. Why that costs nothing at run
+time: every container gets `--tmpfs /tmp` and `--tmpfs /scratch` (mode 1777) over the image, so the mode of a
+layer's own `/tmp` never reaches a job. Measured on this laptop (podman 5.4.2): an image whose `/tmp` is mode 0755
+runs under `--read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 --userns=keep-id --cap-drop ALL
+--security-opt no-new-privileges`; `/tmp` is 1777 inside and a write there works. Residual, as defense in depth: a
+read-only bind mount of the store for the runner (`mount --bind STORE STORE`, then `mount -o remount,ro,bind STORE`)
+is still recommended; this script does not do it.
+
+The installer is a root script and scrubs its own environment: the shebang is `bash -p`, a live run is refused unless
+it is `bash -p` (or `--env-checked` says the caller scrubbed), aliases and shell functions are removed, `CONTAINER*`,
+`DOCKER*`, `PODMAN*`, `BUILDAH*`, `LD_*`, `XDG_*` and similar variables are unset, and PATH is fixed to
+`/usr/sbin:/usr/bin:/sbin:/bin` after every directory in it passed a root-owned, closed walk to `/`. podman is taken
+from those directories only, resolved, and must itself be a root-owned regular file closed to group and others.
+Invocation: `sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/bash -p runner/laptop/11-install-profiles.sh --user RUNNER --apply`.
+
+Why run2 does not give the runner a graph root of its own that cannot resolve the ID: rootless podman needs a
+writable graph root to create containers and layers, so a root-owned empty graph root is not usable for running
+jobs, and I did not adopt it (not proven on a real host). The protection is the `--all` single-match refusal
+above: a same-ID image anywhere in the runner's own store, intermediate or not, adds a second line and refuses the
+run. Until those are observed on a real host with the apply
+script, treat the corruption of image layers by the runner account as a residual risk, narrowed but not closed.
+
+`11-install-profiles.sh --user RUNNER [--apply]` (root) refuses a source path that has a symlink in any component
+(it must be the resolved absolute path, checked before the copy and again after it) or is not root-owned and closed
+to group and others (every directory up to `/`, `profiles/` and every file). It checks free disk space (the install
+files, the filesystem that holds the image store, the build context), builds the images, smoke-checks them as the
+runner through the additional store, installs the files, runs one real `run2` per profile through the installed
+entrypoint (version, loopback only), checks that hostile profile names are refused and that the old verb still
+works, and rolls everything back by itself when any step fails. The rollback proves each file restore by hash and
+mode, puts every tag that existed before back on its old image ID (read back), removes the images this run made
+and checks that they are gone. If any of that cannot be proved it exits 5, lists the leftover files and images and
+keeps the backup for manual recovery. A failed cleanup of the backup or the stage after a verified install exits 4
+(nothing is undone). It is a dry run without `--apply`. Rehearse it with `bash tests/runner/install-profiles.sh`
+(a copy and a stub podman; no image is built).
 
 ## Conventions
 
