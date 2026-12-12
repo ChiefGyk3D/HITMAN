@@ -132,6 +132,23 @@ threat model, and no descriptor or inode binding is done.
 A folder that does not exist is skipped. A folder that is a symbolic link, or lies below one, is refused with an error (the client stops; it does not skip, so tampering is not hidden). The client refuses to run if none of them exists.
 There is no `RA_DEV_ROOT` override.
 
+## Profiles
+
+`--profile NAME` runs the job in a named profile. The only names are `py311`,
+`py312`, `py313`, `node` and `visual`, matched exactly (no case folding, no
+trimming). Any other value, including an empty, over-long, path-like or
+control-character name, refuses with exit 2 before any connection, staging or
+backend preflight. A profile already implies the Python version and the visual
+setting, so `--profile` with `--py` or `--visual` also refuses with exit 2.
+
+With a profile the client sends the `run2` request (`run2 ID PROFILE CPUS MEM
+SECS DEPS CMD_B64`). Without one it sends the `run` request exactly as before.
+A runner that does not know `run2` refuses it, so a job never silently runs
+under the wrong profile. `--plan` prints the profile and leaves out `python=`
+and `visual=` from the limits line, since the profile decides them. The job log
+gets one line, `profile=NAME`, written before the upload so a failed upload
+still records it.
+
 ## Design notes
 
 The design, the host inventory and the operating runbook are kept in private

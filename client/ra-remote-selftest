@@ -2520,7 +2520,8 @@ case "\$verb" in
         fi
         exit "\$code"
         ;;
-    run)
+    run | run2)
+        printf '%s\n' "\$req" >"\$dir/\$host.runreq"
         echo "ran on \$host"
         exit "\$(rc run)"
         ;;
@@ -2693,6 +2694,121 @@ if ! grep -Fq 'decoy' "$be_fake/calls" && [ -s "$be_fake/calls" ]; then
     ok "backends: with a list, RA_RUNNER_HOST is ignored"
 else
     bad "backends: with a list, RA_RUNNER_HOST is ignored" "the decoy host was contacted, or nothing ran"
+fi
+
+# --profile (#15): run2 verb for a profile, the old run line unchanged without it.
+be_req() { cat -- "$be_fake/$be_a.runreq" 2>/dev/null; }
+be_setup
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+want_b64="$(printf '%s' "set -o pipefail"$'\n'"true "$'\n' | base64 -w0)"
+if [ "$rc" -eq 0 ] && [[ "$(be_req)" =~ ^run\ [a-f0-9]{16}\ 3\.13\ 8\ 32g\ 3600\ 0\ 1\ ${want_b64}$ ]]; then
+    ok "profile: without --profile the run request line is unchanged"
+else
+    bad "profile: without --profile the run request line is unchanged" "exit $rc, request: $(be_req)"
+fi
+be_setup
+be_ra --visual --py 3.12 --no-deps "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && [[ "$(be_req)" =~ ^run\ [a-f0-9]{16}\ 3\.12\ 8\ 32g\ 3600\ 1\ 0\ ${want_b64}$ ]]; then
+    ok "profile: --py, --visual and --no-deps keep the old run request line"
+else
+    bad "profile: --py, --visual and --no-deps keep the old run request line" "exit $rc, request: $(be_req)"
+fi
+for prof in py311 py312 py313 node visual; do
+    be_setup
+    be_ra --profile "$prof" --cpus 2 --memory 4g --timeout 60 "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+    rc=$?
+    if [ "$rc" -eq 0 ] && [[ "$(be_req)" =~ ^run2\ [a-f0-9]{16}\ ${prof}\ 2\ 4g\ 60\ 1\ ${want_b64}$ ]] &&
+        be_log | grep -Fxq "profile=$prof" && [ "$(be_log | grep -c '^profile=')" -eq 1 ]; then
+        ok "profile: --profile $prof sends run2 and logs profile=$prof"
+    else
+        bad "profile: --profile $prof sends run2 and logs profile=$prof" "exit $rc, request: $(be_req)"
+    fi
+done
+be_setup
+be_ra --profile node --no-deps "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && [[ "$(be_req)" =~ ^run2\ [a-f0-9]{16}\ node\ 8\ 32g\ 3600\ 0\ ${want_b64}$ ]]; then
+    ok "profile: --no-deps is carried in run2"
+else
+    bad "profile: --no-deps is carried in run2" "exit $rc, request: $(be_req)"
+fi
+be_setup
+be_ra --plan --profile node "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Eq '^  profile +: node$' "$work/be-out" && [ ! -s "$be_fake/calls" ]; then
+    ok "profile: --plan prints the profile and connects nowhere"
+else
+    bad "profile: --plan prints the profile and connects nowhere" "exit $rc, calls $(be_calls)"
+fi
+# The plan must not show python= or visual= under --profile: the profile decides them.
+for prof in py311 visual; do
+    be_setup
+    be_ra --plan --profile "$prof" "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+    rc=$?
+    if [ "$rc" -eq 0 ] && grep -Eq "^  profile +: $prof\$" "$work/be-out" &&
+        grep -Fq "profile=$prof" "$work/be-out" && ! grep -Eq 'python=|visual=' "$work/be-out"; then
+        ok "profile: --plan --profile $prof shows the profile and no python= or visual="
+    else
+        bad "profile: --plan --profile $prof shows the profile and no python= or visual=" "exit $rc, limits: $(grep -F 'limits' "$work/be-out")"
+    fi
+done
+be_setup
+be_ra --plan "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fxq '  limits      : cpus=8 memory=32g timeout=3600s python=3.13 deps=1 visual=0' "$work/be-out" &&
+    ! grep -Eq '^  profile' "$work/be-out"; then
+    ok "profile: --plan without --profile prints the limits line unchanged"
+else
+    bad "profile: --plan without --profile prints the limits line unchanged" "exit $rc, limits: $(grep -F 'limits' "$work/be-out")"
+fi
+# A failed upload still leaves profile=NAME in the job log.
+be_setup
+echo 1 >"$be_fake/$be_a.put"
+be_ra --profile py311 "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$(be_log | grep -c '^profile=py311$')" -eq 1 ] && ! grep -Fq "$be_a run" "$be_fake/calls"; then
+    ok "profile: a failed upload still logs profile=py311"
+else
+    bad "profile: a failed upload still logs profile=py311" "exit $rc, log: $(be_log | tr '\n' ',')"
+fi
+# A profile name is refused before any connection (exit 2, the fake transport never called).
+be_prof_bad() { # NAME ARGS...
+    local name="$1"
+    shift
+    be_setup
+    be_ra "$@" "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+    rc=$?
+    if [ "$rc" -eq 2 ] && [ ! -s "$be_fake/calls" ] && [ -z "$(be_log)" ]; then
+        ok "profile: refused with exit 2 before any connection: $name"
+    else
+        bad "profile: refused with exit 2 before any connection: $name" "exit $rc, calls $(be_calls)"
+    fi
+}
+be_prof_bad "unknown name" --profile python
+be_prof_bad "empty name" --profile ""
+be_prof_bad "upper case near miss" --profile Node
+be_prof_bad "trailing space" --profile "node "
+be_prof_bad "version near miss" --profile py310
+be_prof_bad "over-long name" --profile "$(printf 'a%.0s' {1..300})"
+be_prof_bad "path-like name" --profile ../node
+be_prof_bad "slash name" --profile node/x
+be_prof_bad "shell metacharacters" --profile 'node;id'
+be_prof_bad "command substitution" --profile '$(id)'
+be_prof_bad "newline" --profile $'node\nvisual'
+be_prof_bad "control character" --profile $'node\x01'
+be_prof_bad "missing value" --profile
+be_prof_bad "given twice" --profile node --profile visual
+be_prof_bad "with --py" --profile py312 --py 3.12
+be_prof_bad "with --visual" --profile visual --visual
+be_prof_bad "--visual before --profile" --visual --profile node
+be_setup
+be_ra --profile node --py 3.12 "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+if grep -Fq -- '--profile' "$work/be-err" && grep -Fq -- '--py' "$work/be-err"; then
+    ok "profile: the --py refusal says why"
+else
+    bad "profile: the --py refusal says why" "stderr: $(tail -n 1 "$work/be-err")"
 fi
 
 # Profile validation: every case refuses with exit 2 and connects nowhere.

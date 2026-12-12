@@ -5,7 +5,7 @@
 # inside a rootless, no-network container, and bring back the exit code.
 #
 #   ra-remote [--timeout SECS] [--cpus N] [--memory Ng] [--visual]
-#             [--py 3.11|3.12|3.13] [--no-deps] [--fetch RELPATH]...
+#             [--py 3.11|3.12|3.13] [--profile NAME] [--no-deps] [--fetch RELPATH]...
 #             [--fetch-to DIR] [--with-uncommitted] [--snapshot-only] [--plan]
 #             WORKTREE -- COMMAND [ARG...]
 #
@@ -19,6 +19,10 @@
 #   --memory Ng      container memory limit, 1g..64g     (32g)
 #   --visual         set RA_CHROMIUM to the container's Chromium wrapper
 #   --py V           Python for the dependency venv      (3.13)
+#   --profile NAME   run in a named profile: py311, py312, py313, node or visual. Sent as the
+#                    run2 request; a runner without run2 refuses (intended). Cannot be combined
+#                    with --py or --visual (exit 2). Any other name refuses (exit 2) before any
+#                    connection. --plan prints it; the job log gets one line, profile=NAME.
 #   --no-deps        skip phase 1 (the networked, hash-pinned dependency install)
 #   --fetch REL      copy one result file (path relative to the worktree) back; repeatable
 #   --fetch-to DIR   where fetched files land (default: a per-job dir under the state dir)
@@ -926,7 +930,7 @@ esac
 
 # ---- options -------------------------------------------------------------
 secs=3600 cpus=8 mem=32g visual=0 py=3.13 deps=1 plan=0 fetch_to=""
-with_uncommitted=0 snapshot_only=0
+with_uncommitted=0 snapshot_only=0 profile="" py_given=0 visual_given=0
 fetch=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -944,10 +948,22 @@ while [ $# -gt 0 ]; do
             ;;
         --visual)
             visual=1
+            visual_given=1
             shift
             ;;
         --py)
             py="${2:?}"
+            py_given=1
+            shift 2
+            ;;
+        --profile)
+            [ $# -ge 2 ] || die "--profile needs a name"
+            [ -z "$profile" ] || die "--profile given twice"
+            # Exact match against the fixed list; the name is never echoed back.
+            case "$2" in
+                py311 | py312 | py313 | node | visual) profile="$2" ;;
+                *) die "--profile must be exactly one of: py311 py312 py313 node visual" ;;
+            esac
             shift 2
             ;;
         --no-deps)
@@ -1001,6 +1017,9 @@ shift
 [[ $cpus =~ ^[0-9]{1,2}$ ]] && [ "$cpus" -ge 1 ] && [ "$cpus" -le 16 ] || die "--cpus must be 1..16"
 [[ $mem =~ ^[0-9]{1,2}g$ ]] && [ "${mem%g}" -ge 1 ] && [ "${mem%g}" -le 64 ] || die "--memory must be like 32g (1g..64g)"
 [[ $py =~ ^3\.(11|12|13)$ ]] || die "--py must be 3.11, 3.12 or 3.13"
+if [ -n "$profile" ] && { [ "$py_given" -eq 1 ] || [ "$visual_given" -eq 1 ]; }; then
+    die "--profile cannot be combined with --py or --visual (the profile already implies them)"
+fi
 for f in "${fetch[@]}"; do
     [[ $f =~ ^[A-Za-z0-9._/-]{1,300}$ ]] || die "--fetch path has characters outside A-Za-z0-9._/-: $f"
     case "$f" in /* | ../* | */../* | */.. | ..) die "--fetch path must be relative and stay inside the worktree: $f" ;; esac
@@ -1261,7 +1280,13 @@ if [ "$plan" -eq 1 ]; then
     echo "ra-remote plan (nothing sent, no connection made)"
     echo "  job id      : $id"
     echo "  worktree    : $wt"
-    echo "  limits      : cpus=$cpus memory=$mem timeout=${secs}s python=$py deps=$deps visual=$visual"
+    if [ -n "$profile" ]; then
+        # The profile decides the Python version and the visual setting; run2 sends neither.
+        echo "  limits      : cpus=$cpus memory=$mem timeout=${secs}s deps=$deps profile=$profile"
+        echo "  profile     : $profile"
+    else
+        echo "  limits      : cpus=$cpus memory=$mem timeout=${secs}s python=$py deps=$deps visual=$visual"
+    fi
     echo "  command     : $*"
     echo "  fetch       : ${fetch[*]:-none}"
     if [ "$list_mode" -eq 1 ]; then
@@ -1820,6 +1845,9 @@ verify_stage
 echo "ra-remote: job $id, sending $bytes bytes" >&2
 
 job_started=1
+# The profile is recorded when the request is built, before the upload, so a failed upload still
+# leaves it in the job log.
+[ -z "$profile" ] || printf 'profile=%s\n' "$profile" >>"$log"
 # Failover happens here only, and only on a rule a backend cannot argue with. A backend controls
 # its own exit code and its own stderr, so neither proves that it kept nothing.
 #  1. Preflight: before any source byte goes to a backend in a failover list, one data-free call
@@ -1897,10 +1925,16 @@ if [ "$list_mode" -eq 1 ]; then
 fi
 
 # ---- run -----------------------------------------------------------------
-echo "ra-remote: running (cpus=$cpus memory=$mem timeout=${secs}s py=$py): $*" >&2
+if [ -n "$profile" ]; then
+    run_req="run2 $id $profile $cpus $mem $secs $deps $cmd_b64"
+    echo "ra-remote: running (cpus=$cpus memory=$mem timeout=${secs}s profile=$profile): $*" >&2
+else
+    run_req="run $id $py $cpus $mem $secs $visual $deps $cmd_b64"
+    echo "ra-remote: running (cpus=$cpus memory=$mem timeout=${secs}s py=$py): $*" >&2
+fi
 set +e
 timeout --kill-after=60 $((secs + 900 + 180)) \
-    "${SSH[@]}" "$RA_RUNNER_HOST" "run $id $py $cpus $mem $secs $visual $deps $cmd_b64" </dev/null 2>&1 |
+    "${SSH[@]}" "$RA_RUNNER_HOST" "$run_req" </dev/null 2>&1 |
     tee -a -- "$remote_out" | LC_ALL=C tr -d '\000-\010\013-\037\177'
 rc="${PIPESTATUS[0]}"
 set -e
