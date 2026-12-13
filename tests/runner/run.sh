@@ -1838,5 +1838,23 @@ FAIL=$((FAIL + $(grep -c '^FAIL ' <<<"$INSTALLPROF_OUT")))
 if ! grep -Eq '^[0-9]+ passed, [0-9]+ failed$' <<<"$INSTALLPROF_OUT"; then bad "install-profiles.sh ran to its summary line (exit $installprof_rc)"; fi
 if [ "$installprof_rc" -ne 0 ] && ! grep -q '^FAIL ' <<<"$INSTALLPROF_OUT"; then bad "install-profiles.sh exit code $installprof_rc without a FAIL line"; fi
 
+# inspect.sh runs the package inspection script in a sandbox, counted like server.sh.
+INSPECT_OUT="$(RUNNER_DIR="$RUNNER_DIR" bash "$HERE/inspect.sh" 2>&1)"
+inspect_rc=$?
+printf '%s\n' "$INSPECT_OUT" | grep -v '^[0-9]* passed, [0-9]* failed$'
+PASS=$((PASS + $(grep -c '^PASS ' <<<"$INSPECT_OUT")))
+FAIL=$((FAIL + $(grep -c '^FAIL ' <<<"$INSPECT_OUT")))
+if ! grep -Eq '^[0-9]+ passed, [0-9]+ failed$' <<<"$INSPECT_OUT"; then bad "inspect.sh ran to its summary line (exit $inspect_rc)"; fi
+if [ "$inspect_rc" -ne 0 ] && ! grep -q '^FAIL ' <<<"$INSPECT_OUT"; then bad "inspect.sh exit code $inspect_rc without a FAIL line"; fi
+
+# server-apply.sh is a test script of its own (bash tests/runner/server-apply.sh runs it alone), counted here like tools.sh.
+SERVERAPPLY_OUT="$(RUNNER_DIR="$RUNNER_DIR" bash "$HERE/server-apply.sh" 2>&1)"
+serverapply_rc=$?
+printf '%s\n' "$SERVERAPPLY_OUT" | grep -v '^[0-9]* passed, [0-9]* failed$'
+PASS=$((PASS + $(grep -c '^PASS ' <<<"$SERVERAPPLY_OUT")))
+FAIL=$((FAIL + $(grep -c '^FAIL ' <<<"$SERVERAPPLY_OUT")))
+if ! grep -Eq '^[0-9]+ passed, [0-9]+ failed$' <<<"$SERVERAPPLY_OUT"; then bad "server-apply.sh ran to its summary line (exit $serverapply_rc)"; fi
+if [ "$serverapply_rc" -ne 0 ] && ! grep -q '^FAIL ' <<<"$SERVERAPPLY_OUT"; then bad "server-apply.sh exit code $serverapply_rc without a FAIL line"; fi
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

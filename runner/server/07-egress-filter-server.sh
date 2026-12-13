@@ -15,10 +15,12 @@
 # of these cases. Verify a connection to a public address works. The filter is
 # not accepted until all pass.
 # Configure the runner unit with ExecStartPre=<this script> --check.
-# RA_NFT_FILE, RA_SYSTEMD_UNIT, RA_RUNNER_SERVICE and RA_IP_CMD override paths or commands.
-# Tests only: RA_TEST_TRUST_ANCHOR limits the directory walk in a non-root or
-# user namespace; RA_TEST_ALLOW_NONROOT_OWNER=1 permits the current owner only
-# when the process is non-root.
+# RA_NFT_FILE, RA_SYSTEMD_UNIT, RA_LOADED_MARK and RA_IP_CMD override paths or commands. The boot unit is
+# ordered before ssh and creates RA_LOADED_MARK (a /run file) only after the rules loaded. A guard timer (every 5 s)
+# re-proves, as root, that the table with the runner's rules exists and only then touches the mark. A login gate refuses
+# sessions when the mark is older than 20 s: a failed load, a deleted table or a dead guard all fail closed.
+# No environment variable changes who must own the files or where the directory walk stops: the three lines tagged
+# "seam:" below are constants, and the test suite rewrites them in a COPY of this script.
 set -Eeuo pipefail
 apply=0 check=0
 case "${1:-}" in '') ;; --apply) apply=1 ;; --check) check=1 ;; *) echo 'usage: 07-egress-filter-server.sh [--apply|--check]' >&2; exit 2 ;; esac
@@ -27,8 +29,13 @@ RA_IP_CMD=${RA_IP_CMD:-ip}
 RA_NFT_FILE=${RA_NFT_FILE:-/etc/ra-ci/egress-server.nft}
 RA_SYSTEMD_UNIT=${RA_SYSTEMD_UNIT:-/etc/systemd/system/ra-ci-egress.service}
 RA_NFT_REF=${RA_NFT_REF:-${RA_NFT_FILE}.ref}
-RA_RUNNER_SERVICE=${RA_RUNNER_SERVICE:-ra-runner.service}
-[[ $RA_RUNNER_SERVICE =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.@:-]*\.service$ && $RA_RUNNER_SERVICE != *..* ]] || { echo 'invalid runner service name' >&2; exit 2; }
+RA_LOADED_MARK=${RA_LOADED_MARK:-/run/ra-ci/egress.loaded}
+RA_GUARD_UNIT=${RA_GUARD_UNIT:-${RA_SYSTEMD_UNIT%.service}-guard.service}
+RA_GUARD_TIMER=${RA_GUARD_UNIT%.service}.timer
+MARKDIR=${RA_LOADED_MARK%/*}
+TRUST_OWNER=0 # seam:owner the uid that must own the persisted files and their directories
+MARK_OWNER=0 # seam:markowner the uid that must own the mark directory and the mark
+TOKEN="" # the per-apply random token: the mark's content, also written into the rules file and the unit texts
 if [ "$check" -eq 0 ] && ! ipv6_global=$("$RA_IP_CMD" -6 -o address show scope global); then
     echo 'ERROR: could not inspect global IPv6 addresses' >&2
     [ "$apply" -eq 0 ] || exit 3
@@ -114,24 +121,67 @@ PYHASH
 normalize_listing() {
     python3 -c 'import re,sys; s=sys.stdin.read(); s=re.sub(r"counter packets [0-9]+ bytes [0-9]+", "counter", s); print("\n".join(" ".join(line.split()) for line in s.splitlines() if line.strip()))'
 }
-# Host root must always validate all ancestors. Do not trust an environment
-# override when the initial user namespace has the identity UID map.
-trust_anchor=/
-if [ -n "${RA_TEST_TRUST_ANCHOR:-}" ]; then
-    if [ "$(id -u)" -ne 0 ] || ! awk 'NR == 1 { exit !($1 == 0 && $2 == 0 && $3 == 4294967295) }' /proc/self/uid_map; then
-        trust_anchor=$RA_TEST_TRUST_ANCHOR
-    else
-        echo 'WARN: RA_TEST_TRUST_ANCHOR ignored for host root' >&2
-    fi
-fi
+nft_bin=$(command -v nft || true)
+persisted_rules() { printf '# ra-mark-token: %s\ntable inet ra_ci_egress\nflush table inet ra_ci_egress\n' "$TOKEN"; printf '%s\n' "$rules"; }
+# the shell test the boot unit and the guard use: the mark is a regular file, root-owned, with one link, whose content is the token
+mark_is_ours() { printf 'find %s -maxdepth 0 -type f -user 0 -links 1 -exec grep -lxF %s {} + | grep -q .' "$RA_LOADED_MARK" "$TOKEN"; }
+unit_text() {
+    cat <<EOF
+[Unit]
+Description=Load the runner egress filter
+Wants=network-pre.target
+Before=network-pre.target
+After=nftables.service
+Before=network-online.target
+Before=ssh.service sshd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$nft_bin -f $RA_NFT_FILE
+ExecStartPre=/bin/sh -c 'if [ -e $RA_LOADED_MARK ] || [ -L $RA_LOADED_MARK ]; then $(mark_is_ours) && rm -f -- $RA_LOADED_MARK; fi'
+ExecStartPost=/bin/sh -c '[ -d $MARKDIR ] || install -d -m 0755 -o root -g root $MARKDIR; set -C; echo $TOKEN >$RA_LOADED_MARK'
+ExecStopPost=/bin/sh -c 'if [ -e $RA_LOADED_MARK ] || [ -L $RA_LOADED_MARK ]; then $(mark_is_ours) && rm -f -- $RA_LOADED_MARK; fi'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+guard_unit_text() {
+    cat <<EOF
+[Unit]
+Description=Prove the runner egress filter is loaded (touches the login mark)
+After=ra-ci-egress.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '$nft_bin -n list table inet ra_ci_egress 2>/dev/null | python3 -c "import os,sys;p,c,k=sys.argv[1:4];s=os.lstat(p);f=lambda w:[w[0]]+f(w[5:] if w[1:2]==[k] and w[0]==c else w[1:]) if w else [];n=lambda t:[chr(32).join(f(l.split())) for l in t.splitlines() if l.strip()];ok=os.path.isfile(p) and not os.path.islink(p) and s.st_uid==0 and not s.st_mode&18;sys.exit(0 if ok and n(sys.stdin.read())==n(open(p).read())[1:] else 1)" $RA_NFT_REF counter packets && find $MARKDIR -maxdepth 0 -user 0 -not -perm /022 -type d | wc -l | grep -qx 1 && find $RA_LOADED_MARK -maxdepth 0 -user 0 -links 1 -not -perm /022 -type f -exec grep -lxF $TOKEN {} + | grep -q . && touch -- $RA_LOADED_MARK'
+EOF
+}
+guard_timer_text() {
+    cat <<EOF
+[Unit]
+Description=Run the runner egress guard every 5 seconds
+
+[Timer]
+OnBootSec=5s
+OnUnitActiveSec=5s
+AccuracySec=1s
+Unit=$(basename -- "$RA_GUARD_UNIT")
+
+[Install]
+WantedBy=timers.target
+EOF
+}
+trust_anchor=/ # seam:anchor the directory walk always reaches the filesystem root on a host
 trusted_paths() {
-    python3 - "$trust_anchor" "${RA_TEST_ALLOW_NONROOT_OWNER:-0}" "$@" <<'PYTRUST'
+    python3 - "$trust_anchor" "$TRUST_OWNER" "$@" <<'PYTRUST'
 import os, stat, subprocess, sys
-anchor, allow, mode, *paths = sys.argv[1:]
+anchor, owner_arg, mode, *paths = sys.argv[1:]
 try:
     if not os.path.isabs(anchor) or os.path.normpath(anchor) != anchor:
         raise ValueError('invalid trust anchor')
-    owner = os.geteuid() if allow == '1' and os.geteuid() != 0 else 0
+    owner = int(owner_arg)
     for path in paths:
         if not os.path.isabs(path) or os.path.normpath(path) != path:
             raise ValueError('invalid persistence path')
@@ -151,6 +201,10 @@ try:
                 info = os.lstat(directory)
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != owner or info.st_mode & 0o022:
                 raise ValueError('untrusted directory: ' + directory)
+        if mode == 'check':
+            info = os.lstat(path)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_mode & 0o022:
+                raise ValueError('untrusted persisted file: ' + path)
         if mode == 'apply':
             try: info = os.lstat(path)
             except FileNotFoundError: continue
@@ -249,17 +303,38 @@ for raw in candidate.splitlines():
             sys.exit(1)
 PYORDER
 }
+unconsumed() { # a temporary file that is still there was not moved into place: its destination appeared after the checks
+    local t
+    for t in "$@"; do
+        [ ! -e "$t" ] && [ ! -L "$t" ] || { echo "REFUSED: $t was not moved into place (its destination appeared after the checks, or could not be written); nothing was loaded by this step" >&2; exit 3; }
+    done
+}
 if [ "$check" -eq 1 ]; then
-    trusted_paths check "$RA_NFT_REF" || exit 1
+    trusted_paths check "$RA_NFT_REF" "$RA_NFT_FILE" "$RA_SYSTEMD_UNIT" "$RA_GUARD_UNIT" "$RA_GUARD_TIMER" || exit 1
     live=$(nft -n list table inet ra_ci_egress | normalize_listing) || exit 1
+    TOKEN=$(sed -n 's/^# ra-mark-token: \([0-9a-f]\{32\}\)$/\1/p' -- "$RA_NFT_FILE" | head -n 1) && [ -n "$TOKEN" ] || exit 1 # the token every other file must carry
     check_order "$rules" && check_order "$live" || exit 1
-    python3 - "$RA_NFT_REF" "$config_hash" "$RA_RUNNER_UID" "$RA_HOST_ADDRS" "$RA_OLLAMA_PORTS" "$live" <<'PYCOMPARE'
+    # the persisted rules and the boot unit must be exactly what --apply writes, and the unit must be enabled
+    for path in "$RA_NFT_FILE" "$RA_SYSTEMD_UNIT"; do [ -f "$path" ] && [ ! -L "$path" ] || exit 1; done
+    [ "$(cat -- "$RA_NFT_FILE")" = "$(persisted_rules)" ] && [ "$(cat -- "$RA_SYSTEMD_UNIT")" = "$(unit_text)" ] || exit 1
+    for path in "$RA_GUARD_UNIT" "$RA_GUARD_TIMER"; do [ -f "$path" ] && [ ! -L "$path" ] || exit 1; done
+    [ "$(cat -- "$RA_GUARD_UNIT")" = "$(guard_unit_text)" ] && [ "$(cat -- "$RA_GUARD_TIMER")" = "$(guard_timer_text)" ] || exit 1
+    # the mark and its directory: real, owned by root, closed to group and others; the mark touched within 20 s (2 s of clock skew allowed)
+    for path in "$MARKDIR" "$RA_LOADED_MARK"; do
+        [ ! -L "$path" ] && [ "$(stat -c %u -- "$path")" = "$MARK_OWNER" ] && [ $((0$(stat -c %a -- "$path") & 18)) -eq 0 ] || exit 1
+    done
+    [ -d "$MARKDIR" ] && [ -f "$RA_LOADED_MARK" ] && [ "$(stat -c %h -- "$RA_LOADED_MARK")" = 1 ] || exit 1 # one link: not another file's name
+    [ "$(cat -- "$RA_LOADED_MARK")" = "$TOKEN" ] || exit 1 # the mark's content is this apply's token
+    age=$(($(date +%s) - $(stat -c %Y -- "$RA_LOADED_MARK"))) && [ "$age" -lt 20 ] && [ "$age" -ge -2 ] || exit 1
+    [ "$(systemctl is-enabled "$(basename -- "$RA_GUARD_TIMER")")" = enabled ] || exit 1
+    [ "$(systemctl is-enabled "$(basename -- "$RA_SYSTEMD_UNIT")")" = enabled ] || exit 1
+    python3 - "$RA_NFT_REF" "$config_hash" "$RA_RUNNER_UID" "$RA_HOST_ADDRS" "$RA_OLLAMA_PORTS" "$live" "$TRUST_OWNER" <<'PYCOMPARE'
 import ipaddress, os, stat, re, sys
-path, digest, uid, hosts, ports, live = sys.argv[1:]
+path, digest, uid, hosts, ports, live, owner_arg = sys.argv[1:]
 try:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     info = os.fstat(fd)
-    owner = os.geteuid() if os.environ.get('RA_TEST_ALLOW_NONROOT_OWNER') == '1' and os.geteuid() != 0 else 0
+    owner = int(owner_arg)
     if not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_mode & 0o022:
         os.close(fd)
         raise ValueError('untrusted reference')
@@ -300,84 +375,60 @@ printf '%s\n' "$rules"
 if command -v nft >/dev/null 2>&1; then
     if [ "$apply" -eq 1 ]; then
         nft_bin=$(command -v nft)
-        for path in "$RA_NFT_FILE" "$RA_NFT_REF" "$RA_SYSTEMD_UNIT" "$nft_bin"; do
-            [[ $path == /* && $path != *[[:space:][:cntrl:]\"\']* && /$path/ != */../* && ${path##*/} != -* ]] || { echo 'invalid unit path' >&2; exit 2; }
+        for path in "$RA_NFT_FILE" "$RA_NFT_REF" "$RA_SYSTEMD_UNIT" "$RA_GUARD_UNIT" "$RA_GUARD_TIMER" "$RA_LOADED_MARK" "$nft_bin"; do
+            [[ $path =~ ^/[A-Za-z0-9_./-]*$ && /$path/ != */../* && ${path##*/} != -* ]] || { echo 'invalid unit path' >&2; exit 2; } # the paths are written into root shell lines: letters, digits, _ . / - only
         done
         [[ ${RA_SYSTEMD_UNIT##*/} == *.service ]] || { echo 'invalid unit filename' >&2; exit 2; }
         check_order "$rules" || exit 2
-        trusted_paths apply "$RA_NFT_FILE" "$RA_NFT_REF" "$RA_SYSTEMD_UNIT" || exit 2
-        # Persist a reloadable ruleset and boot unit using same-directory renames.
+        trusted_paths apply "$RA_NFT_FILE" "$RA_NFT_REF" "$RA_SYSTEMD_UNIT" "$RA_GUARD_UNIT" "$RA_GUARD_TIMER" || exit 2
+        # Create only. Nothing here replaces, flushes, deletes or rolls back anything that exists: a file or a table
+        # that is already there refuses the apply, and a failure is reported, never undone.
+        for path in "$RA_NFT_FILE" "$RA_NFT_REF" "$RA_SYSTEMD_UNIT" "$RA_GUARD_UNIT" "$RA_GUARD_TIMER"; do
+            [ ! -e "$path" ] && [ ! -L "$path" ] || { echo "REFUSED: $path already exists; this script never replaces it" >&2; exit 3; }
+        done
+        [ ! -e "$RA_LOADED_MARK" ] && [ ! -L "$RA_LOADED_MARK" ] || { echo "REFUSED: $RA_LOADED_MARK already exists; this script never opens an existing file for writing" >&2; exit 3; }
+        if [ -e "$MARKDIR" ] || [ -L "$MARKDIR" ]; then # an existing mark directory is accepted only if it is safe and empty
+            [ -d "$MARKDIR" ] && [ ! -L "$MARKDIR" ] && [ "$(stat -c %u -- "$MARKDIR")" = "$MARK_OWNER" ] && [ $((0$(stat -c %a -- "$MARKDIR") & 18)) -eq 0 ] \
+                && [ -z "$(ls -A -- "$MARKDIR")" ] \
+                || { echo "REFUSED: $MARKDIR exists and is not an empty real directory owned by root and closed to group and others" >&2; exit 3; }
+        fi
+        if nft list table inet ra_ci_egress >/dev/null 2>&1; then echo 'REFUSED: the nft table ra_ci_egress already exists; this script never replaces it' >&2; exit 3; fi
         tmp_rules=$(mktemp "${RA_NFT_FILE}.XXXXXX")
         tmp_unit=$(mktemp "${RA_SYSTEMD_UNIT}.XXXXXX")
+        tmp_guard=$(mktemp "${RA_GUARD_UNIT}.XXXXXX")
+        tmp_timer=$(mktemp "${RA_GUARD_TIMER}.XXXXXX")
         tmp_batch=$(mktemp "${RA_NFT_FILE}.XXXXXX")
         tmp_ref=$(mktemp "${RA_NFT_REF}.XXXXXX")
-        trap 'rm -f -- "$tmp_rules" "$tmp_unit" "$tmp_batch" "$tmp_ref"' EXIT
-        { printf 'table inet ra_ci_egress\nflush table inet ra_ci_egress\n'; printf '%s\n' "$rules"; } >"$tmp_rules"
-        if nft list table inet ra_ci_egress >/dev/null 2>&1; then
-            printf 'delete table inet ra_ci_egress\n' >"$tmp_batch"
-        fi
-        printf '%s\n' "$rules" >>"$tmp_batch"
+        trap 'rm -f -- "$tmp_rules" "$tmp_unit" "$tmp_guard" "$tmp_timer" "$tmp_batch" "$tmp_ref"' EXIT # this run's own temporary files only
+        trap 'echo "ERROR: the egress apply failed; nothing was rolled back or removed. Present now: $(ls -d -- "$RA_NFT_FILE" "$RA_NFT_REF" "$RA_SYSTEMD_UNIT" "$RA_GUARD_UNIT" "$RA_GUARD_TIMER" 2>/dev/null | tr "\n" " ")$(nft list table inet ra_ci_egress >/dev/null 2>&1 && echo "nft table ra_ci_egress")" >&2' ERR
+        # "create table" fails when the table appears after the check above, and the batch is atomic.
+        { printf 'create table inet ra_ci_egress\n'; printf '%s\n' "$rules"; } >"$tmp_batch"
+        TOKEN=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n') && [ "${#TOKEN}" -eq 32 ] || { echo 'cannot make the mark token' >&2; exit 1; }
+        persisted_rules >"$tmp_rules"
+        unit_text >"$tmp_unit"
+        guard_unit_text >"$tmp_guard"
+        guard_timer_text >"$tmp_timer"
         nft -c -f "$tmp_batch"
-        cat >"$tmp_unit" <<EOF
-[Unit]
-Description=Load the runner egress filter
-Wants=network-pre.target
-Before=network-pre.target
-After=nftables.service
-Before=network-online.target
-Before=$RA_RUNNER_SERVICE
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=$nft_bin -f $RA_NFT_FILE
-
-[Install]
-WantedBy=multi-user.target
-EOF
-        chmod 0644 "$tmp_rules" "$tmp_unit"
-        chown root:root "$tmp_rules" "$tmp_unit"
-        # Preserve each existing file in its trusted directory until capture succeeds.
-        backup_rules=$(mktemp "${RA_NFT_FILE}.XXXXXX")
-        backup_ref=$(mktemp "${RA_NFT_REF}.XXXXXX")
-        backup_unit=$(mktemp "${RA_SYSTEMD_UNIT}.XXXXXX")
-        rm -f -- "$backup_rules" "$backup_ref" "$backup_unit"
-        had_rules=0 had_ref=0 had_unit=0 installed_rules=0 installed_unit=0 installed_ref=0
-        rollback() {
-            [ "$had_rules" = 0 ] || mv -f -- "$backup_rules" "$RA_NFT_FILE"
-            [ "$had_ref" = 0 ] || mv -f -- "$backup_ref" "$RA_NFT_REF"
-            [ "$had_unit" = 0 ] || mv -f -- "$backup_unit" "$RA_SYSTEMD_UNIT"
-            [ "$had_rules" = 1 ] || [ "$installed_rules" = 0 ] || rm -f -- "$RA_NFT_FILE"
-            [ "$had_ref" = 1 ] || [ "$installed_ref" = 0 ] || rm -f -- "$RA_NFT_REF"
-            [ "$had_unit" = 1 ] || [ "$installed_unit" = 0 ] || rm -f -- "$RA_SYSTEMD_UNIT"
-        }
-        # ERR catches failed renames and reference preparation as well as nft.
-        transaction_failed() {
-            trap - ERR
-            echo 'Apply failed; restoring previous persisted files' >&2
-            rollback || echo 'ERROR: failed to restore previous persisted files' >&2
-            exit 1
-        }
-        # Record absence separately, so an interrupted backup cannot erase a file.
-        trap transaction_failed ERR
-        [ ! -e "$RA_NFT_FILE" ] || { mv -- "$RA_NFT_FILE" "$backup_rules"; had_rules=1; }
-        [ ! -e "$RA_NFT_REF" ] || { mv -- "$RA_NFT_REF" "$backup_ref"; had_ref=1; }
-        [ ! -e "$RA_SYSTEMD_UNIT" ] || { mv -- "$RA_SYSTEMD_UNIT" "$backup_unit"; had_unit=1; }
-        mv -f -- "$tmp_rules" "$RA_NFT_FILE"
-        installed_rules=1
-        mv -f -- "$tmp_unit" "$RA_SYSTEMD_UNIT"
-        installed_unit=1
+        chmod 0644 "$tmp_rules" "$tmp_unit" "$tmp_guard" "$tmp_timer"
+        chown root:root "$tmp_rules" "$tmp_unit" "$tmp_guard" "$tmp_timer"
+        mv -n -- "$tmp_rules" "$RA_NFT_FILE"
+        mv -n -- "$tmp_unit" "$RA_SYSTEMD_UNIT"
+        mv -n -- "$tmp_guard" "$RA_GUARD_UNIT"
+        mv -n -- "$tmp_timer" "$RA_GUARD_TIMER"
+        unconsumed "$tmp_rules" "$tmp_unit" "$tmp_guard" "$tmp_timer" # mv -n succeeds without moving when the destination appeared; that is a refusal, before anything is loaded
         nft -f "$tmp_batch"
         { printf '# config-sha256: %s\n' "$config_hash"; nft -n list table inet ra_ci_egress | normalize_listing; } >"$tmp_ref"
         chmod 0644 "$tmp_ref"
         chown root:root "$tmp_ref"
-        mv -f -- "$tmp_ref" "$RA_NFT_REF"
-        installed_ref=1
+        mv -n -- "$tmp_ref" "$RA_NFT_REF"
+        unconsumed "$tmp_ref"
+        [ -d "$MARKDIR" ] || { mkdir -m 0755 -- "$MARKDIR" && chown root:root "$MARKDIR"; } # created fresh, never adopted
+        ( set -C; printf '%s\n' "$TOKEN" >"$RA_LOADED_MARK" ) && chmod 0644 "$RA_LOADED_MARK" && chown root:root "$RA_LOADED_MARK" # the rules are loaded: the first mark; the guard timer keeps it fresh
         trap - ERR
-        rm -f -- "$backup_rules" "$backup_ref" "$backup_unit"
         printf 'Removal: sudo systemctl disable --now %q; sudo rm -f -- %q; sudo systemctl daemon-reload; sudo nft delete table inet ra_ci_egress; sudo rm -f -- %q\n' "$(basename -- "$RA_SYSTEMD_UNIT")" "$RA_SYSTEMD_UNIT" "$RA_NFT_FILE"
         systemctl daemon-reload
         systemctl enable "$(basename -- "$RA_SYSTEMD_UNIT")"
+        systemctl enable --now "$(basename -- "$RA_GUARD_TIMER")"
     else
         if nft_error=$(printf '%s\n' "$rules" | nft -c -f - 2>&1); then
             [ -z "$nft_error" ] || printf '%s\n' "$nft_error" >&2
