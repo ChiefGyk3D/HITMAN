@@ -503,6 +503,8 @@ mkdir -p \
 rc_is "04: existing-directory negative control completes the dry run" 0 env PATH="$STUB:$PATH" TMPDIR="$T" bash "$DRYRUNNER_EXISTING/laptop/04-install-runner-tools.sh" --profile "$INSTALL_PROFILE"
 
 # ======================= entrypoint command, cache, and upload isolation ===============================
+# Create admission fixtures with closed permissions even under a group-writable umask.
+umask 022
 EP_PROD="$RUNNER_DIR/ra-runner-entrypoint"
 EPBASE="$T/runner-base"
 EPSTUB="$T/entry-stub"
@@ -514,7 +516,12 @@ mkdir -p "$EPBASE/jobs" "$EPSTUB" "$EP_RUNTIME" "$TRUSTED_DEFAULTS_DIR"
 : >"$TRUSTED_DEFAULTS"
 chmod 0644 "$TRUSTED_DEFAULTS"
 EP="$T/entrypoint-test-defaults"
-sed "s|/etc/ra-runner/admission.defaults|$TRUSTED_DEFAULTS|" "$EP_PROD" >"$EP"
+# Admission uses absolute tools. Route stat through the existing ownership stub.
+for tool in realpath dirname ls grep getent id env awk; do ln -s "/usr/bin/$tool" "$EPSTUB/$tool"; done
+# Only the copy keeps fixture settings and skips the host configuration.
+sed -e '/# seam:settings$/c\HOST_SETTINGS=()' -e "s|/etc/ra-runner.conf|$T/no-host.conf|g" \
+    -e "s|^BIN=.*\$|BIN=$EPSTUB|" -e "s|/etc/ra-runner/admission.defaults|$TRUSTED_DEFAULTS|" "$EP_PROD" >"$EP"
+grep -qxF 'HOST_SETTINGS=()' "$EP" || { bad "entrypoint: missing settings seam"; exit 1; }
 chmod +x "$EP"
 cat >"$EPSTUB/stat" <<EOF
 #!/bin/sh
@@ -573,9 +580,6 @@ EOF
 chmod +x "$EPSTUB/podman" "$EPSTUB/timeout" "$EPSTUB/stat" "$EPSTUB/cut"
 export PATH="$EPSTUB:$PATH"
 export RA_ARCHIVE_EXTRACT="$RUNNER_DIR/ra-archive-extract"
-# The entrypoint takes RA_BASE, the caps and the extractor from /etc/ra-runner.conf only; this switch (set
-# by the test harness alone, honored for a script the running user owns) lets the tests name them in env.
-export RA_TEST_ALLOW_ENV=1
 export XDG_RUNTIME_DIR="$EP_RUNTIME"
 B64="$(printf 'exit 0\n' | base64 -w0)"
 

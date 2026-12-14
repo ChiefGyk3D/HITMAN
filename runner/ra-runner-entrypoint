@@ -41,8 +41,7 @@
 #                            read only, a fully read upload is still extracted and published after it
 #   RA_MAX_GET_BYTES         largest archive get sends; over it is refused before streaming (default 200 MiB)
 #   RA_GET_TIMEOUT           seconds a whole get may take (default 600, 1..99999)
-# All of these come ONLY from this file: the environment values are cleared before it is sourced (the test
-# harness excepted: it sets RA_TEST_ALLOW_ENV=1, honored only for a script the running user owns).
+# These settings come only from this file. Inherited values are cleared before sourcing it.
 # Admission configuration: /etc/ra-runner/admission.conf (root owned, parsed, never sourced).
 # Unknown keys, duplicates, non-numeric values and values outside the range are all refused.
 #   key                    default       range                 meaning
@@ -79,17 +78,11 @@ fi
 set -euo pipefail
 umask 077
 
-# These settings come ONLY from /etc/ra-runner.conf. They are cleared before it is sourced, so a value
-# in the SSH or process environment can never reach the base path, the image, the network mode, the
-# extractor that runs here or the upload caps. The one exception is the test harness: it sets
-# RA_TEST_ALLOW_ENV=1 and runs a copy of this script that its own user owns. The installed script is
-# root-owned and runs as the unprivileged runner user, which does not own it, so the switch is ignored there.
-# PROC_ROOT is where upload progress and uptime are read (procfs). It is /proc, and only the harness switch
-# can point it elsewhere (tests deny or fake procfs); it is never read from the conf.
-if ! { [ "${RA_TEST_ALLOW_ENV:-}" = 1 ] && [ -O "$0" ]; }; then
-    unset RA_BASE RA_IMAGE RA_NET_MODE RA_ARCHIVE_EXTRACT RA_MAX_ACTIVE_JOBS RA_MAX_ACTIVE_BYTES RA_MAX_GET_BYTES RA_UPLOAD_IDLE_TIMEOUT RA_UPLOAD_TOTAL_TIMEOUT RA_GET_TIMEOUT RA_PROC_ROOT
-fi
-PROC_ROOT="${RA_PROC_ROOT:-/proc}"
+# Clear inherited host settings before sourcing the configuration. Tests replace the list
+# and the procfs path only in their private copies.
+HOST_SETTINGS=(RA_BASE RA_IMAGE RA_NET_MODE RA_ARCHIVE_EXTRACT RA_MAX_ACTIVE_JOBS RA_MAX_ACTIVE_BYTES RA_MAX_GET_BYTES RA_UPLOAD_IDLE_TIMEOUT RA_UPLOAD_TOTAL_TIMEOUT RA_GET_TIMEOUT) # seam:settings
+unset "${HOST_SETTINGS[@]}"
+PROC_ROOT=/proc # seam:proc
 unset RA_PROC_ROOT
 [ -r /etc/ra-runner.conf ] && . /etc/ra-runner.conf
 BASE="${RA_BASE:-/srv/ra-runner}"

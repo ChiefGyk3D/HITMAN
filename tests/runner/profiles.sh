@@ -113,11 +113,14 @@ printf '# minimal\n[containers]\n[engine]\n' >"$CC_CONF"
 printf '# no registries\n' >"$REG_CONF"
 chmod 0644 "$STORAGE_CONF" "$CC_CONF" "$REG_CONF"
 export STUB_HOME_CONFIG="$T/userhome/.config"
-sed -e "s|/etc/ra-runner/admission.defaults|$DEFAULTS|" -e "s|/etc/ra-runner/profile-images|$MAP|" -e "s|/etc/ra-runner/storage.conf|$STORAGE_CONF|" \
+# Only the copy keeps fixture settings and skips the host configuration.
+sed -e '/# seam:settings$/c\HOST_SETTINGS=()' -e "s|/etc/ra-runner.conf|$T/no-host.conf|g" \
+    -e "s|/etc/ra-runner/admission.defaults|$DEFAULTS|" -e "s|/etc/ra-runner/profile-images|$MAP|" -e "s|/etc/ra-runner/storage.conf|$STORAGE_CONF|" \
     -e "s|/etc/ra-runner/containers.conf|$CC_CONF|" -e "s|/etc/ra-runner/registries.conf|$REG_CONF|" -e "s|/etc/ra-runner/xdg-empty|$XDG_EMPTY|" \
     -e "s|/var/lib/ra-runner/images|$PSTORE|" \
     -e "s|^BIN=.*\$|BIN=$STUB|" -e "s|^PROFILE_PATH=.*\$|PROFILE_PATH=$STUB:/usr/bin:/bin|" -e "s|^PROFILE_PODMAN_LIST=.*\$|PROFILE_PODMAN_LIST=\"$STUB/podman\"|" \
     -e "s|^PROFILE_HELPER_DIRS=.*\$|PROFILE_HELPER_DIRS=\"$T/helpers\"|" -e "s|^PROFILE_RUNTIME_BASE=.*\$|PROFILE_RUNTIME_BASE=$T/run-user|" "$EP_PROD" >"$EP"
+grep -qxF 'HOST_SETTINGS=()' "$EP" || { bad "entrypoint: missing settings seam"; exit 1; }
 mkdir -p "$T/helpers" "$T/run-user/$(id -u)"
 chmod +x "$EP"
 export XDG_RUNTIME_DIR="$T/runtime"
@@ -148,9 +151,9 @@ new_job() { # sets JOB_ID
     JOB_ID="$(printf 'f%015x' "$seq_no")"
     mkdir -p "$BASE/jobs/$JOB_ID/src" "$BASE/jobs/$JOB_ID/deps" "$BASE/jobs/$JOB_ID/cache" "$BASE/jobs/$JOB_ID/host"
 }
-# ep REQUEST: one request through the entrypoint with the test switch set (harness only)
+# ep REQUEST: one request through the entrypoint copy
 ep() {
-    env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="$*" bash "$EP"
+    env PATH="$STUB:$PATH" RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="$*" bash "$EP"
 }
 B64="$(printf 'echo hi' | base64 -w0)"
 last_log() { cat "$T/podman.log"; }
@@ -245,12 +248,12 @@ check "store: the container runs the recorded image ID" bash -c 'grep -q "^run .
 new_job
 : >"$T/podman.log"
 : >"$T/podman.env"
-rc_is "store: a forged CONTAINERS_STORAGE_CONF in the environment is replaced" 0 env CONTAINERS_STORAGE_CONF=/tmp/evil.conf PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py312 1 1g 5 0 $B64" bash "$EP"
+rc_is "store: a forged CONTAINERS_STORAGE_CONF in the environment is replaced" 0 env CONTAINERS_STORAGE_CONF=/tmp/evil.conf PATH="$STUB:$PATH" RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py312 1 1g 5 0 $B64" bash "$EP"
 check "store: the forged value never reached podman" env_all_conf
 new_job
 : >"$T/podman.log"
 : >"$T/podman.env"
-rc_is "store: the old verb passes CONTAINERS_STORAGE_CONF through unchanged (as origin/main does)" 0 env CONTAINERS_STORAGE_CONF=/tmp/evil.conf PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run $JOB_ID 3.11 1 1g 5 0 0 $B64" bash "$EP"
+rc_is "store: the old verb passes CONTAINERS_STORAGE_CONF through unchanged (as origin/main does)" 0 env CONTAINERS_STORAGE_CONF=/tmp/evil.conf PATH="$STUB:$PATH" RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run $JOB_ID 3.11 1 1g 5 0 0 $B64" bash "$EP"
 check "store: the old verb's podman saw the caller's value, untouched" bash -c '[ -s "$1" ] && ! grep "^env=" "$1" | grep -v "^env=/tmp/evil.conf :: " | grep -q .' _ "$T/podman.env"
 store_refused() { # LABEL ENV...: run2 refused (exit 2), no run call, no command file, nothing else
     local label="$1" a
@@ -261,7 +264,7 @@ store_refused() { # LABEL ENV...: run2 refused (exit 2), no run call, no command
     # the whitelisted environment of podman does not carry the stub's mode variable: hand it over in a file as well
     rm -f "$T/podman-ro"
     for a in "$@"; do case "$a" in PODMAN_RO=*) echo "${a#PODMAN_RO=}" >"$T/podman-ro" ;; esac; done
-    rc_is "store ($label): run2 refused with exit 2" 2 env "$@" PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py312 1 1g 5 0 $B64" bash "$EP"
+    rc_is "store ($label): run2 refused with exit 2" 2 env "$@" PATH="$STUB:$PATH" RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py312 1 1g 5 0 $B64" bash "$EP"
     check "store ($label): no container was started and no job file written" bash -c \
         '! grep -q "^run " "$1" && [ ! -e "$2/jobs/$3/host/command.sh" ]' _ "$T/podman.log" "$BASE" "$JOB_ID"
     rm -f "$T/podman-ro"
@@ -290,7 +293,7 @@ chmod +x "$T/stub-writable-conf/stat"
 binvariant "$T/stub-writable-conf"
 new_job
 : >"$T/podman.log"
-rc_is "store (configuration writable by others): run2 refused with exit 2" 2 env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py312 1 1g 5 0 $B64" bash "$(mkepbin "$T/stub-writable-conf")"
+rc_is "store (configuration writable by others): run2 refused with exit 2" 2 env PATH="$STUB:$PATH" RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py312 1 1g 5 0 $B64" bash "$(mkepbin "$T/stub-writable-conf")"
 check "store (configuration writable): podman was never called" bash -c '[ ! -s "$1" ]' _ "$T/podman.log"
 
 # ======================= 2c. the runner's own podman configuration must not reach run2 (round 5) =============
@@ -305,13 +308,13 @@ cfg_all() { # EXPECT: every podman call of the last request carried exactly the 
 new_job
 : >"$T/podman.cfg"
 rm -f "$T/podman.mounts"
-rc_is "config: run2 with a mount in the runner's own containers.conf and a forged environment passes" 0 env CONTAINERS_CONF=/tmp/evil.conf CONTAINERS_CONF_OVERRIDE="$T/override.conf" CONTAINERS_REGISTRIES_CONF=/tmp/evil.reg XDG_CONFIG_HOME="$T/userhome/.config" PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py312 1 1g 5 0 $B64" bash "$EP"
+rc_is "config: run2 with a mount in the runner's own containers.conf and a forged environment passes" 0 env CONTAINERS_CONF=/tmp/evil.conf CONTAINERS_CONF_OVERRIDE="$T/override.conf" CONTAINERS_REGISTRIES_CONF=/tmp/evil.reg XDG_CONFIG_HOME="$T/userhome/.config" PATH="$STUB:$PATH" RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py312 1 1g 5 0 $B64" bash "$EP"
 check "config: every podman call carries the root-owned containers.conf, registries.conf, an empty config home and NO override" cfg_all
 check "config: the bind mount of the runner's containers.conf and of the override was never applied" bash -c '[ ! -e "$1" ]' _ "$T/podman.mounts"
 # control: the stub really models the attack (the old verb has no such protection, and a run without CONTAINERS_CONF applies the mount)
 new_job
 rm -f "$T/podman.mounts"
-rc_is "config (control): the old verb runs" 0 env XDG_CONFIG_HOME="$T/userhome/.config" PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run $JOB_ID 3.11 1 1g 5 0 0 $B64" bash "$EP"
+rc_is "config (control): the old verb runs" 0 env XDG_CONFIG_HOME="$T/userhome/.config" PATH="$STUB:$PATH" RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run $JOB_ID 3.11 1 1g 5 0 0 $B64" bash "$EP"
 check "config (control): without the protection the model applies the user's mount (so the test above could fail)" bash -c '[ -s "$1" ]' _ "$T/podman.mounts"
 cfg_refused() { # LABEL [STUBDIR]: run2 refused (exit 2) before any container
     local label="$1"
@@ -319,7 +322,7 @@ cfg_refused() { # LABEL [STUBDIR]: run2 refused (exit 2) before any container
     : >"$T/podman.log"
     local epx="$EP"
     [ -z "${2:-}" ] || epx="$(mkepbin "$2")"
-    rc_is "config ($label): run2 refused with exit 2" 2 env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py312 1 1g 5 0 $B64" bash "$epx"
+    rc_is "config ($label): run2 refused with exit 2" 2 env PATH="$STUB:$PATH" RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py312 1 1g 5 0 $B64" bash "$epx"
     check "config ($label): no container started" bash -c '! grep -q "^run " "$1"' _ "$T/podman.log"
 }
 for f in containers.conf registries.conf; do
@@ -378,7 +381,7 @@ printf '[storage]\ndriver = "overlay"\n[storage.options]\nadditionalimagestores 
 sed -i "s|$STORAGE_CONF|$STORAGE_CONF.pp|g" "$EP.pp"
 new_job
 : >"$T/podman.log"
-rc_is "path: a store reached through a symlinked parent is refused with exit 2" 2 env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py312 1 1g 5 0 $B64" bash "$EP.pp"
+rc_is "path: a store reached through a symlinked parent is refused with exit 2" 2 env PATH="$STUB:$PATH" RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py312 1 1g 5 0 $B64" bash "$EP.pp"
 check "path: symlinked parent: no container started" bash -c '! grep -q "^run " "$1"' _ "$T/podman.log"
 rm -f "$T/pp-link"
 # the storage configuration must name exactly the checked store
@@ -403,14 +406,14 @@ chmod +x "$T/fakebin/podman"
 new_job
 : >"$T/podman.envx"
 rm -f "$T/podman.remote" "$T/fake-ran"
-rc_is "podman env: run2 with forged remote, docker, loader and temp variables and a fake podman first in PATH passes" 0 env CONTAINER_HOST=unix:///decoy/sock CONTAINER_CONNECTION=decoy DOCKER_HOST=unix:///decoy/docker LD_PRELOAD=/tmp/evil.so TMPDIR=/tmp/evil PATH="$T/fakebin:$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py312 1 1g 5 0 $B64" bash "$EP"
+rc_is "podman env: run2 with forged remote, docker, loader and temp variables and a fake podman first in PATH passes" 0 env CONTAINER_HOST=unix:///decoy/sock CONTAINER_CONNECTION=decoy DOCKER_HOST=unix:///decoy/docker LD_PRELOAD=/tmp/evil.so TMPDIR=/tmp/evil PATH="$T/fakebin:$STUB:$PATH" RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py312 1 1g 5 0 $B64" bash "$EP"
 check "podman env: no podman call reached the decoy socket (forged CONTAINER_HOST and CONTAINER_CONNECTION have no effect)" bash -c '[ ! -e "$1" ]' _ "$T/podman.remote"
 check "podman env: every call: --remote=false, no CONTAINER_*, DOCKER_*, LD_*, TMPDIR; fixed PATH" envx_all
 check "podman env: the fake podman first in PATH was never executed" bash -c '[ ! -e "$1" ]' _ "$T/fake-ran"
 # the old verb keeps the caller's PATH and environment exactly (origin/main behavior)
 new_job
 : >"$T/podman.envx"
-rc_is "podman env (old verb): the caller's environment and PATH pass through unchanged" 0 env CONTAINER_CONNECTION=oldverb LD_PRELOAD=/tmp/old.so PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run $JOB_ID 3.11 1 1g 5 0 0 $B64" bash "$EP"
+rc_is "podman env (old verb): the caller's environment and PATH pass through unchanged" 0 env CONTAINER_CONNECTION=oldverb LD_PRELOAD=/tmp/old.so PATH="$STUB:$PATH" RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run $JOB_ID 3.11 1 1g 5 0 0 $B64" bash "$EP"
 check "podman env (old verb): podman saw the forged variables as given, with no --remote=false" bash -c '[ -s "$1" ] && ! grep "^rf=" "$1" | grep -v "^rf=0 host=none conn=oldverb docker=[^ ]* ld=/tmp/old.so " | grep -q .' _ "$T/podman.envx"
 # podman reports remote mode: refused
 touch "$T/remote-mode"
@@ -433,7 +436,7 @@ path_stat_stub "$T/st-ptarget" "$STUB/podman" 1000 755
 sed -e "s|^PROFILE_PODMAN_LIST=.*\$|PROFILE_PODMAN_LIST=\"$T/pm-link/podman\"|" -e "s|^BIN=.*\$|BIN=$T/st-ptarget|" "$EP" >"$EP.lnk"
 new_job
 : >"$T/podman.log"
-rc_is "podman path: a candidate that is a symlink to a runner-owned binary is refused (exit 2)" 2 env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py312 1 1g 5 0 $B64" bash "$EP.lnk"
+rc_is "podman path: a candidate that is a symlink to a runner-owned binary is refused (exit 2)" 2 env PATH="$STUB:$PATH" RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py312 1 1g 5 0 $B64" bash "$EP.lnk"
 check "podman path: symlink candidate: no container started" bash -c '! grep -q "^run " "$1"' _ "$T/podman.log"
 new_job
 rc_is "podman path (control): everything in place, run2 passes again" 0 ep "run2 $JOB_ID py312 1 1g 5 0 $B64"
@@ -444,7 +447,7 @@ rc_is "podman path (control): everything in place, run2 passes again" 0 ep "run2
 new_job
 rm -f "$T/fn-ran"
 fnbody="() { echo ran >>$T/fn-ran; return 0; }"
-rc_is "functions: exported env, podman, timeout, rm and stat functions do not run (run2 with deps)" 0 env "BASH_FUNC_env%%=$fnbody" "BASH_FUNC_podman%%=$fnbody" "BASH_FUNC_timeout%%=$fnbody" "BASH_FUNC_rm%%=$fnbody" "BASH_FUNC_stat%%=$fnbody" PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py311 1 1g 5 1 $B64" bash "$EP"
+rc_is "functions: exported env, podman, timeout, rm and stat functions do not run (run2 with deps)" 0 env "BASH_FUNC_env%%=$fnbody" "BASH_FUNC_podman%%=$fnbody" "BASH_FUNC_timeout%%=$fnbody" "BASH_FUNC_rm%%=$fnbody" "BASH_FUNC_stat%%=$fnbody" PATH="$STUB:$PATH" RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py311 1 1g 5 1 $B64" bash "$EP"
 check "functions: none of the exported functions ran" bash -c '[ ! -e "$1" ]' _ "$T/fn-ran"
 check "functions: the run really used the stub podman (the request was served)" bash -c 'grep -q "^run " "$1"' _ "$T/podman.log"
 
@@ -458,7 +461,7 @@ rm -f "$T/evil-ran"
 new_job
 # the entrypoint exports its own PATH (PROFILE_PATH) for the run2 branch; the copy puts the look-alikes first in it too
 sed "s|^PROFILE_PATH=.*\$|PROFILE_PATH=$T/evilbin:$STUB:/usr/bin:/bin|" "$EP" >"$EP.evil"
-rc_is "absolute tools: run2 passes with look-alike env, timeout, getent and ls first on PATH" 0 env PATH="$T/evilbin:$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py311 1 1g 5 1 $B64" bash "$EP.evil"
+rc_is "absolute tools: run2 passes with look-alike env, timeout, getent and ls first on PATH" 0 env PATH="$T/evilbin:$STUB:$PATH" RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py311 1 1g 5 1 $B64" bash "$EP.evil"
 check "absolute tools: none of the look-alikes ran" bash -c '[ ! -e "$1" ]' _ "$T/evil-ran"
 
 # ======================= 2g. nothing external runs before the dispatch (round 8) ================================
@@ -472,7 +475,7 @@ for tool in dirname basename realpath id stat cat cut sed grep awk date mkdir rm
 done
 evil8_run() { # REQUEST: the entrypoint copy, look-alikes first on PATH
     rm -f "$T/evil8-ran"
-    OUT="$(env PATH="$T/evil8:$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="$1" bash "$EP" 2>&1 </dev/null)" && RC=0 || RC=$?
+    OUT="$(env PATH="$T/evil8:$STUB:$PATH" RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="$1" bash "$EP" 2>&1 </dev/null)" && RC=0 || RC=$?
 }
 evil8_run "bogus-verb"
 case "$OUT" in *"refused: unknown request"*) ok "early: an unknown verb is refused" ;; *) bad "early: an unknown verb is refused: $OUT" ;; esac
@@ -483,7 +486,7 @@ check "early: a request with bad characters: no look-alike tool ran" bash -c '[ 
 mkdir -p "$T/runuser/$(id -u)"
 sed "s|/run/user/|$T/runuser/|" "$EP" >"$EP.xdg"
 rm -f "$T/evil8-ran"
-OUT="$(env -u XDG_RUNTIME_DIR PATH="$T/evil8:$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="bogus-verb" bash "$EP.xdg" 2>&1 </dev/null)" && RC=0 || RC=$?
+OUT="$(env -u XDG_RUNTIME_DIR PATH="$T/evil8:$STUB:$PATH" RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="bogus-verb" bash "$EP.xdg" 2>&1 </dev/null)" && RC=0 || RC=$?
 case "$OUT" in *"refused: unknown request"*) ok "early: with no XDG_RUNTIME_DIR the default is used and the request is read" ;; *) bad "early: with no XDG_RUNTIME_DIR the default is used: $OUT" ;; esac
 check "early: no XDG_RUNTIME_DIR: no look-alike tool ran" bash -c '[ ! -e "$1" ]' _ "$T/evil8-ran"
 evil8_run "ping"
@@ -707,7 +710,7 @@ chmod +x "$T/stub-writable/stat"
 binvariant "$T/stub-writable"
 new_job
 : >"$T/podman.log"
-rc_is "mapping (group and world writable): run2 refused" 2 env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py311 1 1g 5 0 $B64" bash "$(mkepbin "$T/stub-writable")"
+rc_is "mapping (group and world writable): run2 refused" 2 env PATH="$STUB:$PATH" RA_BASE="$BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="run2 $JOB_ID py311 1 1g 5 0 $B64" bash "$(mkepbin "$T/stub-writable")"
 check "mapping (writable): no podman call" untouched "$JOB_ID"
 
 # ======================= 5. the profile files: pinned, consistent, matching the entrypoint ===================

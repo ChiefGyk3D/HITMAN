@@ -25,8 +25,8 @@ GIB=$((1024 * 1024 * 1024))
 CEILING=$((4 * GIB))
 
 # ---- the entrypoint under test -------------------------------------------------------------------------
-# The entrypoint trusts its settings only when root owns them. The copy below differs from the real
-# file in one way, the fixed path of the defaults marker, and a `stat` stub reports root as the owner
+# The entrypoint trusts its settings only when root owns them. The copy redirects the defaults marker
+# and keeps fixture settings from the environment. A `stat` stub reports root as the owner
 # of everything (TEST_NONROOT_PATH names the one path that keeps its real owner). Directories outside
 # the temp directory report mode 755 so the machine's own layout cannot fail the trust check.
 TRUST="$T/trust/etc/ra-runner"
@@ -35,7 +35,12 @@ chmod 0755 "$T" "$T/trust" "$T/trust/etc" "$TRUST"
 : >"$TRUST/admission.defaults"
 chmod 0644 "$TRUST/admission.defaults"
 EP="$T/entrypoint"
-sed "s|/etc/ra-runner/admission.defaults|$TRUST/admission.defaults|" "$EP_PROD" >"$EP"
+# Admission uses absolute tools. Route stat through the existing ownership stub.
+for tool in realpath dirname ls grep getent id env awk cut; do ln -s "/usr/bin/$tool" "$T/stub/$tool"; done
+# Only the copy keeps fixture settings and skips the host configuration.
+sed -e '/# seam:settings$/c\HOST_SETTINGS=()' -e "s|/etc/ra-runner.conf|$T/no-host.conf|g" \
+    -e "s|^BIN=.*\$|BIN=$T/stub|" -e "s|/etc/ra-runner/admission.defaults|$TRUST/admission.defaults|" "$EP_PROD" >"$EP"
+grep -qxF 'HOST_SETTINGS=()' "$EP" || { bad "entrypoint: missing settings seam"; exit 1; }
 chmod +x "$EP"
 cat >"$T/stub/stat" <<EOF
 #!/bin/sh
@@ -80,9 +85,6 @@ printf '#!/bin/sh\nexec /usr/bin/timeout "$@"\n' >"$T/stub/timeout"
 chmod +x "$T/stub/stat" "$T/stub/head" "$T/stub/podman" "$T/stub/timeout"
 export PATH="$T/stub:$PATH"
 export RA_ARCHIVE_EXTRACT="$EXTRACT"
-# The entrypoint takes RA_BASE, the caps and the extractor from /etc/ra-runner.conf only; this switch (set
-# by the test harness alone, honored for a script the running user owns) lets the tests name them in env.
-export RA_TEST_ALLOW_ENV=1
 # Nothing inherited may set the caps: every test below names its own settings.
 unset RA_MAX_ACTIVE_JOBS RA_MAX_ACTIVE_BYTES RA_BASE RA_ADMISSION_CONFIG
 

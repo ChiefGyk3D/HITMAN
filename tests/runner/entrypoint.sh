@@ -45,20 +45,37 @@ DEFAULTS="$T/defaults/admission.defaults"
 mkdir -p "$T/defaults"
 : >"$DEFAULTS"
 chmod 0644 "$DEFAULTS"
-EP="$T/entrypoint"
-sed -e "s|/etc/ra-runner/admission.defaults|$DEFAULTS|" -e "s|^BIN=.*\$|BIN=$STUB|" "$EP_PROD" >"$EP"
-chmod +x "$EP"
-export XDG_RUNTIME_DIR="$T/runtime"
-# The harness, and only the harness, lets the entrypoint take its settings from the environment.
+# Keep production settings intact in the trust tests. Redirect all paths into the sandbox.
+CONF="$T/ra-runner.conf"
+EPCONF="$T/entrypoint-conf"
+sed -e "s|/etc/ra-runner/admission.defaults|$DEFAULTS|" -e "s|^BIN=.*\$|BIN=$STUB|" \
+    -e "s|/etc/ra-runner.conf|$CONF|g" -e "s|/srv/ra-runner|$T/default-base|g" "$EP_PROD" >"$EPCONF"
+chmod +x "$EPCONF"
 NOCONFIG="$T/no-such-admission.conf"
+export XDG_RUNTIME_DIR="$T/runtime"
+configured() {
+    env -u RA_BASE PATH="$STUB:$PATH" RA_ADMISSION_CONFIG="$NOCONFIG" "$@" bash "$EPCONF"
+}
+check_not "env: no test variables in the shipped entrypoint" grep -n 'RA_TEST_' "$EP_PROD"
+FORGED_BASE="$T/envforged"
+mkdir -p "$T/default-base/jobs" "$FORGED_BASE/jobs/c000000000000099"
+rc_is "env: the former switch cannot enable a forged base" 0 \
+    configured RA_TEST_ALLOW_ENV=1 RA_BASE="$FORGED_BASE" SSH_ORIGINAL_COMMAND="exists c000000000000099"
+check "env: the forged job stays invisible" grep -qx gone <<<"$OUT"
 
+# Other tests supply per-request settings and simulated procfs only in this copy.
+EP="$T/entrypoint"
+sed -e '/# seam:settings$/c\HOST_SETTINGS=()' -e '/# seam:proc$/c\PROC_ROOT="${RA_PROC_ROOT:-/proc}"' \
+    -e "s|$CONF|$T/no-host.conf|g" "$EPCONF" >"$EP"
+grep -qxF 'HOST_SETTINGS=()' "$EP" || { bad "entrypoint: missing settings seam"; exit 1; }
+chmod +x "$EP"
 new_base() { mkdir -p "$T/$1/jobs" "$T/$1/locks"; printf '%s\n' "$T/$1"; }
 new_job() { mkdir -p "$1/jobs/$2/src" "$1/jobs/$2/deps" "$1/jobs/$2/cache" "$1/jobs/$2/host"; }
-# ep BASE REQUEST   run one request through the entrypoint with the test switch set
+# ep BASE REQUEST   run one request through the entrypoint copy
 ep() {
     local base="$1"
     shift
-    env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$base" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="$*" bash "$EP"
+    env PATH="$STUB:$PATH" RA_BASE="$base" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="$*" bash "$EP"
 }
 # ep_small BASE REQUEST   the same, under a 200 MB address-space limit (a counted regex repetition of
 # thousands does not fit: glibc compiles it into about 1 GB)
@@ -119,78 +136,65 @@ check_not "memory guard: a counted {1,8000} class does not compile under 200 MB"
 
 # ======================= 2. environment trust ================================================================
 # RA_BASE, RA_IMAGE, RA_NET_MODE, RA_ARCHIVE_EXTRACT and RA_MAX_ACTIVE_* come only from /etc/ra-runner.conf.
-# The test switch RA_TEST_ALLOW_ENV=1 (set by the harness only) lets the tests keep naming them in the
-# environment. The conf path is the only file the entrypoint sources, so a copy with another path is the
-# test stand-in for /etc/ra-runner.conf.
 REAL_BASE="$(new_base envreal)"
-FORGED_BASE="$(new_base envforged)"
-CONF="$T/ra-runner.conf"
 printf 'RA_BASE=%s\n' "$REAL_BASE" >"$CONF"
-EPCONF="$T/entrypoint-conf"
-sed "s|/etc/ra-runner.conf|$CONF|g" "$EP" >"$EPCONF"
-chmod +x "$EPCONF"
-# no_switch ENV=VALUE...: the same request without the test switch, then with a forged value
-no_switch() {
-    env -u RA_TEST_ALLOW_ENV -u RA_BASE PATH="$STUB:$PATH" RA_ADMISSION_CONFIG="$NOCONFIG" "$@" bash "$EPCONF"
-}
 new_job "$REAL_BASE" c000000000000001
-rc_is "env: without the switch a forged RA_BASE is ignored (the conf base is used)" 0 \
-    no_switch RA_BASE="$FORGED_BASE" SSH_ORIGINAL_COMMAND="exists c000000000000001"
+rc_is "env: a forged RA_BASE is ignored (the conf base is used)" 0 \
+    configured RA_BASE="$FORGED_BASE" SSH_ORIGINAL_COMMAND="exists c000000000000001"
 outcase "env: the job under the conf base was seen" present
 # No base in the conf: a forged RA_BASE must not stand in for it.
 printf '# no base\n' >"$CONF"
 new_job "$FORGED_BASE" c000000000000099
-no_switch RA_BASE="$FORGED_BASE" SSH_ORIGINAL_COMMAND="exists c000000000000099" >"$T/forged-base.out" 2>&1
+configured RA_BASE="$FORGED_BASE" SSH_ORIGINAL_COMMAND="exists c000000000000099" >"$T/forged-base.out" 2>&1
 check_not "env: a forged RA_BASE is not used when the conf names none" grep -qx present "$T/forged-base.out"
 rm -f "$CONF"
-rc_is "env: with the switch the environment RA_BASE is used (harness path still works)" 0 \
-    env -u RA_BASE PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$FORGED_BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="exists c000000000000001" bash "$EPCONF"
-outcase "env: with the switch the environment base is used (job gone there)" gone
+rc_is "env: the fixture copy accepts its base" 0 ep "$FORGED_BASE" "exists c000000000000099"
+outcase "env: the fixture job is visible in the copy" present
 printf 'RA_BASE=%s\n' "$REAL_BASE" >"$CONF"
-rc_is "env: a switch value other than 1 does not count" 0 \
-    env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=yes RA_BASE="$FORGED_BASE" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="exists c000000000000001" bash "$EPCONF"
+rc_is "env: a nonnumeric switch value is ignored" 0 \
+    configured RA_TEST_ALLOW_ENV=yes RA_BASE="$FORGED_BASE" SSH_ORIGINAL_COMMAND="exists c000000000000001"
 outcase "env: switch=yes still reads the conf base" present
 # A forged RA_IMAGE never reaches podman (the conf names no image: the compiled-in default is used).
 : >"$T/podman.log"
-no_switch RA_IMAGE=localhost/forged-image:1 SSH_ORIGINAL_COMMAND=ping >/dev/null 2>&1
+configured RA_IMAGE=localhost/forged-image:1 SSH_ORIGINAL_COMMAND=ping >/dev/null 2>&1
 check "env: the default image is used" grep -q 'localhost/ra-runner:2' "$T/podman.log"
 check_not "env: a forged RA_IMAGE never reaches podman" grep -q 'forged-image' "$T/podman.log"
 # The conf may name the image.
 : >"$T/podman.log"
 printf 'RA_BASE=%s\nRA_IMAGE=localhost/conf-image:1\n' "$REAL_BASE" >"$CONF"
-no_switch RA_IMAGE=localhost/forged-image:1 SSH_ORIGINAL_COMMAND=ping >/dev/null 2>&1
+configured RA_IMAGE=localhost/forged-image:1 SSH_ORIGINAL_COMMAND=ping >/dev/null 2>&1
 check "env: an image named in the conf is used" grep -q 'localhost/conf-image:1' "$T/podman.log"
 # A forged RA_MAX_ACTIVE_JOBS=1 would refuse the upload beside one retained job; the default 32 does not.
 printf 'RA_BASE=%s\n' "$REAL_BASE" >"$CONF"
 printf 'x' >"$T/one-byte.tar"
-rc_is "env: a forged RA_MAX_ACTIVE_JOBS is ignored without the switch" 2 \
-    no_switch RA_MAX_ACTIVE_JOBS=1 SSH_ORIGINAL_COMMAND="put c000000000000002" </dev/null
+rc_is "env: a forged RA_MAX_ACTIVE_JOBS is ignored" 2 \
+    configured RA_MAX_ACTIVE_JOBS=1 SSH_ORIGINAL_COMMAND="put c000000000000002" </dev/null
 outcase "env: put reached the archive check, not the active-job cap" "empty archive"
-rc_is "env: the same RA_MAX_ACTIVE_JOBS=1 is honored with the switch" 75 \
-    env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_MAX_ACTIVE_JOBS=1 RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="put c000000000000003" bash "$EPCONF" </dev/null
+rc_is "env: the same RA_MAX_ACTIVE_JOBS=1 is honored in the fixture copy" 75 \
+    env PATH="$STUB:$PATH" RA_BASE="$REAL_BASE" RA_MAX_ACTIVE_JOBS=1 RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="put c000000000000003" bash "$EP" </dev/null
 # A forged RA_ARCHIVE_EXTRACT is never executed.
 printf '#!/bin/sh\ntouch "%s/forged-extract-ran"\nexit 0\n' "$T" >"$T/forged-extract"
 chmod +x "$T/forged-extract"
 rm -f "$T/forged-extract-ran"
-printf 'x' | no_switch RA_ARCHIVE_EXTRACT="$T/forged-extract" SSH_ORIGINAL_COMMAND="put c000000000000004 1" >/dev/null 2>&1
+printf 'x' | configured RA_ARCHIVE_EXTRACT="$T/forged-extract" SSH_ORIGINAL_COMMAND="put c000000000000004 1" >/dev/null 2>&1
 check_not "env: a forged RA_ARCHIVE_EXTRACT is never run" test -e "$T/forged-extract-ran"
 # NET_MODE: only pasta or slirp4netns with loopback off reaches --network.
 for mode in pasta 'slirp4netns:allow_host_loopback=false'; do
     printf 'RA_BASE=%s\nRA_NET_MODE=%q\n' "$REAL_BASE" "$mode" >"$CONF"
     new_job "$REAL_BASE" c000000000000005
     : >"$T/timeout.log"
-    rc_is "net mode: $mode is accepted" 0 no_switch SSH_ORIGINAL_COMMAND="run c000000000000005 3.11 1 1g 5 0 1 $(printf 'exit 0\n' | base64 -w0)"
+    rc_is "net mode: $mode is accepted" 0 configured SSH_ORIGINAL_COMMAND="run c000000000000005 3.11 1 1g 5 0 1 $(printf 'exit 0\n' | base64 -w0)"
 done
 for mode in host slirp4netns:allow_host_loopback=true 'pasta --x' 'bridge' 'slirp4netns' 'none'; do
     printf 'RA_BASE=%s\nRA_NET_MODE=%q\n' "$REAL_BASE" "$mode" >"$CONF"
     new_job "$REAL_BASE" c000000000000006
-    rc_is "net mode: '$mode' from the conf is refused" 2 no_switch SSH_ORIGINAL_COMMAND="run c000000000000006 3.11 1 1g 5 0 1 $(printf 'exit 0\n' | base64 -w0)"
+    rc_is "net mode: '$mode' from the conf is refused" 2 configured SSH_ORIGINAL_COMMAND="run c000000000000006 3.11 1 1g 5 0 1 $(printf 'exit 0\n' | base64 -w0)"
     outcase "net mode: '$mode' refused with its message" "refused: invalid network mode"
 done
-rc_is "net mode: a bad mode is refused even for ping" 2 no_switch SSH_ORIGINAL_COMMAND=ping
+rc_is "net mode: a bad mode is refused even for ping" 2 configured SSH_ORIGINAL_COMMAND=ping
 printf 'RA_BASE=%s\n' "$REAL_BASE" >"$CONF"
 rc_is "net mode: a forged bad mode in the environment is ignored" 0 \
-    no_switch RA_NET_MODE=host SSH_ORIGINAL_COMMAND="exists c000000000000001"
+    configured RA_NET_MODE=host SSH_ORIGINAL_COMMAND="exists c000000000000001"
 
 # ======================= 3. admission slot: a failed command decode leaves nothing behind ====================
 BASE3="$(new_base slot)"
@@ -255,7 +259,7 @@ EOF
 chmod +x "$HOLDSTUB/timeout"
 RUNID=e000000000000003
 old_job "$RUNID"
-env PATH="$HOLDSTUB:$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE4" RA_ADMISSION_CONFIG="$NOCONFIG" \
+env PATH="$HOLDSTUB:$STUB:$PATH" RA_BASE="$BASE4" RA_ADMISSION_CONFIG="$NOCONFIG" \
     SSH_ORIGINAL_COMMAND="run $RUNID 3.11 1 1g 5 0 0 $GOOD" bash "$EP" </dev/null >"$T/hold-run.out" 2>&1 &
 HOLD_PID=$!
 held_run_started() { grep -q 'phase 2' "$T/hold-run.out"; }
@@ -281,7 +285,7 @@ new_job "$BASE6" "$GETID"
 head -c 30000 /dev/urandom >"$BASE6/jobs/$GETID/src/res.bin"
 GET_SIZE="$(tar -C "$BASE6/jobs/$GETID/src" -cf - -- res.bin | wc -c)"
 get_with_cap() { # CAP ; stdout is the stream, stderr goes to $T/get.err
-    env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE6" RA_ADMISSION_CONFIG="$NOCONFIG" RA_MAX_GET_BYTES="$1" \
+    env PATH="$STUB:$PATH" RA_BASE="$BASE6" RA_ADMISSION_CONFIG="$NOCONFIG" RA_MAX_GET_BYTES="$1" \
         SSH_ORIGINAL_COMMAND="get $GETID res.bin" bash "$EP" >"$T/get.out" 2>"$T/get.err"
 }
 get_with_cap $((GET_SIZE + 1))
@@ -303,7 +307,7 @@ SPARSE=f000000000000002
 new_job "$BASE6" "$SPARSE"
 truncate -s 20G "$BASE6/jobs/$SPARSE/src/sparse.bin"
 sparse_get() { # CAP ; bounded so a regression fails fast instead of reading 20 GB
-    /usr/bin/timeout 30 env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE6" RA_ADMISSION_CONFIG="$NOCONFIG" RA_MAX_GET_BYTES="$1" \
+    /usr/bin/timeout 30 env PATH="$STUB:$PATH" RA_BASE="$BASE6" RA_ADMISSION_CONFIG="$NOCONFIG" RA_MAX_GET_BYTES="$1" \
         SSH_ORIGINAL_COMMAND="get $SPARSE sparse.bin" bash "$EP" >"$T/sparse.out" 2>"$T/sparse.err"
 }
 SPARSE_T0=$SECONDS
@@ -317,9 +321,9 @@ check "get sparse: the refusal says why" grep -q 'refused: result is over the do
 rm -f -- "$BASE6/jobs/$SPARSE/src/sparse.bin"
 # The whole get has a time limit (RA_GET_TIMEOUT, from the conf): one that is not a number is refused.
 rc_is "get timeout: an invalid RA_GET_TIMEOUT is refused" 2 \
-    env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE6" RA_ADMISSION_CONFIG="$NOCONFIG" RA_GET_TIMEOUT=0 SSH_ORIGINAL_COMMAND="get $GETID res.bin" bash "$EP"
+    env PATH="$STUB:$PATH" RA_BASE="$BASE6" RA_ADMISSION_CONFIG="$NOCONFIG" RA_GET_TIMEOUT=0 SSH_ORIGINAL_COMMAND="get $GETID res.bin" bash "$EP"
 rc_is "get timeout: a valid RA_GET_TIMEOUT still serves a result" 0 \
-    env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE6" RA_ADMISSION_CONFIG="$NOCONFIG" RA_GET_TIMEOUT=30 SSH_ORIGINAL_COMMAND="get $GETID res.bin" bash "$EP"
+    env PATH="$STUB:$PATH" RA_BASE="$BASE6" RA_ADMISSION_CONFIG="$NOCONFIG" RA_GET_TIMEOUT=30 SSH_ORIGINAL_COMMAND="get $GETID res.bin" bash "$EP"
 
 # R2-02: get holds the per-job lock for the whole operation, and the streamed archive can never exceed the cap
 # even when the file changes after it was measured.
@@ -330,7 +334,7 @@ mkdir -p "$BASE6/locks"
 exec {getlockfd}>"$BASE6/locks/job-$GETLOCK.lock"
 flock -n "$getlockfd"
 get_lock() {
-    env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE6" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="get $GETLOCK r.txt" bash "$EP" >"$T/getlock.out" 2>"$T/getlock.err"
+    env PATH="$STUB:$PATH" RA_BASE="$BASE6" RA_ADMISSION_CONFIG="$NOCONFIG" SSH_ORIGINAL_COMMAND="get $GETLOCK r.txt" bash "$EP" >"$T/getlock.out" 2>"$T/getlock.err"
 }
 get_lock
 getlock_rc=$?
@@ -354,7 +358,7 @@ echo \$((n + 1)) >"$T/tar-calls"
 EOF
 chmod +x "$GROWSTUB/tar"
 rm -f "$T/tar-calls"
-env PATH="$GROWSTUB:$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE6" RA_ADMISSION_CONFIG="$NOCONFIG" RA_MAX_GET_BYTES="$GET_SIZE" \
+env PATH="$GROWSTUB:$STUB:$PATH" RA_BASE="$BASE6" RA_ADMISSION_CONFIG="$NOCONFIG" RA_MAX_GET_BYTES="$GET_SIZE" \
     SSH_ORIGINAL_COMMAND="get $GETID res.bin" bash "$EP" >"$T/grow.out" 2>"$T/grow.err"
 grow_rc=$?
 check "get grow: a result that grew after the measurement is aborted (nonzero)" test "$grow_rc" -ne 0
@@ -375,7 +379,7 @@ EOF
 chmod +x "$SLOWTAR/tar"
 rm -f "$T/slowtar-calls"
 SLOWTAR_T0=$SECONDS
-/usr/bin/timeout 40 env PATH="$SLOWTAR:$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE6" RA_ADMISSION_CONFIG="$NOCONFIG" RA_GET_TIMEOUT=2 \
+/usr/bin/timeout 40 env PATH="$SLOWTAR:$STUB:$PATH" RA_BASE="$BASE6" RA_ADMISSION_CONFIG="$NOCONFIG" RA_GET_TIMEOUT=2 \
     SSH_ORIGINAL_COMMAND="get $GETID res.bin" bash "$EP" >"$T/slowtar.out" 2>"$T/slowtar.err"
 slowtar_rc=$?
 check "get timeout: a stalled streaming pass exits 75 (busy), not 1 (rc $slowtar_rc)" test "$slowtar_rc" -eq 75
@@ -392,7 +396,7 @@ UP_SIZE="$(wc -c <"$T/up.tar")"
 mkfifo "$T/stall.fifo"
 exec {stallfd}<>"$T/stall.fifo"   # a writer that never sends and never closes
 stalled_put() { # ID IDLE TOTAL
-    env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE7" RA_ADMISSION_CONFIG="$NOCONFIG" \
+    env PATH="$STUB:$PATH" RA_BASE="$BASE7" RA_ADMISSION_CONFIG="$NOCONFIG" \
         RA_ARCHIVE_EXTRACT="$RUNNER_DIR/ra-archive-extract" RA_UPLOAD_IDLE_TIMEOUT="$2" RA_UPLOAD_TOTAL_TIMEOUT="$3" \
         SSH_ORIGINAL_COMMAND="put $1 $UP_SIZE" bash "$EP" <"$T/stall.fifo"
 }
@@ -411,7 +415,7 @@ check "put timeout: the total bound ended it within seconds" test "$STALL_SECS" 
 check "put timeout: the total bound leaves no reservation or staging directory" bash -c '[ -z "$(find "$1/locks/reservations" "$1/staging" -mindepth 1 2>/dev/null)" ]' _ "$BASE7"
 exec {stallfd}>&-
 rc_is "put timeout: a normal upload still works" 0 \
-    env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE7" RA_ADMISSION_CONFIG="$NOCONFIG" \
+    env PATH="$STUB:$PATH" RA_BASE="$BASE7" RA_ADMISSION_CONFIG="$NOCONFIG" \
     RA_ARCHIVE_EXTRACT="$RUNNER_DIR/ra-archive-extract" RA_UPLOAD_IDLE_TIMEOUT=5 RA_UPLOAD_TOTAL_TIMEOUT=30 \
     SSH_ORIGINAL_COMMAND="put b000000000000003 $UP_SIZE" bash "$EP" <"$T/up.tar"
 check "put timeout: the normal upload was published" test -f "$BASE7/jobs/b000000000000003/src/a.txt"
@@ -430,7 +434,7 @@ slow_sender() { # about 1 MB per second, never idle for more than a second
     done
 }
 slow_put() {
-    slow_sender | /usr/bin/timeout 60 env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE7" RA_ADMISSION_CONFIG="$NOCONFIG" \
+    slow_sender | /usr/bin/timeout 60 env PATH="$STUB:$PATH" RA_BASE="$BASE7" RA_ADMISSION_CONFIG="$NOCONFIG" \
         RA_ARCHIVE_EXTRACT="$RUNNER_DIR/ra-archive-extract" RA_UPLOAD_IDLE_TIMEOUT=2 RA_UPLOAD_TOTAL_TIMEOUT=120 \
         SSH_ORIGINAL_COMMAND="put b000000000000005 $UP6_SIZE" bash "$EP"
     return "${PIPESTATUS[1]}"
@@ -439,14 +443,14 @@ rc_is "put slow: a steady 1 MB/s sender with a 2 s idle bound completes" 0 slow_
 check "put slow: the slow upload was published whole" test "$(wc -c <"$BASE7/jobs/b000000000000005/src/big.bin")" -eq 6000000
 
 rc_is "put timeout: an invalid bound in the conf is refused" 2 \
-    env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE7" RA_ADMISSION_CONFIG="$NOCONFIG" RA_UPLOAD_IDLE_TIMEOUT=0 SSH_ORIGINAL_COMMAND="put b000000000000004 $UP_SIZE" bash "$EP" </dev/null
+    env PATH="$STUB:$PATH" RA_BASE="$BASE7" RA_ADMISSION_CONFIG="$NOCONFIG" RA_UPLOAD_IDLE_TIMEOUT=0 SSH_ORIGINAL_COMMAND="put b000000000000004 $UP_SIZE" bash "$EP" </dev/null
 
 # R2-04: the probe for an extra byte after a complete upload honors what is left of the total bound.
 exec {holdfd}<>"$T/stall.fifo"
 cat "$T/up.tar" >&"$holdfd"
 PROBE_T0=$SECONDS
 rc_is "put probe: a complete upload on an open stream ends with the total bound" 0 \
-    /usr/bin/timeout 40 env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE7" RA_ADMISSION_CONFIG="$NOCONFIG" \
+    /usr/bin/timeout 40 env PATH="$STUB:$PATH" RA_BASE="$BASE7" RA_ADMISSION_CONFIG="$NOCONFIG" \
     RA_ARCHIVE_EXTRACT="$RUNNER_DIR/ra-archive-extract" RA_UPLOAD_IDLE_TIMEOUT=20 RA_UPLOAD_TOTAL_TIMEOUT=3 \
     SSH_ORIGINAL_COMMAND="put b000000000000006 $UP_SIZE" bash "$EP" <"$T/stall.fifo"
 PROBE_SECS=$((SECONDS - PROBE_T0))
@@ -475,7 +479,7 @@ rm -f "$T/df-calls" "$T/slow-head.log"
 exec {holdfd}<>"$T/stall.fifo"
 cat "$T/up.tar" >&"$holdfd"
 rc_is "put expired: an upload that completes after its total deadline succeeds without waiting" 0 \
-    /usr/bin/timeout 40 env PATH="$SLOWSTUB:$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE7" RA_ADMISSION_CONFIG="$NOCONFIG" \
+    /usr/bin/timeout 40 env PATH="$SLOWSTUB:$STUB:$PATH" RA_BASE="$BASE7" RA_ADMISSION_CONFIG="$NOCONFIG" \
     RA_ARCHIVE_EXTRACT="$RUNNER_DIR/ra-archive-extract" RA_UPLOAD_IDLE_TIMEOUT=20 RA_UPLOAD_TOTAL_TIMEOUT=1 \
     SSH_ORIGINAL_COMMAND="put b000000000000007 $UP_SIZE" bash "$EP" <"$T/stall.fifo"
 exec {holdfd}>&-
@@ -532,7 +536,7 @@ proc_cpu_ticks() { # PID -> utime + stime + cutime + cstime (clock ticks): the p
 }
 mkfifo "$T/r3.fifo"
 exec {r3fd}<>"$T/r3.fifo"
-env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE9" RA_ADMISSION_CONFIG="$NOCONFIG" \
+env PATH="$STUB:$PATH" RA_BASE="$BASE9" RA_ADMISSION_CONFIG="$NOCONFIG" \
     RA_ARCHIVE_EXTRACT="$RUNNER_DIR/ra-archive-extract" RA_UPLOAD_IDLE_TIMEOUT=60 RA_UPLOAD_TOTAL_TIMEOUT=300 \
     SSH_ORIGINAL_COMMAND="put c000000000000001 $UP_SIZE" bash "$EP" <"$T/r3.fifo" >"$T/r3.out" 2>&1 &
 R3_PID=$!
@@ -562,7 +566,7 @@ printf '1000.00 1000.00\n' >"$T/halfproc/uptime"
 mkfifo "$T/r4.fifo"
 exec {r4fd}<>"$T/r4.fifo"
 r4_put() { # PROC_ROOT ID ; the stream stays open and silent; bounded so a regression fails fast
-    /usr/bin/timeout 20 env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE10" RA_ADMISSION_CONFIG="$NOCONFIG" \
+    /usr/bin/timeout 20 env PATH="$STUB:$PATH" RA_BASE="$BASE10" RA_ADMISSION_CONFIG="$NOCONFIG" \
         RA_ARCHIVE_EXTRACT="$RUNNER_DIR/ra-archive-extract" RA_UPLOAD_IDLE_TIMEOUT=60 RA_UPLOAD_TOTAL_TIMEOUT=300 \
         RA_PROC_ROOT="$1" SSH_ORIGINAL_COMMAND="put $2 $UP_SIZE" bash "$EP" <"$T/r4.fifo"
 }
@@ -580,7 +584,7 @@ check "progress: that refusal released the reservation and staging directory" ba
 check "progress: that refusal published no job" test ! -e "$BASE10/jobs/d000000000000002"
 rc_is "progress: ping reports the progress source as present" 0 ep "$BASE10" ping
 outcase "progress: ping line is present" "upload_progress=present"
-rc_is "progress: ping reports a missing progress source" 0 env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE10" RA_ADMISSION_CONFIG="$NOCONFIG" RA_PROC_ROOT="$T/noproc" SSH_ORIGINAL_COMMAND=ping bash "$EP"
+rc_is "progress: ping reports a missing progress source" 0 env PATH="$STUB:$PATH" RA_BASE="$BASE10" RA_ADMISSION_CONFIG="$NOCONFIG" RA_PROC_ROOT="$T/noproc" SSH_ORIGINAL_COMMAND=ping bash "$EP"
 outcase "progress: ping line is missing" "upload_progress=missing"
 # R4-03: no wall-clock fallback. Without a readable uptime the upload is refused with its own message.
 mkdir -p "$T/nouptime/self"
@@ -590,7 +594,7 @@ rc_is "uptime: an unreadable uptime source is refused" 2 r4_put "$T/nouptime" d0
 outcase "uptime: the refusal says it cannot read the system uptime" "refused: cannot read system uptime"
 check "uptime: the refusal was immediate (took $((SECONDS - R4_T0))s)" test $((SECONDS - R4_T0)) -le 5
 check "uptime: nothing is left behind" bash -c '[ -z "$(find "$1/locks/reservations" "$1/staging" -mindepth 1 2>/dev/null)" ]' _ "$BASE10"
-rc_is "uptime: ping reports the progress source as missing without uptime" 0 env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE10" RA_ADMISSION_CONFIG="$NOCONFIG" RA_PROC_ROOT="$T/nouptime" SSH_ORIGINAL_COMMAND=ping bash "$EP"
+rc_is "uptime: ping reports the progress source as missing without uptime" 0 env PATH="$STUB:$PATH" RA_BASE="$BASE10" RA_ADMISSION_CONFIG="$NOCONFIG" RA_PROC_ROOT="$T/nouptime" SSH_ORIGINAL_COMMAND=ping bash "$EP"
 outcase "uptime: ping line is missing" "upload_progress=missing"
 # R4-02: a pid that was recycled must never be signalled. bash reaps a finished background child at once (before
 # wait), so its pid can in principle be reused; the reader's start time (field 22 of its stat) is recorded and
@@ -631,7 +635,7 @@ for n in $(seq 1 32); do
     mkfifo "$T/many-$n.fifo"
     exec {mfd}<>"$T/many-$n.fifo"
     many_fds+=("$mfd")
-    env PATH="$STUB:$PATH" RA_TEST_ALLOW_ENV=1 RA_BASE="$BASE11" RA_ADMISSION_CONFIG="$NOCONFIG" RA_MAX_ACTIVE_JOBS=64 \
+    env PATH="$STUB:$PATH" RA_BASE="$BASE11" RA_ADMISSION_CONFIG="$NOCONFIG" RA_MAX_ACTIVE_JOBS=64 \
         RA_ARCHIVE_EXTRACT="$RUNNER_DIR/ra-archive-extract" RA_UPLOAD_IDLE_TIMEOUT=60 RA_UPLOAD_TOTAL_TIMEOUT=300 \
         SSH_ORIGINAL_COMMAND="put $(printf 'e%015d' "$n") $UP_SIZE" bash "$EP" <"$T/many-$n.fifo" >"$T/many-$n.out" 2>&1 &
     many_pids+=("$!")

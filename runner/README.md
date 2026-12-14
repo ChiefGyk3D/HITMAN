@@ -53,8 +53,8 @@ in `admission.conf` wins.
 These settings are read from `/etc/ra-runner.conf` only, never from the SSH or process environment (the entrypoint
 clears them before sourcing the file): `RA_BASE`, `RA_IMAGE`, `RA_NET_MODE` (only `pasta` or
 `slirp4netns:allow_host_loopback=false`), `RA_ARCHIVE_EXTRACT`, `RA_MAX_ACTIVE_JOBS`, `RA_MAX_ACTIVE_BYTES` and
-the four below. The test harness alone may set them in the environment, through `RA_TEST_ALLOW_ENV=1`, which is
-honored only for an entrypoint file the running user owns (the installed one is root-owned).
+the four below. There is no environment switch for tests: the suites run a private copy of the entrypoint with the
+`# seam:` lines rewritten.
 
 | Setting | Default | Range | Meaning |
 | --- | --- | --- | --- |
