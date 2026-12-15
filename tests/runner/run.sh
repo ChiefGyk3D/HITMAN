@@ -944,7 +944,7 @@ mounts_ok() {
     grep -Fqx -- '<UV_NO_CONFIG=1>' <<<"$phase1" &&
     grep -Fqx -- '<UV_PYTHON_DOWNLOADS=never>' <<<"$phase1" &&
     grep -Fqx -- '<UV_PYTHON_PREFERENCE=only-system>' <<<"$phase1" &&
-    grep -Fqx -- '<--workdir>' <<<"$phase1" && grep -Fqx -- '</scratch/manifests>' <<<"$phase1" &&
+    grep -Fqx -- '<--workdir>' <<<"$phase1" && grep -Fqx -- '</scratch>' <<<"$phase1" &&
     grep -Fq -- 'uv pip install --no-config --python /job/deps/venv/bin/python' <<<"$phase1" &&
     ! grep -Eq -- '(^|[[:space:]])(-e|--editable)([[:space:]]|$)|pip install[^\n]*(/job/src|[[:space:]]\.[[:space:]]|[[:space:]]\.$)' <<<"$phase1" &&
     grep -Fqx -- '<none>' <<<"$phase2" &&

@@ -831,7 +831,7 @@ run | run2)
         --tmpfs "/scratch:rw,nosuid,nodev,size=${TMPFS_MB}m,mode=1777"
         --tmpfs /tmp:rw,nosuid,nodev,size=1g,mode=1777)
     phase1_args=(-v "$job/src:/job/src:ro" -v "$job/deps:/job/deps:rw"
-        -v "$job/cache:/cache:rw" --workdir /scratch/manifests)
+        -v "$job/cache:/cache:rw" --workdir /scratch)
     phase2_args=(-v "$job/src:/job/src:rw" -v "$job/deps:/job/deps:rw"
         -v "$command_file:/run/ra-command:ro" --workdir /job/src)
 

@@ -34,7 +34,7 @@ design notes name; the finding is that the accepted risk is larger than the note
 ```
 phase 1 (only with deps): podman run --network <pasta|slirp4netns>
     -v job/src:/job/src:ro -v job/deps:/job/deps:rw -v job/cache:/cache:rw
-    PATH=/usr/local/bin:/usr/bin:/bin; workdir /scratch/manifests; fresh empty job/deps
+    PATH=/usr/local/bin:/usr/bin:/bin; workdir /scratch (the script creates /scratch/manifests); fresh empty job/deps
     UV_NO_CONFIG=1; UV_PYTHON_DOWNLOADS=never; UV_PYTHON_PREFERENCE=only-system
     no /run/ra-command mount
     copy requirements-dev.txt to scratch; uv --no-config with an explicit system interpreter
