@@ -66,8 +66,23 @@ to end through the normal sender path. Confirm these results:
 
 ## Troubleshooting
 
+### Connectivity and unreachable runner (check the tunnel/connector first)
+
+When `ssh` exits `255`, a probe reports `unreachable`, or a run times out before
+starting, check whether the client tunnel/connector (for example, Twingate) is
+up and able to reach that specific runner target FIRST before diagnosing the
+runner host (`sshd`, firewall, `ra-login-gate`, or suspend state).
+
+- Do not assume the tunnel/connector route to the runner works solely because
+  another LAN or homelab service is reachable; separate targets can use
+  different connectors or resources.
+- Verify tunnel client status on the host (never trust status checked inside a
+  restricted tool sandbox). If the client reports online while connections still
+  time out, restart the tunnel service before deep host probing.
+
 | Error | Fix |
 | --- | --- |
+| ssh exits 255 / runner unreachable | Check the client tunnel/connector (for example, Twingate) for that specific target first, before inspecting `sshd`, firewall rules, or suspend state on the runner host |
 | `No interpreter found at path /usr/local/bin/python3.13` | Link uv Pythons into `/usr/local/bin` (log 1) |
 | `Failed to initialize cache at /cache/uv: Permission denied` | Remove the `USER` line (log 2) |
 | `cp: cannot create regular file /scratch/manifests/...` | Phase 1 workdir `/scratch` (log 3) |

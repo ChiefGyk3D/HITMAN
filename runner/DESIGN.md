@@ -79,7 +79,7 @@ or the firewall rule added. sshd stays on port 22.
 
 | Failure | What happens |
 | --- | --- |
-| Runner down, asleep, unreachable | ssh exits 255 within 10 s; nothing was sent. The caller falls back to local and says so. |
+| Runner down, asleep, unreachable | ssh exits 255 within 10 s; nothing was sent. The caller falls back to local and says so. An exit 255 before job start can also come from a down or stale client tunnel/connector (for example, Twingate), so verify tunnel/connector connectivity to that specific runner target before diagnosing the runner host, even if another homelab service responds. |
 | Disk low | `put` and `run` refuse at under 10 GB free (exit 75); the 30-minute sweep removes anything older than 6 hours. |
 | Hung job | Killed at the timeout (SIGTERM, then SIGKILL 30 s later), exit 124; the container is force-removed. Max 7200 s. |
 | Partial sync | `put` streams no more than 2 GiB into a private staging path, validates and extracts there with one parser, then atomically renames it into `jobs`; other verbs cannot resolve an in-progress upload. The extractor requires Python 3.12 or newer and fails closed with one refusal line. |
