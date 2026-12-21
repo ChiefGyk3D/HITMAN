@@ -149,6 +149,22 @@ and `visual=` from the limits line, since the profile decides them. The job log
 gets one line, `profile=NAME`, written before the upload so a failed upload
 still records it.
 
+## Troubleshooting
+
+When `ra-remote` reports that a runner is unreachable or not answering, or exits
+`255` before a job starts (or a direct SSH connectivity check times out), check
+the local VPN, overlay tunnel, or zero-trust connector (such as Twingate,
+Tailscale, or WireGuard) and the route to that specific runner target first,
+before diagnosing the runner host (`sshd`, firewall rules, or suspend state):
+
+- Do not assume the tunnel or connector route to a runner backend is healthy
+  just because another network host or service responds. Separate targets can
+  traverse different connectors, routes, or access policies.
+- Check the tunnel client status directly on the client machine, not from inside
+  a restricted sandbox where daemon sockets may be hidden.
+- If the tunnel client reports online while SSH to the runner still times out,
+  restart the tunnel client or service before deeper host debugging.
+
 ## Design notes
 
 The design, the host inventory and the operating runbook are kept in private
