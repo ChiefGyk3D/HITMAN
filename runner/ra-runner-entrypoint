@@ -894,8 +894,16 @@ fi'
     phase2_setup='set -euo pipefail
 mkdir -p /scratch/home /scratch/tmp
 cd /job/src
-if [ -f pyproject.toml ] && [ -x /job/deps/venv/bin/python ]; then
-  /usr/local/bin/uv pip install --no-config --python /job/deps/venv/bin/python --no-build-isolation --no-deps --no-index -e .
+if { [ -e /job/src/pyproject.toml ] || [ -L /job/src/pyproject.toml ]; } && [ -x /job/deps/venv/bin/python ]; then
+  ra_pkg_rc=0
+  /usr/local/bin/ra-build-requires --is-package /job/src/pyproject.toml || ra_pkg_rc=$?
+  if [ "$ra_pkg_rc" -eq 0 ]; then
+    /usr/local/bin/uv pip install --no-config --python /job/deps/venv/bin/python --no-build-isolation --no-deps --no-index -e .
+  elif [ "$ra_pkg_rc" -eq 1 ]; then
+    echo "ra-runner: skipping editable install (pyproject.toml has no [build-system] or [project])" >&2
+  else
+    exit "$ra_pkg_rc"
+  fi
 fi
 exec bash /run/ra-command'
     if [ "$kind" = node ]; then

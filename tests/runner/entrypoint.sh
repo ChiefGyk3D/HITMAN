@@ -660,5 +660,186 @@ for pid in "${many_pids[@]}"; do wait "$pid" 2>/dev/null || true; done
 for mfd in "${many_fds[@]}"; do exec {mfd}>&-; done
 check "many stalled: after TERM no reservation or staging directory is left" bash -c '[ -z "$(find "$1/locks/reservations" "$1/staging" -mindepth 1 2>/dev/null)" ]' _ "$BASE11"
 
+# ======================= 5. phase 2: editable install runs iff pyproject.toml declares [build-system] or [project] (agent-47#77)
+BASE12="$(new_base phase2)"
+P2STUB="$T/p2-stub"
+mkdir -p "$P2STUB"
+cat >"$P2STUB/timeout" <<'EOF'
+#!/bin/sh
+while [ "${1#--}" != "$1" ]; do shift; done
+shift
+exec "$@"
+EOF
+cat >"$P2STUB/uv" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >>"$T/p2-uv.log"
+exit 0
+EOF
+cat >"$P2STUB/podman" <<EOF
+#!/bin/sh
+if [ "\$1" = rm ]; then exit 0; fi
+job_src="" job_deps="" cmd_file="" script=""
+while [ "\$#" -gt 0 ]; do
+    case "\$1" in
+    -v)
+        case "\$2" in
+        *:/job/src:rw) job_src="\${2%:/job/src:rw}" ;;
+        *:/job/deps:rw) job_deps="\${2%:/job/deps:rw}" ;;
+        *:/run/ra-command:ro) cmd_file="\${2%:/run/ra-command:ro}" ;;
+        esac
+        shift 2
+        ;;
+    -c)
+        script="\$2"
+        shift 2
+        ;;
+    *)
+        shift
+        ;;
+    esac
+done
+[ -n "\$script" ] || { echo "p2-stub: missing bash -c script" >&2; exit 99; }
+scratch="$T/p2-scratch"
+rm -rf -- "\$scratch"
+mkdir -p -- "\$scratch"
+helper="\${P2_HELPER:-$RUNNER_DIR/ra-build-requires}"
+rewritten="\$(printf '%s' "\$script" | sed \
+    -e "s|/job/src|\$job_src|g" \
+    -e "s|/job/deps|\$job_deps|g" \
+    -e "s|/scratch|\$scratch|g" \
+    -e "s|/run/ra-command|\$cmd_file|g" \
+    -e "s|/usr/local/bin/ra-build-requires|\$helper|g" \
+    -e "s|/usr/local/bin/uv|$P2STUB/uv|g")"
+exec bash -c "\$rewritten"
+EOF
+chmod +x "$P2STUB/timeout" "$P2STUB/uv" "$P2STUB/podman"
+
+p2_run() { # id setup_fn [extra_env...]
+    local id="$1" setup_fn="$2" b64
+    shift 2
+    new_job "$BASE12" "$id"
+    mkdir -p "$BASE12/jobs/$id/deps/venv/bin"
+    printf '#!/bin/sh\nexit 0\n' >"$BASE12/jobs/$id/deps/venv/bin/python"
+    chmod +x "$BASE12/jobs/$id/deps/venv/bin/python"
+    "$setup_fn" "$BASE12/jobs/$id/src"
+    rm -f "$T/p2-uv.log" "$T/p2-cmd-ran"
+    : >"$T/p2-uv.log"
+    b64="$(printf 'touch "%s/p2-cmd-ran"\n' "$T" | base64 -w0)"
+    env PATH="$P2STUB:$STUB:$PATH" RA_BASE="$BASE12" RA_ADMISSION_CONFIG="$NOCONFIG" "$@" \
+        SSH_ORIGINAL_COMMAND="run $id 3.12 1 1g 30 0 0 $b64" bash "$EP"
+}
+
+p2_tool_only() {
+    cat >"$1/pyproject.toml" <<'EOF'
+[tool.ruff]
+line-length = 100
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+EOF
+}
+rc_is "phase2: tool-config-only pyproject.toml skips editable install and runs command" 0 p2_run d200000000000001 p2_tool_only
+outcase "phase2: tool-config-only logs the skip reason" "ra-runner: skipping editable install (pyproject.toml has no [build-system] or [project])"
+check "phase2: tool-config-only did not invoke uv pip install" test ! -s "$T/p2-uv.log"
+check "phase2: tool-config-only ran the job command" test -e "$T/p2-cmd-ran"
+
+p2_build_system() {
+    cat >"$1/pyproject.toml" <<'EOF'
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sample"
+version = "0.1.0"
+EOF
+}
+rc_is "phase2: standard [build-system] pyproject.toml runs editable install and command" 0 p2_run d200000000000002 p2_build_system
+check "phase2: standard [build-system] invoked uv pip install -e ." grep -Fq -- "--no-build-isolation --no-deps --no-index -e ." "$T/p2-uv.log"
+check_not "phase2: standard [build-system] did not log skip message" grep -Fq -- "skipping editable install" <<<"$OUT"
+check "phase2: standard [build-system] ran the job command" test -e "$T/p2-cmd-ran"
+
+p2_empty_requires_build_system() {
+    cat >"$1/pyproject.toml" <<'EOF'
+[build-system]
+requires = []
+EOF
+}
+rc_is "phase2: [build-system] with requires = [] runs editable install and command" 0 p2_run d20000000000000a p2_empty_requires_build_system
+check "phase2: [build-system] with requires = [] invoked uv pip install -e ." grep -Fq -- "--no-build-isolation --no-deps --no-index -e ." "$T/p2-uv.log"
+check_not "phase2: [build-system] with requires = [] did not log skip message" grep -Fq -- "skipping editable install" <<<"$OUT"
+check "phase2: [build-system] with requires = [] ran the job command" test -e "$T/p2-cmd-ran"
+
+p2_empty_build_system() {
+    printf '[build-system]\n' >"$1/pyproject.toml"
+}
+rc_is "phase2: empty [build-system] table runs editable install and command" 0 p2_run d20000000000000b p2_empty_build_system
+check "phase2: empty [build-system] table invoked uv pip install -e ." grep -Fq -- "--no-build-isolation --no-deps --no-index -e ." "$T/p2-uv.log"
+check_not "phase2: empty [build-system] table did not log skip message" grep -Fq -- "skipping editable install" <<<"$OUT"
+check "phase2: empty [build-system] table ran the job command" test -e "$T/p2-cmd-ran"
+
+p2_project_no_build_system() {
+    cat >"$1/pyproject.toml" <<'EOF'
+[project]
+name = "legacy-only"
+version = "0.1.0"
+EOF
+    printf 'from setuptools import setup\nsetup()\n' >"$1/setup.py"
+}
+rc_is "phase2: [project] without [build-system] runs editable install and command" 0 p2_run d200000000000003 p2_project_no_build_system
+check "phase2: [project] without [build-system] invoked uv pip install -e ." grep -Fq -- "--no-build-isolation --no-deps --no-index -e ." "$T/p2-uv.log"
+check_not "phase2: [project] without [build-system] did not log skip message" grep -Fq -- "skipping editable install" <<<"$OUT"
+check "phase2: [project] without [build-system] ran the job command" test -e "$T/p2-cmd-ran"
+
+p2_non_table_project() {
+    printf 'project = "bad"\n' >"$1/pyproject.toml"
+}
+rc_is "phase2: non-table [project] fails closed (exit 2)" 2 p2_run d20000000000000c p2_non_table_project
+outcase "phase2: non-table [project] prints fixed refusal" "ra-build-requires: refused pyproject"
+check "phase2: non-table [project] did not invoke uv pip install" test ! -s "$T/p2-uv.log"
+check "phase2: non-table [project] did not run the job command" test ! -e "$T/p2-cmd-ran"
+
+p2_no_pyproject() { :; }
+rc_is "phase2: repo without pyproject.toml runs command without skip log" 0 p2_run d200000000000004 p2_no_pyproject
+check "phase2: repo without pyproject.toml did not invoke uv pip install" test ! -s "$T/p2-uv.log"
+check_not "phase2: repo without pyproject.toml did not log skip message" grep -Fq -- "skipping editable install" <<<"$OUT"
+check "phase2: repo without pyproject.toml ran the job command" test -e "$T/p2-cmd-ran"
+
+p2_malformed() {
+    printf '[build-system\nrequires = ["setuptools"]\n' >"$1/pyproject.toml"
+}
+rc_is "phase2: malformed pyproject.toml fails closed (exit 2)" 2 p2_run d200000000000005 p2_malformed
+outcase "phase2: malformed pyproject.toml prints fixed refusal" "ra-build-requires: refused pyproject"
+check "phase2: malformed pyproject.toml did not invoke uv pip install" test ! -s "$T/p2-uv.log"
+check "phase2: malformed pyproject.toml did not run the job command" test ! -e "$T/p2-cmd-ran"
+
+p2_hostile_req() {
+    cat >"$1/pyproject.toml" <<'EOF'
+[build-system]
+requires = ["evil @ https://example.invalid/evil.whl"]
+build-backend = "setuptools.build_meta"
+EOF
+}
+rc_is "phase2: hostile requirement in pyproject.toml fails closed (exit 2)" 2 p2_run d200000000000006 p2_hostile_req
+check "phase2: hostile requirement did not invoke uv pip install" test ! -s "$T/p2-uv.log"
+check "phase2: hostile requirement did not run the job command" test ! -e "$T/p2-cmd-ran"
+
+p2_symlink() {
+    printf '[tool.ruff]\nline-length = 100\n' >"$T/p2-link-target.toml"
+    ln -s "$T/p2-link-target.toml" "$1/pyproject.toml"
+}
+rc_is "phase2: symlinked pyproject.toml fails closed (exit 2)" 2 p2_run d200000000000007 p2_symlink
+check "phase2: symlinked pyproject.toml did not invoke uv pip install" test ! -s "$T/p2-uv.log"
+check "phase2: symlinked pyproject.toml did not run the job command" test ! -e "$T/p2-cmd-ran"
+
+p2_dangling_symlink() {
+    ln -s "$T/does-not-exist.toml" "$1/pyproject.toml"
+}
+rc_is "phase2: dangling symlink pyproject.toml fails closed (exit 2)" 2 p2_run d200000000000008 p2_dangling_symlink
+check "phase2: dangling symlink pyproject.toml did not run the job command" test ! -e "$T/p2-cmd-ran"
+
+rc_is "phase2: missing ra-build-requires helper fails closed (exit 127)" 127 p2_run d200000000000009 p2_tool_only P2_HELPER="$T/no-such-helper"
+check "phase2: missing helper did not run the job command" test ! -e "$T/p2-cmd-ran"
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

@@ -44,7 +44,8 @@ phase 1 (only with deps): podman run --network <pasta|slirp4netns>
     copy package manifests to job/deps/worker; npm ci --ignore-scripts
     npm_config_ignore_scripts=true
 phase 2: podman run --network none with writable source and dependency mounts, but no cache mount
-    uv pip install --no-build-isolation --no-deps --no-index -e .
+    if pyproject.toml declares [build-system] or [project] (`ra-build-requires --is-package`), run
+    uv pip install --no-build-isolation --no-deps --no-index -e .; pyproject.toml files with neither (tool-config-only files) skip editable install
     run the host-only command file mounted read-only at /run/ra-command
 ```
 
