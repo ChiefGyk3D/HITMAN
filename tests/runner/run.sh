@@ -1824,6 +1824,15 @@ FAIL=$((FAIL + $(grep -c '^FAIL ' <<<"$TOOLS_OUT")))
 if ! grep -Eq '^[0-9]+ passed, [0-9]+ failed$' <<<"$TOOLS_OUT"; then bad "tools.sh ran to its summary line (exit $tools_rc)"; fi
 if [ "$tools_rc" -ne 0 ] && ! grep -q '^FAIL ' <<<"$TOOLS_OUT"; then bad "tools.sh exit code $tools_rc without a FAIL line"; fi
 
+# gyst-parity.sh is a test script of its own (bash tests/runner/gyst-parity.sh runs it alone), counted here like tools.sh.
+GYSTPARITY_OUT="$(RUNNER_DIR="$RUNNER_DIR" bash "$HERE/gyst-parity.sh" 2>&1)"
+gystparity_rc=$?
+printf '%s\n' "$GYSTPARITY_OUT" | grep -v '^[0-9]* passed, [0-9]* failed$'
+PASS=$((PASS + $(grep -c '^PASS ' <<<"$GYSTPARITY_OUT")))
+FAIL=$((FAIL + $(grep -c '^FAIL ' <<<"$GYSTPARITY_OUT")))
+if ! grep -Eq '^[0-9]+ passed, [0-9]+ failed$' <<<"$GYSTPARITY_OUT"; then bad "gyst-parity.sh ran to its summary line (exit $gystparity_rc)"; fi
+if [ "$gystparity_rc" -ne 0 ] && ! grep -q '^FAIL ' <<<"$GYSTPARITY_OUT"; then bad "gyst-parity.sh exit code $gystparity_rc without a FAIL line"; fi
+
 # profiles.sh is a test script of its own (bash tests/runner/profiles.sh runs it alone), counted here like tools.sh.
 PROFILES_OUT="$(RUNNER_DIR="$RUNNER_DIR" bash "$HERE/profiles.sh" 2>&1)"
 profiles_rc=$?

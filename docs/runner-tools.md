@@ -117,12 +117,66 @@ the build fail loudly rather than install something else.
 
 ## What the audit of the GYST workflows found
 
-Read from `git-your-ship-together` `python-ci`, `bash-ci`, `tofu-ci` and `arduino-ci` (2026-11-25): Python
-matrix jobs need `git`, `uv`, the three Pythons, `ruff`, `mypy`, `pytest`, `pytest-xdist`; bash jobs need
-`shellcheck`, `shfmt`, `bats`, `yamllint`, `jq`, `yq`; every workflow lints workflows with `actionlint` and
-`zizmor`; tofu jobs need `tofu` and `tflint`; Arduino jobs need `arduino-cli`; runner jobs need `curl`, `gh`,
-`node` and Chromium. Left out on purpose: `trivy` (its check bundle comes from the network and phase 2 has none),
-GitHub Actions-only steps (checkout, cache, harden-runner), and Doppler (jobs get no secrets here).
+Read from `git-your-ship-together` `python-ci`, `bash-ci`, `tofu-ci`, `security`, and `arduino-ci` (2026-11-25,
+updated 2026-12-23 for `agent-47#76`): Python matrix jobs need `git`, `uv`, the three Pythons, `ruff`, `mypy`,
+`pytest`, `pytest-xdist`; bash jobs need `shellcheck`, `shfmt`, `bats`, `yamllint`, `jq`, `yq`; every workflow
+lints workflows with `actionlint` and `zizmor`; secret scans need `gitleaks`; tofu jobs need `tofu`, `tflint`,
+and `opa`; Arduino jobs need `arduino-cli`; runner and SAFO jobs need `curl`, `gh`, `openssh-client`, `rsync`,
+`node`, and Chromium.
+
+### GYST CI parity additions (`agent-47#76`)
+
+Added on 2026-12-23 to close the offline GYST parity gap:
+
+- `rsync` (`kind = "apt"`, Debian trixie `3.5.0+ds1-0+deb13u2`, manual-review apt class): installed in the base
+  runner image, `visual`, `py311`, `py312`, `py313`, and `node` profiles.
+- `gitleaks` (`kind = "download"`, `8.30.1`, released `2026-03-21`, `tar.gz`, sha256 matching GYST `security.yml`):
+  installed into `/usr/local/bin/gitleaks` for offline commit and working-tree secret scans.
+- `opa` (`kind = "download"`, `1.22.0`, released `2026-10-29`, raw static binary, sha256 matching GYST `tofu-ci.yml`):
+  installed into `/usr/local/bin/opa` for offline `opa fmt`, `opa check --strict`, and `opa test`.
+- `Containerfile.node` adds `jq`, `openssh-client`, and `rsync` (about 2 MB total, keeping Python, `uv`, and
+  Chromium out of the Node image) so `ssh-keygen`, `jq`, and `rsync` are present during `safo-suite --check`
+  and Node test helper steps.
+
+### Version alignment plan (`zizmor` and `ruff`)
+
+Two Python-installed (`kind = "pip"`) tools in `tools.toml` currently sit slightly ahead of or between GYST pins:
+
+- `zizmor`: `tools.toml` pins `1.32.0` (`2026-11-02`), while GYST workflows currently pin `1.30.1` via
+  `zizmor-action`. `tools.toml` intentionally keeps `1.32.0` rather than downgrading a security linter or
+  editing the `[[pip_dep]]` closure out of sync with the Python 3.11-3.13 wheel lock update (`agent-47#75`).
+  Reconcile by bumping GYST workflows to `1.32.0` (after verifying zero regressions) or regenerating the
+  hash-locked `[[pip_dep]]` closure with `uv pip compile --generate-hashes --exclude-newer <7-days-ago>`.
+- `ruff`: `tools.toml` pins `0.17.5` (`2026-11-12`), while GYST `python-ci.yml` defaults to `0.17.3` and
+  GYST's own `requirements-dev.txt` pins `0.17.6`. Reconcile in the next scheduled `uv pip compile` lock bump
+  once `python-ci.yml` and `tools.toml` target the same 7-day-held release.
+
+`tests/runner/gyst-parity.sh` checks that `tools.toml` carries every required offline GYST parity tool, verifies
+the exact GYST-matched download pins (`gitleaks`, `opa`, `shellcheck`, `shfmt`, `actionlint`, `tofu`, `tflint`),
+checks profile Containerfile coverage, and supports optional live comparison against a GYST checkout (`GYST_DIR`).
+
+### Two-tier offline vs networked scanner boundary
+
+Phase 2 of every BladeRunner job runs strictly with `--network none`, `--read-only`, and `--cap-drop ALL`.
+To preserve that zero-egress guarantee, CI scanners are split into two tiers:
+
+- **Tier 1 (Offline Phase 2, baked into `tools.toml` and `py311`/`py312`/`py313`/`visual` profiles)**:
+  - **Offline local tools** that operate purely on the checked-out tree with no network access: `ruff`, `mypy`,
+    `pytest`, `pytest-xdist`, `shellcheck`, `shfmt`, `bats`, `yamllint`, `actionlint`, `zizmor --offline`,
+    `gitleaks`, `opa`, `tofu fmt`/`validate`, `tflint` offline rules, `jq`, `yq`, `openssh-client`, `rsync`,
+    and `uv` (operating on pre-installed or cached environments only).
+  - **Local CLI-only presence (`gh`)**: `gh` is installed solely for local CLI flag verification, `--help`
+    checks, and stub/mock tests. It cannot perform live GitHub API calls in Phase 2: `--network none` refuses
+    all network egress and zero GitHub credentials exist in the container.
+- **Tier 2 (Networked / DB-backed scanners, kept OUT of Phase 2 `--network none`)**:
+  - `trivy 0.76.1`: requires vulnerability databases and IaC check bundles fetched from `ghcr.io` / `check.trivy.dev`.
+  - `semgrep 1.183.0`: fetches rule packs from `semgrep.dev` and pulls a large transitive Python wheel closure.
+  - `pip-audit 2.10.1`: queries live advisory databases (`api.osv.dev`, `pypi.org`) for vulnerability resolution.
+
+GitHub Actions-only steps (`actions/checkout`, `actions/cache`, `step-security/harden-runner`) and Doppler secret
+fetches also stay out of the runner images because jobs never receive secrets here. Any future `gyst-sec`
+profile for Tier 2 scanners must refresh databases or rule bundles only at image build time or in a separate
+read-only mount outside Phase 2, never by enabling networking during Phase 2 job execution.
 
 ## The OpenSSH client (`openssh-client`, chatty-kathy#35)
 

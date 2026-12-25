@@ -28,7 +28,7 @@ check "manifest: it was collected (a non-trivial number of tools and locked pack
 # every tool the brief named, plus what the audit of python-ci, bash-ci, tofu-ci and arduino-ci found
 have_tool() { "$RT" smoke-list "$MF" | cut -f1 | grep -Fxq -- "$1"; }
 for t in git curl uv python3.11 python3.12 python3.13 node ruff mypy pytest gh shellcheck bats jq yq \
-    pytest-xdist yamllint shfmt actionlint zizmor tofu tflint arduino-cli chromium openssh-client; do
+    pytest-xdist yamllint shfmt actionlint zizmor tofu tflint arduino-cli chromium openssh-client rsync gitleaks opa; do
     check "manifest: lists $t" have_tool "$t"
 done
 check_not "manifest: guard bites on a tool that is not listed" have_tool "no-such-tool"

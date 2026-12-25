@@ -78,8 +78,8 @@ RUN set -eu; \
       ra-tools build-args /usr/share/ra-runner/tools.toml | grep -Fxq -- "$pair" || { echo "build argument differs from the manifest: ${pair%%=*}" >&2; exit 1; }; \
     done
 
-# Every apt package of the manifest at its exact version (git, curl, chromium, jq, bats, tini, fonts and the
-# unpackers the download step needs). The build fails if the archive no longer carries a pinned version.
+# Every apt package of the manifest at its exact version (git, curl, chromium, jq, openssh-client, rsync, bats,
+# tini, fonts and the unpackers the download step needs). The build fails if the archive no longer carries a pinned version.
 RUN ra-tools install-apt /usr/share/ra-runner/tools.toml \
  && ra-tools record /usr/share/ra-runner/tools.toml > /etc/ra-image-versions
 
@@ -110,7 +110,7 @@ RUN set -eu; \
     done
 
 # The CI tools of the manifest: sha256-verified downloads (shellcheck, shfmt, actionlint, gh, yq, tofu, tflint,
-# arduino-cli) into /usr/local/bin, then the Python tools (ruff, mypy, pytest, pytest-xdist, yamllint, zizmor)
+# arduino-cli, gitleaks, opa) into /usr/local/bin, then the Python tools (ruff, mypy, pytest, pytest-xdist, yamllint, zizmor)
 # into /opt/ra-tools from the hash-locked closure (--require-hashes, wheels only, no dependency resolution),
 # linked into /usr/local/bin. The network is used here at BUILD time only.
 RUN ra-tools install-downloads /usr/share/ra-runner/tools.toml /usr/local/bin \

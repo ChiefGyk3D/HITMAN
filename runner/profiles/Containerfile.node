@@ -42,7 +42,7 @@ RUN set -eu; \
     done
 
 # The apt packages of this profile at their exact manifest versions; the build fails if the archive no longer carries one.
-RUN ra-tools install-apt /usr/share/ra-runner/tools.toml ca-certificates git curl tini procps \
+RUN ra-tools install-apt /usr/share/ra-runner/tools.toml ca-certificates git curl jq openssh-client rsync tini procps \
  && ra-tools record /usr/share/ra-runner/tools.toml > /etc/ra-image-versions
 
 # Node from the digest-pinned node image. npm runs only in phase 1 of a run, with `npm ci --ignore-scripts`.
