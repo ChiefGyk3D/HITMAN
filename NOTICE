@@ -1,0 +1,11 @@
+Project HITMAN
+Copyright 2026 ChiefGyk3D
+
+This product includes software developed by ChiefGyk3D.
+
+Third-party build-time tools:
+bladerunner/runner/tools.toml specifies third-party tools (such as uv, ruff,
+shellcheck, shfmt, gitleaks, actionlint, zizmor, and related utilities) that
+are downloaded directly from their upstream releases at user container-build
+time under their respective upstream licenses. None of those third-party
+binaries are bundled in this repository.

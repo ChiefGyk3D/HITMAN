@@ -1,4 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
 """Hostile-input tests for reading and parsing the profile (semi-trusted)."""
+
 import io
 import os
 import shutil
@@ -61,7 +63,10 @@ class ReadChecks(TmpCase):
             got.append((n, len(data)))
             return data
 
-        with mock.patch.object(lint.os, "read", spy), self.assertRaises(lint.ProfileError):
+        with (
+            mock.patch.object(lint.os, "read", spy),
+            self.assertRaises(lint.ProfileError),
+        ):
             lint.lint_file(path)
         self.assertTrue(got, "guard collected nothing")
         self.assertLessEqual(sum(r for _n, r in got), lint.MAX_BYTES + 1)
@@ -90,7 +95,7 @@ class ReadChecks(TmpCase):
 
     def test_invalid_utf8_refused(self):
         with self.assertRaises(lint.ProfileError):
-            lint.lint_file(self.write("bad.toml", BASE.encode() + b'\n# \xff\xfe\n'))
+            lint.lint_file(self.write("bad.toml", BASE.encode() + b"\n# \xff\xfe\n"))
 
     def test_nul_byte_refused(self):
         with self.assertRaises(lint.ProfileError):
@@ -138,9 +143,21 @@ class ParseChecks(unittest.TestCase):
 
     def test_array_length_cap(self):
         n = lint.MAX_ARRAY
-        ok = BASE.replace('["example-private-repo"', "[" + ", ".join(f'"p{i:d}"' for i in range(n - 3)) + ', "example-private-repo"', 1)
+        ok = BASE.replace(
+            '["example-private-repo"',
+            "["
+            + ", ".join(f'"p{i:d}"' for i in range(n - 3))
+            + ', "example-private-repo"',
+            1,
+        )
         lint.lint_text(ok)
-        over = BASE.replace('["example-private-repo"', "[" + ", ".join(f'"p{i:d}"' for i in range(n + 1)) + ', "example-private-repo"', 1)
+        over = BASE.replace(
+            '["example-private-repo"',
+            "["
+            + ", ".join(f'"p{i:d}"' for i in range(n + 1))
+            + ', "example-private-repo"',
+            1,
+        )
         with self.assertRaises(lint.ProfileError):
             lint.lint_text(over)
 
@@ -169,7 +186,9 @@ class ParseChecks(unittest.TestCase):
 class CliChecks(TmpCase):
     def write_secret_profile(self):
         secret = "gh" + "p_" + "0" * 36
-        text = BASE.replace('bundle_ref = "safo-bundle-example"', f'bundle_ref = "{secret}"')
+        text = BASE.replace(
+            'bundle_ref = "safo-bundle-example"', f'bundle_ref = "{secret}"'
+        )
         return self.write("broken_secret.toml", text), secret
 
     def run_cli(self, *argv):
@@ -209,7 +228,9 @@ class CliChecks(TmpCase):
         self.assertTrue(err)
 
     def test_duplicate_key_exits_2(self):
-        path = self.write("d.toml", BASE.replace('memory = "8G"', 'memory = "8G"\nmemory = "4G"'))
+        path = self.write(
+            "d.toml", BASE.replace('memory = "8G"', 'memory = "8G"\nmemory = "4G"')
+        )
         self.assertEqual(2, self.run_cli("lint", path)[0])
 
     def test_usage_errors_exit_2(self):
@@ -240,7 +261,10 @@ class CliChecks(TmpCase):
             with self.subTest(fixture=fixture):
                 r = subprocess.run(
                     [sys.executable, "-I", "-c", runner, src, "lint", path],
-                    capture_output=True, text=True, timeout=60, check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
                 )
                 self.assertEqual(want, r.returncode, r.stdout + r.stderr)
 

@@ -10,6 +10,7 @@ would hide a prompt that does not wait for its answer. Everything the command pr
 standard output. The last line printed is "pty-answer: prompts=N answers=N". The exit code is the
 command's own, or 124 when it did not finish within SECONDS.
 """
+
 import os
 import pty
 import select
@@ -17,7 +18,9 @@ import signal
 import sys
 import time
 
-PROMPT = os.environ.get("PTY_PROMPT", "[y/N] ").encode()  # a test may wait for another prompt
+PROMPT = os.environ.get(
+    "PTY_PROMPT", "[y/N] "
+).encode()  # a test may wait for another prompt
 ANSWER = os.environ.get("PTY_ANSWER", "y").encode() + b"\n"
 
 
@@ -57,7 +60,7 @@ def main() -> int:
             prompts += 1
             os.write(master, ANSWER)
             answers += 1
-        pending = pending[-len(PROMPT):]
+        pending = pending[-len(PROMPT) :]
     _, status = os.waitpid(pid, 0)
     os.close(master)
     out.write(f"\npty-answer: prompts={prompts} answers={answers}\n".encode())

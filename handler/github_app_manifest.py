@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Create one personal GitHub App through GitHub's manifest flow."""
 
 from __future__ import annotations
@@ -155,7 +156,9 @@ def _validate_path_entry(
     if root_only:
         allowed_owners = {0}
     else:
-        allowed_owners = {os.geteuid()} if owner_only else {os.geteuid(), os.stat(os.sep).st_uid}
+        allowed_owners = (
+            {os.geteuid()} if owner_only else {os.geteuid(), os.stat(os.sep).st_uid}
+        )
     if info.st_uid not in allowed_owners or info.st_mode & 0o022:
         raise ManifestError("insecure sink command path")
     if executable and (not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111):
@@ -174,17 +177,23 @@ def _open_path(path: str, *, executable: bool = False) -> int:
     parent_fd = None
     try:
         parent_fd = os.open(os.sep, directory_flags)
-        _validate_path_entry(os.fstat(parent_fd), owner_only=False, root_only=executable)
+        _validate_path_entry(
+            os.fstat(parent_fd), owner_only=False, root_only=executable
+        )
         for part in parts[:-1]:
             next_fd = os.open(part, directory_flags, dir_fd=parent_fd)
             try:
-                _validate_path_entry(os.fstat(next_fd), owner_only=False, root_only=executable)
+                _validate_path_entry(
+                    os.fstat(next_fd), owner_only=False, root_only=executable
+                )
             except (OSError, ManifestError):
                 os.close(next_fd)
                 raise
             os.close(parent_fd)
             parent_fd = next_fd
-        fd = os.open(parts[-1], os.O_RDONLY | close_on_exec | no_follow, dir_fd=parent_fd)
+        fd = os.open(
+            parts[-1], os.O_RDONLY | close_on_exec | no_follow, dir_fd=parent_fd
+        )
         try:
             _validate_path_entry(
                 os.fstat(fd),
@@ -233,13 +242,19 @@ class CommandSink:
     def __init__(self, command: list[str]):
         if (
             len(command) != 1
-            or not all(isinstance(value, str) and value and "\x00" not in value for value in command)
+            or not all(
+                isinstance(value, str) and value and "\x00" not in value
+                for value in command
+            )
             or not os.path.isabs(command[0])
             or any(_looks_secret(value) for value in command)
         ):
             raise ManifestError("invalid sink command")
         executable = os.path.realpath(command[0])
-        if command[0] not in ALLOWED_SINK_EXECUTABLES or executable not in ALLOWED_SINK_EXECUTABLES:
+        if (
+            command[0] not in ALLOWED_SINK_EXECUTABLES
+            or executable not in ALLOWED_SINK_EXECUTABLES
+        ):
             raise ManifestError("invalid sink command")
         fd = _open_path(executable, executable=True)
         self._executable_fd = fd
@@ -304,11 +319,15 @@ class _ManifestHandler(BaseHTTPRequestHandler):
             self._reply(404, b"Not found\n")
             return
         try:
-            values = urllib.parse.parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+            values = urllib.parse.parse_qs(
+                parsed.query, keep_blank_values=True, strict_parsing=True
+            )
         except ValueError:
             self._reply(400, b"Invalid callback\n")
             return
-        if set(values) != {"code", "state"} or any(len(value) != 1 for value in values.values()):
+        if set(values) != {"code", "state"} or any(
+            len(value) != 1 for value in values.values()
+        ):
             self._reply(400, b"Invalid callback\n")
             return
         state = values["state"][0]
@@ -322,12 +341,17 @@ class _ManifestHandler(BaseHTTPRequestHandler):
         flow.code = code
         self._reply(200, b"GitHub App created. You may close this tab.\n")
 
-    def _reply(self, status: int, body: bytes, content_type: str = "text/plain; charset=utf-8"):
+    def _reply(
+        self, status: int, body: bytes, content_type: str = "text/plain; charset=utf-8"
+    ):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; form-action https://github.com")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; script-src 'unsafe-inline'; form-action https://github.com",
+        )
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
@@ -374,10 +398,10 @@ class ManifestFlow:
         action = f"{GITHUB_NEW_APP}?{urllib.parse.urlencode({'state': self.state})}"
         manifest_text = json.dumps(manifest, separators=(",", ": "))
         form_page = (
-            "<!doctype html><meta charset=\"utf-8\"><title>GitHub App manifest</title>"
-            f"<form method=\"post\" action=\"{html.escape(action, quote=True)}\">"
-            f"<input type=\"hidden\" name=\"manifest\" value=\"{html.escape(manifest_text, quote=True)}\">"
-            "<noscript><button type=\"submit\">Continue to GitHub</button></noscript></form>"
+            '<!doctype html><meta charset="utf-8"><title>GitHub App manifest</title>'
+            f'<form method="post" action="{html.escape(action, quote=True)}">'
+            f'<input type="hidden" name="manifest" value="{html.escape(manifest_text, quote=True)}">'
+            '<noscript><button type="submit">Continue to GitHub</button></noscript></form>'
             "<script>document.forms[0].submit()</script>"
         ).encode()
         try:
@@ -385,7 +409,9 @@ class ManifestFlow:
             try:
                 self._launch_directory = tempfile.mkdtemp(prefix="github-app-manifest-")
                 launch_path = os.path.join(self._launch_directory, "launch.html")
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+                flags = (
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+                )
                 fd = os.open(launch_path, flags, 0o600)
             finally:
                 os.umask(prior_umask)
@@ -425,7 +451,16 @@ class ManifestFlow:
 
 def _looks_secret(value: str) -> bool:
     folded = value.casefold()
-    markers = ("private-key", "private_key", "client-secret", "client_secret", "webhook-secret", "webhook_secret", "password", "token=")
+    markers = (
+        "private-key",
+        "private_key",
+        "client-secret",
+        "client_secret",
+        "webhook-secret",
+        "webhook_secret",
+        "password",
+        "token=",
+    )
     known_shapes = (
         r"gh[pousr]_[A-Za-z0-9_]{20,}",
         r"github_pat_[A-Za-z0-9_]{20,}",
@@ -443,7 +478,9 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--name", required=True, help="GitHub App name")
     parser.add_argument("--url", required=True, help="public project URL")
-    parser.add_argument("--sink-cmd", required=True, metavar="FILE", help="path to a JSON argv array")
+    parser.add_argument(
+        "--sink-cmd", required=True, metavar="FILE", help="path to a JSON argv array"
+    )
     return parser
 
 

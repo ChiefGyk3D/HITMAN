@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Security-boundary tests for the personal GitHub App manifest helper."""
 
 import contextlib
@@ -75,30 +76,48 @@ def conversion_document():
 
 class MemoryConversionTests(unittest.TestCase):
     def test_duplicate_response_key_is_refused(self):
-        body = conversion_document().decode().replace(
-            '"pem": "private-key-marker"',
-            '"pem": "first-marker", "pem": "private-key-marker"',
-        ).encode()
-        with self.assertRaisesRegex(manifest.ManifestError, "invalid conversion response"):
-            manifest.convert_manifest("code", lambda _item: None, opener=MemoryOpener(body))
+        body = (
+            conversion_document()
+            .decode()
+            .replace(
+                '"pem": "private-key-marker"',
+                '"pem": "first-marker", "pem": "private-key-marker"',
+            )
+            .encode()
+        )
+        with self.assertRaisesRegex(
+            manifest.ManifestError, "invalid conversion response"
+        ):
+            manifest.convert_manifest(
+                "code", lambda _item: None, opener=MemoryOpener(body)
+            )
 
     def test_fixed_https_request_and_secret_partition_without_socket(self):
         opener = MemoryOpener(conversion_document())
         captured = []
-        result = manifest.convert_manifest("one-time-code", captured.append, opener=opener)
+        result = manifest.convert_manifest(
+            "one-time-code", captured.append, opener=opener
+        )
         request, timeout = opener.requests[0]
-        self.assertEqual("https://api.github.com/app-manifests/one-time-code/conversions", request.full_url)
+        self.assertEqual(
+            "https://api.github.com/app-manifests/one-time-code/conversions",
+            request.full_url,
+        )
         self.assertEqual("POST", request.method)
         self.assertEqual(manifest.HTTP_TIMEOUT, timeout)
         self.assertEqual(list(SECRET_VALUES.items()), captured)
-        self.assertEqual((123, "example-app", "Iv1.example"), (result.app_id, result.slug, result.client_id))
+        self.assertEqual(
+            (123, "example-app", "Iv1.example"),
+            (result.app_id, result.slug, result.client_id),
+        )
         self.assertFalse(any(value in repr(result) for value in SECRET_VALUES.values()))
 
     def test_non_https_endpoint_is_refused_without_transport(self):
         opener = MemoryOpener(conversion_document())
         with self.assertRaises(manifest.ManifestError):
             manifest.convert_manifest(
-                "code", lambda _item: None,
+                "code",
+                lambda _item: None,
                 conversion_base="http://api.github.com/app-manifests",
                 opener=opener,
             )
@@ -113,7 +132,9 @@ class MemoryConversionTests(unittest.TestCase):
             None,
         )
         opener = MemoryOpener(b"", failure=redirect)
-        with self.assertRaisesRegex(manifest.ManifestError, "manifest conversion failed"):
+        with self.assertRaisesRegex(
+            manifest.ManifestError, "manifest conversion failed"
+        ):
             manifest.convert_manifest("code", lambda _item: None, opener=opener)
         self.assertEqual(1, len(opener.requests))
 
@@ -207,8 +228,13 @@ class ConversionTests(ServerCase):
     def test_conversion_posts_once_to_fixed_https_origin_and_extracts_secrets(self):
         captured = []
         opener = self.opener()
-        result = manifest.convert_manifest("one-time-code", captured.append, opener=opener)
-        self.assertEqual(["https://api.github.com/app-manifests/one-time-code/conversions"], opener.seen_urls)
+        result = manifest.convert_manifest(
+            "one-time-code", captured.append, opener=opener
+        )
+        self.assertEqual(
+            ["https://api.github.com/app-manifests/one-time-code/conversions"],
+            opener.seen_urls,
+        )
         self.assertEqual(1, len(FakeGitHubHandler.requests))
         path, headers, body = FakeGitHubHandler.requests[0]
         self.assertEqual("/app-manifests/one-time-code/conversions", path)
@@ -216,13 +242,17 @@ class ConversionTests(ServerCase):
         self.assertEqual("application/vnd.github+json", headers["Accept"])
         self.assertEqual(manifest.USER_AGENT, headers["User-Agent"])
         self.assertEqual(list(SECRET_VALUES.items()), captured)
-        self.assertEqual((123, "example-app", "Iv1.example"), (result.app_id, result.slug, result.client_id))
+        self.assertEqual(
+            (123, "example-app", "Iv1.example"),
+            (result.app_id, result.slug, result.client_id),
+        )
 
     def test_non_https_conversion_url_is_refused_before_transport(self):
         opener = self.opener()
         with self.assertRaises(manifest.ManifestError):
             manifest.convert_manifest(
-                "code", lambda _item: None,
+                "code",
+                lambda _item: None,
                 conversion_base="http://api.github.com/app-manifests",
                 opener=opener,
             )
@@ -302,7 +332,9 @@ class CallbackTests(unittest.TestCase):
 
     def test_second_callback_is_refused(self):
         flow, thread = self.start_flow()
-        self.assertEqual(200, self.request(flow, "/callback?code=first&state=fixed-state")[0])
+        self.assertEqual(
+            200, self.request(flow, "/callback?code=first&state=fixed-state")[0]
+        )
         thread.join(2)
         with self.assertRaises((ConnectionRefusedError, ConnectionResetError, OSError)):
             self.request(flow, "/callback?code=second&state=fixed-state")
@@ -345,7 +377,7 @@ class SinkAndCliTests(unittest.TestCase):
     def write_python_wrapper(self, directory):
         path = os.path.join(directory, "python-wrapper")
         with open(path, "w", encoding="utf-8") as stream:
-            stream.write(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n")
+            stream.write(f'#!/bin/sh\nexec {sys.executable} "$@"\n')
         os.chmod(path, 0o700)
         return path
 
@@ -366,7 +398,9 @@ class SinkAndCliTests(unittest.TestCase):
         identity = manifest.AppIdentity(123, "example-app", "Iv1.example")
         output = io.StringIO()
         with (
-            mock.patch.object(manifest.CommandSink, "from_file", return_value=lambda _item: None),
+            mock.patch.object(
+                manifest.CommandSink, "from_file", return_value=lambda _item: None
+            ),
             mock.patch.object(manifest, "ManifestFlow", FakeFlow),
             mock.patch.object(manifest.webbrowser, "open", return_value=False),
             mock.patch.object(manifest, "convert_manifest", return_value=identity),
@@ -405,7 +439,9 @@ class SinkAndCliTests(unittest.TestCase):
             mock.patch.object(
                 manifest.os,
                 "chmod",
-                side_effect=AssertionError("launch permissions must be set at creation"),
+                side_effect=AssertionError(
+                    "launch permissions must be set at creation"
+                ),
             ),
         ):
             flow = manifest.ManifestFlow(
@@ -413,18 +449,24 @@ class SinkAndCliTests(unittest.TestCase):
                 app_url="https://example.invalid/app",
                 state="fixed-state",
             )
-        launch_path = urllib.request.url2pathname(urllib.parse.urlsplit(flow.start_url).path)
+        launch_path = urllib.request.url2pathname(
+            urllib.parse.urlsplit(flow.start_url).path
+        )
         launch_directory = os.path.dirname(launch_path)
         self.assertEqual(0o600, os.stat(launch_path).st_mode & 0o777)
         self.assertEqual(0o700, os.stat(launch_directory).st_mode & 0o777)
         with open(launch_path, encoding="utf-8") as stream:
             text = stream.read()
-        self.assertIn('action="https://github.com/settings/apps/new?state=fixed-state"', text)
-        self.assertIn('&quot;administration&quot;: &quot;write&quot;', text)
+        self.assertIn(
+            'action="https://github.com/settings/apps/new?state=fixed-state"', text
+        )
+        self.assertIn("&quot;administration&quot;: &quot;write&quot;", text)
         flow.close()
         self.assertFalse(os.path.exists(launch_directory))
 
-    def test_close_is_idempotent_after_external_launch_directory_removal_without_socket(self):
+    def test_close_is_idempotent_after_external_launch_directory_removal_without_socket(
+        self,
+    ):
         class FakeServer:
             server_port = 12345
 
@@ -440,7 +482,9 @@ class SinkAndCliTests(unittest.TestCase):
                 app_url="https://example.invalid/app",
                 state="fixed-state",
             )
-        launch_path = urllib.request.url2pathname(urllib.parse.urlsplit(flow.start_url).path)
+        launch_path = urllib.request.url2pathname(
+            urllib.parse.urlsplit(flow.start_url).path
+        )
         launch_directory = os.path.dirname(launch_path)
         shutil.rmtree(launch_directory)
 
@@ -473,7 +517,9 @@ class SinkAndCliTests(unittest.TestCase):
 
             with (
                 mock.patch.object(manifest, "_ManifestHTTPServer", FakeServer),
-                mock.patch.object(manifest.tempfile, "mkdtemp", return_value=launch_directory),
+                mock.patch.object(
+                    manifest.tempfile, "mkdtemp", return_value=launch_directory
+                ),
                 mock.patch.object(manifest.os, "open", side_effect=fail_launch_file),
                 self.assertRaises(PermissionError),
             ):
@@ -488,7 +534,9 @@ class SinkAndCliTests(unittest.TestCase):
         with self.private_directory() as directory:
             real = os.path.join(directory, "real")
             os.mkdir(real)
-            with open(os.path.join(real, "command.json"), "w", encoding="utf-8") as stream:
+            with open(
+                os.path.join(real, "command.json"), "w", encoding="utf-8"
+            ) as stream:
                 json.dump([sys.executable], stream)
             linked = os.path.join(directory, "linked")
             os.symlink(real, linked)
@@ -522,8 +570,12 @@ class SinkAndCliTests(unittest.TestCase):
                 return real_open_path(candidate, executable=executable)
 
             with (
-                mock.patch.object(manifest, "ALLOWED_SINK_EXECUTABLES", ("/usr/bin/true",)),
-                mock.patch.object(manifest, "_open_path", side_effect=open_test_executable),
+                mock.patch.object(
+                    manifest, "ALLOWED_SINK_EXECUTABLES", ("/usr/bin/true",)
+                ),
+                mock.patch.object(
+                    manifest, "_open_path", side_effect=open_test_executable
+                ),
             ):
                 sink = manifest.CommandSink.from_file(command_file)
             sink(("pem", "sink-secret-marker"))
@@ -537,10 +589,15 @@ class SinkAndCliTests(unittest.TestCase):
             return real_open_path(candidate, executable=executable)
 
         for executable in ("/usr/bin/ssh", "/usr/bin/true"):
-            with self.subTest(executable=executable), self.private_directory() as directory:
+            with (
+                self.subTest(executable=executable),
+                self.private_directory() as directory,
+            ):
                 path = self.write_command(directory, executable)
                 with (
-                    mock.patch.object(manifest, "_open_path", side_effect=open_test_executable),
+                    mock.patch.object(
+                        manifest, "_open_path", side_effect=open_test_executable
+                    ),
                     self.assertRaises(manifest.ManifestError),
                 ):
                     manifest.CommandSink.from_file(path)
@@ -574,10 +631,15 @@ class SinkAndCliTests(unittest.TestCase):
             "/usr/bin/env",
             "/usr/bin/awk",
         ):
-            with self.subTest(executable=executable), self.private_directory() as directory:
+            with (
+                self.subTest(executable=executable),
+                self.private_directory() as directory,
+            ):
                 path = self.write_command(directory, executable)
                 with (
-                    mock.patch.object(manifest, "_open_path", side_effect=open_test_executable),
+                    mock.patch.object(
+                        manifest, "_open_path", side_effect=open_test_executable
+                    ),
                     self.assertRaises(manifest.ManifestError),
                 ):
                     manifest.CommandSink.from_file(path)
@@ -596,7 +658,9 @@ class SinkAndCliTests(unittest.TestCase):
 
             with (
                 mock.patch.object(manifest, "ALLOWED_SINK_EXECUTABLES", (executable,)),
-                mock.patch.object(manifest, "_open_path", side_effect=open_test_executable),
+                mock.patch.object(
+                    manifest, "_open_path", side_effect=open_test_executable
+                ),
                 self.assertRaises(manifest.ManifestError),
             ):
                 manifest.CommandSink.from_file(path)
@@ -613,7 +677,9 @@ class SinkAndCliTests(unittest.TestCase):
         if info.st_uid == 0:
             info.st_uid = 1
         with self.assertRaises(manifest.ManifestError):
-            manifest._validate_path_entry(info, owner_only=False, root_only=True, executable=True)
+            manifest._validate_path_entry(
+                info, owner_only=False, root_only=True, executable=True
+            )
 
     def test_group_or_world_writable_command_file_is_refused(self):
         for mode in (0o620, 0o602):
@@ -627,7 +693,9 @@ class SinkAndCliTests(unittest.TestCase):
         with self.private_directory() as directory:
             path = self.write_command(directory)
             with (
-                mock.patch.object(manifest.os, "geteuid", return_value=os.geteuid() + 1),
+                mock.patch.object(
+                    manifest.os, "geteuid", return_value=os.geteuid() + 1
+                ),
                 self.assertRaises(manifest.ManifestError),
             ):
                 manifest.CommandSink.from_file(path)
@@ -702,7 +770,9 @@ class SinkAndCliTests(unittest.TestCase):
 
             with (
                 mock.patch.object(manifest, "ALLOWED_SINK_EXECUTABLES", (executable,)),
-                mock.patch.object(manifest, "_open_path", side_effect=open_test_executable),
+                mock.patch.object(
+                    manifest, "_open_path", side_effect=open_test_executable
+                ),
             ):
                 sink = manifest.CommandSink.from_file(path)
             replacement = os.path.join(directory, "replacement")
@@ -714,13 +784,29 @@ class SinkAndCliTests(unittest.TestCase):
 
     def test_uid_zero_executable_metadata_is_accepted(self):
         info = mock.Mock(st_uid=0, st_mode=stat.S_IFREG | 0o755)
-        manifest._validate_path_entry(info, owner_only=False, root_only=True, executable=True)
+        manifest._validate_path_entry(
+            info, owner_only=False, root_only=True, executable=True
+        )
 
     def test_cli_refuses_missing_sink_command_and_secret_shaped_argument(self):
         for argv in (
             ["--name", "example-app", "--url", "https://example.invalid/app"],
-            ["--name", "private-key-marker", "--url", "https://example.invalid/app", "--sink-cmd", "/x"],
-            ["--name", "gh" + "p_" + "a" * 36, "--url", "https://example.invalid/app", "--sink-cmd", "/x"],
+            [
+                "--name",
+                "private-key-marker",
+                "--url",
+                "https://example.invalid/app",
+                "--sink-cmd",
+                "/x",
+            ],
+            [
+                "--name",
+                "gh" + "p_" + "a" * 36,
+                "--url",
+                "https://example.invalid/app",
+                "--sink-cmd",
+                "/x",
+            ],
         ):
             with self.subTest(argv=argv):
                 out, err = io.StringIO(), io.StringIO()

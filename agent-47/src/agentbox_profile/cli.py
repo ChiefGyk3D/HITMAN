@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Command line: python -I -m agentbox_profile.cli lint PATH
 
 Exit codes: 0 no errors (warnings may print), 1 findings, 2 the profile could
@@ -5,6 +6,7 @@ not be read or parsed, or bad usage. Output lines are `RULE key: message`
 (warnings carry a `warn ` prefix). Values from the profile are never printed.
 There are deliberately no options: nothing here can loosen a limit.
 """
+
 import sys
 
 from . import lint

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Unit and hostile-input tests for bladerunner/runner/ra-build-requires."""
 
 import os

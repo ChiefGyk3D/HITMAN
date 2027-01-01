@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Manual runner-laptop smoke test. UNTESTED in CI. Usage: script SSH_DESTINATION
 set -euo pipefail
 

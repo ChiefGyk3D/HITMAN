@@ -1,5 +1,6 @@
-# Combined Phase 1 CI workflow (bladerunner shell + agent-47 python/security).
-# Phase 2 will reorganize paths and re-pin GYST callers to the latest release.
+# Consolidated CI for Project HITMAN (bladerunner shell + agent-47/handler Python + security).
+# Reusable workflows live in ChiefGyk3D/git-your-ship-together (GYST); this file sets only
+# repository-specific inputs and the required `gate / CI green` status check.
 name: CI
 
 on:
@@ -7,11 +8,10 @@ on:
     branches: [main]
   pull_request:
   schedule:
-    - cron: '0 6 * * 1'
+    - cron: '0 6 * * 1'   # weekly, so new advisories surface and the full Python matrix runs
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -24,56 +24,60 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: read   # reads the PR changed-file list from the API, never the checkout
     outputs:
       docs-only: ${{ steps.c.outputs.docs-only }}
     steps:
       - id: c
-        uses: ChiefGyk3D/git-your-ship-together/.github/actions/classify-changes@b277b4832b81bd8c89caeb060c529d5f9bcf8ef0 # v1.44.0
+        uses: ChiefGyk3D/git-your-ship-together/.github/actions/classify-changes@9564b0f9c644483801be38fc774b64358a36245c # v1.46.0
         with:
           docs-only-patterns: |
-            docs/**/*.md
             *.md
+            docs/**/*.md
+            safehouse/docs/**/*.md
+            **/README.md
 
   shell:
     needs: classify
     if: needs.classify.outputs.docs-only != 'true'
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/bash-ci.yml@b277b4832b81bd8c89caeb060c529d5f9bcf8ef0 # v1.44.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/bash-ci.yml@9564b0f9c644483801be38fc774b64358a36245c # v1.46.0
     permissions:
       contents: read
       pull-requests: read
     with:
-      paths: "client"
+      paths: "bladerunner/client"
+      workflow-lint: false   # python-ci already runs actionlint and zizmor over .github/workflows
       egress-policy: block
 
   python:
     needs: classify
     if: needs.classify.outputs.docs-only != 'true'
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@b277b4832b81bd8c89caeb060c529d5f9bcf8ef0 # v1.44.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@9564b0f9c644483801be38fc774b64358a36245c # v1.46.0
     permissions:
       contents: read
-      id-token: write
       pull-requests: read
+      id-token: write        # declared by python-ci.yml (OIDC); GitHub requires caller parity
     with:
-      python-versions: '["3.11", "3.12", "3.13", "3.14"]'
-      pr-python-versions: '["3.11", "3.14"]'
-      install-command: python -m pip --version
+      python-versions: '["3.12", "3.13", "3.14"]'
+      pr-python-versions: '["3.12", "3.14"]'
+      install-command: python -m pip --version   # stdlib only: nothing to install
       test-command: python -I -m unittest discover -s tests
+      xdist: false           # stdlib unittest suite does not use pytest-xdist
       docker-build: false
       egress-policy: block
 
   security:
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/security.yml@b277b4832b81bd8c89caeb060c529d5f9bcf8ef0 # v1.44.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/security.yml@9564b0f9c644483801be38fc774b64358a36245c # v1.46.0
     permissions:
       contents: read
       security-events: write
       pull-requests: write
       id-token: write
     with:
-      advanced-security: "false"
-      codeql-languages: python
-      gitleaks-upload-sarif: false
-      pip-audit-requirements: ""
+      advanced-security: "true"
+      gitleaks-upload-sarif: true
+      codeql-languages: python,actions
+      pip-audit-requirements: ""   # no third-party Python dependencies
       scorecard: false
       egress-policy: block
 
@@ -81,8 +85,8 @@ jobs:
     name: CI green
     if: always()
     needs: [classify, shell, python, security]
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/ci-gate.yml@b277b4832b81bd8c89caeb060c529d5f9bcf8ef0 # v1.44.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/ci-gate.yml@9564b0f9c644483801be38fc774b64358a36245c # v1.46.0
     permissions: {}
     with:
       needs-json: ${{ toJSON(needs) }}
-      deliberate-skips: ${{ needs.classify.outputs.docs-only == 'true' && '["shell","python"]' || '[]' }}
+      deliberate-skips: ${{ needs.classify.outputs.docs-only == 'true' && '["shell", "python"]' || '[]' }}

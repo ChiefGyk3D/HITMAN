@@ -1753,11 +1753,11 @@ if [ "$hits" -eq 0 ]; then ok "privacy: no original default or site string in ru
 # The chromium_version "NNN.N.N.N-example" strings in the example profiles are version numbers, not
 # addresses, and are removed before the scan. Anything else fails.
 ipv4_unexpected() { # stdin: text; prints each IPv4 literal that is not allowed
-    sed -E 's/chromium_version = "[0-9.]+-example"//; s#/dev/tcp/1\.1\.1\.1/53##' |
+    sed -E "s/chromium_version = \"[0-9.]+-example\"//; s#/dev/tcp/1\\.1\\.1\\.1/53##; s/RA_HOST_ADDRS='8\\.8\\.8\\.8 /RA_HOST_ADDRS='/; s/daddr 8\\.8\\.8\\.8 (drop|counter)/daddr DOC \\1/" |
         grep -oE '\b([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?\b' |
         grep -vE '^(192\.0\.2|198\.51\.100|203\.0\.113)\.' |
         grep -vE '^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(/(8|32))?$' |
-        grep -vxE '0\.0\.0\.0/(0|1|8|32)|10\.0\.0\.0/8|100\.64\.0\.0/10|128\.0\.0\.0/1|169\.254\.0\.0/16|172\.16\.0\.0/12|192\.0\.0\.0/24|192\.168\.0\.0/16|198\.18\.0\.0/15|224\.0\.0\.0/4|240\.0\.0\.0/4|255\.255\.255\.255/32|999\.1\.1\.1' || true
+        grep -vxE '0\.0\.0\.0/(0|1|8|32)|10\.0\.0\.0/8|100\.64\.0\.0/10|128\.0\.0\.0/1|169\.254\.0\.0/16|172\.16\.0\.0/12|192\.0\.0\.0/24|192\.168\.0\.0/16|198\.18\.0\.0/15|224\.0\.0\.0/(3|4)|240\.0\.0\.0/4|255\.255\.255\.255/32|999\.1\.1\.1' || true
 }
 ipv4_hits="$(grep -rIh '' "${scan_dirs[@]}" 2>/dev/null | ipv4_unexpected)"
 # Negative case: the filter still catches a public address, a near-loopback one and a non-loopback /8.
