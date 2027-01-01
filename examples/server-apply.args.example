@@ -1,0 +1,33 @@
+# Example --args-file for runner/server/apply-server.sh. PLACEHOLDERS ONLY: documentation addresses and
+# made-up values. Copy it, replace every value with your measured ones, never commit the real file.
+# One "--flag value" per line (a # line is a comment). The file is data, never sourced. On the server it must be
+# owned by root and not writable by others (docs/runner/ai-server-apply.md installs it that way).
+# --apply, --status, --removal, --ack-manual-connector-test, --ack-apt-service-hooks, --allow-global-ipv6 and --ack-package-plan stay on the command line.
+
+--expect-host example-host
+--key-file /root/ra-server/runner.pub
+--from 192.0.2.10
+--resolver 198.51.100.53
+--image-tag localhost/ra-runner:1
+--ollama-port 11434
+--ollama-port 11435
+
+# The running model-server service(s); the script reads them, never changes or restarts them. One line per unit.
+--ai-unit model-server.service
+# What the model server keeps for itself: each at least 10 percent of the host. The CI limits below are refused
+# unless memory-max <= memory - reserve - OS headroom and cpu-quota <= CPU capacity - reserve.
+--ai-memory-reserve 32G
+--ai-cpu-reserve 400%
+
+# CI ceilings for the runner's user slice (measured numbers, no defaults).
+--ci-cpu-weight 20
+--ci-memory-high 24G
+--ci-memory-max 28G
+--ci-tasks-max 4096
+--ci-cpu-quota 800%
+
+# Admission: the entrypoint answers "busy" (exit 75) above these.
+--max-jobs 2
+--mem-budget-mb 8192
+--cpu-budget 4
+--load-guard 8

@@ -1,0 +1,103 @@
+# Example box profile. PLACEHOLDERS ONLY.
+#
+# A real profile is private: it holds addresses and names, so it is never
+# committed to any repository. Copy this file outside the repo, replace every
+# value, then run:
+#   python -I -m agentbox_profile.cli lint /path/to/your.profile.toml
+#
+# Values here are the documented example values (example.invalid names and the
+# 192.0.2.0/24, 198.51.100.0/24 and 203.0.113.0/24 documentation ranges).
+# The profile holds references and names, never secret values.
+
+[box]
+name = "agentbox-example"
+role_set = ["runner", "agent", "diag"]   # runner | agent | diag | local_model | kvm_host
+placement = "shared_vlan"                # shared_vlan | own_vlan
+
+[accounts]
+admin = "boxadmin"
+runner = "boxrunner"
+agent = "boxagent"
+diag = "boxdiag"
+mint = "boxmint"          # only with github.token_source = "doppler_mint"
+
+[network]
+connector_addresses = ["192.0.2.10", "192.0.2.0/28"]
+box_address = "198.51.100.20"             # or "dhcp"
+dns_resolver = "198.51.100.1"
+vlan_subnet = "198.51.100.0/24"
+# Bare hostnames only: no scheme, no wildcard, no IP literals.
+agent_allow_hosts = ["api.example.invalid", "git.example.invalid"]
+
+[[network.named_private_hosts]]
+host = "models.example.invalid"
+port = 11434
+why = "model endpoint for the optional local model"
+
+[ssh]
+# File NAMES of public keys, resolved by the deploy tooling. No paths.
+admin_pubkey_file = "admin.pub"
+runner_pubkey_file = "runner.pub"
+diag_pubkey_file = "diag.pub"
+agent_pubkey_file = "agent.pub"
+
+[disk]
+encrypted = true
+unlock_method = "manual"                  # manual | host | tpm | remote
+
+[updates]
+unattended = "security"
+auto_reboot = false                       # must stay false
+
+[runner]
+max_jobs = 2
+cpus = 4
+memory = "8G"
+timeout_s = 3600
+net_helper = "net-helper-example"
+
+[image.pins]
+uv_version = "1.2.3"
+base_image_digests = ["sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
+chromium_version = "100.0.0.1-example"
+
+[claude]
+login_mode = "setup_token"                # subscription (warns) | setup_token | api_key
+remote_control = false                    # true needs login_mode = "subscription"
+spawn_mode = "worktree"                   # worktree | same-dir
+max_budget_usd = 5.0
+schedule_mode = "timers"                  # timers | cloud_light | both
+
+[github]
+app_id = 123456
+installation_id = 7654321
+repos = ["example-owner/example-repo"]    # named repos only, no wildcards
+permissions = ["contents:write", "pull_requests:write", "issues:write", "metadata:read"]
+token_source = "doppler_mint"             # broker | doppler_mint | manual
+
+[doppler]
+project = "example-project"
+environment = "dev"                       # prd needs the owner's explicit say-so
+config = "dev_agentbox"
+token_max_age = "24h"
+# prd_confirmed_by_owner = false          # optional; unlocks prd only when true
+
+[safo]
+mode = "bundle"                           # bundle | full | none
+bundle_ref = "safo-bundle-example"
+
+[never_on_box]
+# Literal, case-insensitive substrings the linter refuses in any other value.
+patterns = ["example-private-repo", "corpus-example/", "N0CALL-LIVE"]
+
+[box_deny]
+paths = ["private-example/", "secrets-example/"]
+
+[local_model]
+enabled = false
+# endpoint_host = "models.example.invalid"
+# endpoint_port = 11434
+# models = ["model-example"]
+
+[observability]
+alert_channel = "ops-alerts-example"      # a NAME, never a URL

@@ -1,0 +1,13 @@
+# Test-run leftovers: the runner test harness makes its temp directories beside the tests and
+# removes them itself; a killed run can leave one behind.
+tests/runner/ra-test.*/
+tests/runner/ra-mutation.*/
+__pycache__/
+*.pyc
+tests/_work/
+*.egg-info/
+build/
+dist/
+# real profiles are private and never committed
+*.profile.toml
+!examples/*.example.toml
