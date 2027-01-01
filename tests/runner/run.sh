@@ -519,9 +519,11 @@ EP="$T/entrypoint-test-defaults"
 # Admission uses absolute tools. Route stat through the existing ownership stub.
 for tool in realpath dirname ls grep getent id env awk; do ln -s "/usr/bin/$tool" "$EPSTUB/$tool"; done
 # Only the copy keeps fixture settings and skips the host configuration.
-sed -e '/# seam:settings$/c\HOST_SETTINGS=()' -e "s|/etc/ra-runner.conf|$T/no-host.conf|g" \
+sed -e '/# seam:settings$/c\HOST_SETTINGS=()' -e '/# seam:admission$/c\ADMISSION_CONFIG="${RA_ADMISSION_CONFIG:-/etc/ra-runner/admission.conf}"' \
+    -e "s|/etc/ra-runner.conf|$T/no-host.conf|g" \
     -e "s|^BIN=.*\$|BIN=$EPSTUB|" -e "s|/etc/ra-runner/admission.defaults|$TRUSTED_DEFAULTS|" "$EP_PROD" >"$EP"
 grep -qxF 'HOST_SETTINGS=()' "$EP" || { bad "entrypoint: missing settings seam"; exit 1; }
+grep -qxF 'ADMISSION_CONFIG="${RA_ADMISSION_CONFIG:-/etc/ra-runner/admission.conf}"' "$EP" || { bad "entrypoint: missing admission seam"; exit 1; }
 chmod +x "$EP"
 cat >"$EPSTUB/stat" <<EOF
 #!/bin/sh

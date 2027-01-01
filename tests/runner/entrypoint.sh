@@ -47,14 +47,15 @@ mkdir -p "$T/defaults"
 chmod 0644 "$DEFAULTS"
 # Keep production settings intact in the trust tests. Redirect all paths into the sandbox.
 CONF="$T/ra-runner.conf"
-EPCONF="$T/entrypoint-conf"
-sed -e "s|/etc/ra-runner/admission.defaults|$DEFAULTS|" -e "s|^BIN=.*\$|BIN=$STUB|" \
-    -e "s|/etc/ra-runner.conf|$CONF|g" -e "s|/srv/ra-runner|$T/default-base|g" "$EP_PROD" >"$EPCONF"
-chmod +x "$EPCONF"
 NOCONFIG="$T/no-such-admission.conf"
+EPCONF="$T/entrypoint-conf"
+sed -e "s|/etc/ra-runner/admission.conf|$NOCONFIG|" -e "s|/etc/ra-runner/admission.defaults|$DEFAULTS|" \
+    -e "s|^BIN=.*\$|BIN=$STUB|" -e "s|/etc/ra-runner.conf|$CONF|g" \
+    -e "s|/srv/ra-runner|$T/default-base|g" "$EP_PROD" >"$EPCONF"
+chmod +x "$EPCONF"
 export XDG_RUNTIME_DIR="$T/runtime"
 configured() {
-    env -u RA_BASE PATH="$STUB:$PATH" RA_ADMISSION_CONFIG="$NOCONFIG" "$@" bash "$EPCONF"
+    env -u RA_BASE -u RA_ADMISSION_CONFIG PATH="$STUB:$PATH" "$@" bash "$EPCONF"
 }
 check_not "env: no test variables in the shipped entrypoint" grep -n 'RA_TEST_' "$EP_PROD"
 FORGED_BASE="$T/envforged"
@@ -62,12 +63,24 @@ mkdir -p "$T/default-base/jobs" "$FORGED_BASE/jobs/c000000000000099"
 rc_is "env: the former switch cannot enable a forged base" 0 \
     configured RA_TEST_ALLOW_ENV=1 RA_BASE="$FORGED_BASE" SSH_ORIGINAL_COMMAND="exists c000000000000099"
 check "env: the forged job stays invisible" grep -qx gone <<<"$OUT"
+FORGED_ADMISSION="$T/forged-admission.conf"
+printf 'RA_UNKNOWN_FORGED=1\n' >"$FORGED_ADMISSION"
+chmod 0644 "$FORGED_ADMISSION"
+rc_is "env: a forged RA_ADMISSION_CONFIG in the environment is ignored" 0 \
+    configured RA_ADMISSION_CONFIG="$FORGED_ADMISSION" SSH_ORIGINAL_COMMAND=ping
+EPCONF_STRICT="$T/entrypoint-conf-strict"
+sed -e "s|$NOCONFIG|$FORGED_ADMISSION|" "$EPCONF" >"$EPCONF_STRICT"
+chmod +x "$EPCONF_STRICT"
+rc_is "env: forged RA_ADMISSION_CONFIG pointing at admission.defaults cannot bypass host admission.conf" 2 \
+    env -u RA_BASE PATH="$STUB:$PATH" RA_ADMISSION_CONFIG="$DEFAULTS" SSH_ORIGINAL_COMMAND=ping bash "$EPCONF_STRICT"
 
 # Other tests supply per-request settings and simulated procfs only in this copy.
 EP="$T/entrypoint"
 sed -e '/# seam:settings$/c\HOST_SETTINGS=()' -e '/# seam:proc$/c\PROC_ROOT="${RA_PROC_ROOT:-/proc}"' \
+    -e '/# seam:admission$/c\ADMISSION_CONFIG="${RA_ADMISSION_CONFIG:-/etc/ra-runner/admission.conf}"' \
     -e "s|$CONF|$T/no-host.conf|g" "$EPCONF" >"$EP"
 grep -qxF 'HOST_SETTINGS=()' "$EP" || { bad "entrypoint: missing settings seam"; exit 1; }
+grep -qxF 'ADMISSION_CONFIG="${RA_ADMISSION_CONFIG:-/etc/ra-runner/admission.conf}"' "$EP" || { bad "entrypoint: missing admission seam"; exit 1; }
 chmod +x "$EP"
 new_base() { mkdir -p "$T/$1/jobs" "$T/$1/locks"; printf '%s\n' "$T/$1"; }
 new_job() { mkdir -p "$1/jobs/$2/src" "$1/jobs/$2/deps" "$1/jobs/$2/cache" "$1/jobs/$2/host"; }

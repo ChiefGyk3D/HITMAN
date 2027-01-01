@@ -185,9 +185,11 @@ def main() -> int:
         max_total = min(MAX_TOTAL, int(sys.argv[3]))
     archive_path = pathlib.Path(sys.argv[1])
     destination = pathlib.Path(sys.argv[2])
+    may_clean_dest = False
     try:
         if destination.is_symlink() or not destination.is_dir() or any(destination.iterdir()):
             raise Refused
+        may_clean_dest = True
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             with tarfile.open(archive_path, "r:") as archive:
@@ -199,10 +201,11 @@ def main() -> int:
     except BaseException as error:
         if isinstance(error, (KeyboardInterrupt, SystemExit)):
             raise
-        try:
-            shutil.rmtree(destination)
-        except OSError:
-            pass
+        if may_clean_dest:
+            try:
+                shutil.rmtree(destination)
+            except OSError:
+                pass
         print(REFUSAL, file=sys.stderr)
         return 2
 

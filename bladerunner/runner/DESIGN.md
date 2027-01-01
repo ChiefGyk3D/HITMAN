@@ -13,7 +13,7 @@ and restricted but deliberately unpinned build requirements into the job directo
 repository with `package-lock.json` at its root or under `worker/`, phase 1 runs `npm ci --ignore-scripts`
 against a copied `package.json` and lockfile, so the lockfile pins the install and no package lifecycle script
 runs. Phase 2 runs the command with `--network none`. `--no-deps` skips
-phase 1. The implemented interim and Option B target are documented in `docs/runner-install-phase.md`.
+phase 1. The implemented interim and Option B target are documented in `docs/architecture/runner-install-phase.md`.
 
 Limits per job (client defaults, adjustable): 8 CPUs, 32 GB memory (swap equal), 3600 s, and 4096 processes.
 The runner defaults to a 1,024 MB per-job tmpfs, read-only root, all capabilities dropped, and

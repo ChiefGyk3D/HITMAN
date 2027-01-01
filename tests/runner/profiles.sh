@@ -114,13 +114,15 @@ printf '# no registries\n' >"$REG_CONF"
 chmod 0644 "$STORAGE_CONF" "$CC_CONF" "$REG_CONF"
 export STUB_HOME_CONFIG="$T/userhome/.config"
 # Only the copy keeps fixture settings and skips the host configuration.
-sed -e '/# seam:settings$/c\HOST_SETTINGS=()' -e "s|/etc/ra-runner.conf|$T/no-host.conf|g" \
+sed -e '/# seam:settings$/c\HOST_SETTINGS=()' -e '/# seam:admission$/c\ADMISSION_CONFIG="${RA_ADMISSION_CONFIG:-/etc/ra-runner/admission.conf}"' \
+    -e "s|/etc/ra-runner.conf|$T/no-host.conf|g" \
     -e "s|/etc/ra-runner/admission.defaults|$DEFAULTS|" -e "s|/etc/ra-runner/profile-images|$MAP|" -e "s|/etc/ra-runner/storage.conf|$STORAGE_CONF|" \
     -e "s|/etc/ra-runner/containers.conf|$CC_CONF|" -e "s|/etc/ra-runner/registries.conf|$REG_CONF|" -e "s|/etc/ra-runner/xdg-empty|$XDG_EMPTY|" \
     -e "s|/var/lib/ra-runner/images|$PSTORE|" \
     -e "s|^BIN=.*\$|BIN=$STUB|" -e "s|^PROFILE_PATH=.*\$|PROFILE_PATH=$STUB:/usr/bin:/bin|" -e "s|^PROFILE_PODMAN_LIST=.*\$|PROFILE_PODMAN_LIST=\"$STUB/podman\"|" \
     -e "s|^PROFILE_HELPER_DIRS=.*\$|PROFILE_HELPER_DIRS=\"$T/helpers\"|" -e "s|^PROFILE_RUNTIME_BASE=.*\$|PROFILE_RUNTIME_BASE=$T/run-user|" "$EP_PROD" >"$EP"
 grep -qxF 'HOST_SETTINGS=()' "$EP" || { bad "entrypoint: missing settings seam"; exit 1; }
+grep -qxF 'ADMISSION_CONFIG="${RA_ADMISSION_CONFIG:-/etc/ra-runner/admission.conf}"' "$EP" || { bad "entrypoint: missing admission seam"; exit 1; }
 mkdir -p "$T/helpers" "$T/run-user/$(id -u)"
 chmod +x "$EP"
 export XDG_RUNTIME_DIR="$T/runtime"

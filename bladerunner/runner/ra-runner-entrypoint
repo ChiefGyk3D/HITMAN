@@ -78,8 +78,8 @@ fi
 set -euo pipefail
 umask 077
 
-# Clear inherited host settings before sourcing the configuration. Tests replace the list
-# and the procfs path only in their private copies.
+# Clear inherited host settings before sourcing the configuration. Tests replace the list,
+# the procfs path, and the admission config path only in their private copies.
 HOST_SETTINGS=(RA_BASE RA_IMAGE RA_NET_MODE RA_ARCHIVE_EXTRACT RA_MAX_ACTIVE_JOBS RA_MAX_ACTIVE_BYTES RA_MAX_GET_BYTES RA_UPLOAD_IDLE_TIMEOUT RA_UPLOAD_TOTAL_TIMEOUT RA_GET_TIMEOUT) # seam:settings
 unset "${HOST_SETTINGS[@]}"
 PROC_ROOT=/proc # seam:proc
@@ -95,7 +95,8 @@ MEM_BUDGET_MB=81920
 CPU_BUDGET=16
 LOAD_GUARD=0
 TMPFS_MB=1024
-ADMISSION_CONFIG="${RA_ADMISSION_CONFIG:-/etc/ra-runner/admission.conf}"
+ADMISSION_CONFIG=/etc/ra-runner/admission.conf # seam:admission
+unset RA_ADMISSION_CONFIG
 ADMISSION_DEFAULTS=/etc/ra-runner/admission.defaults
 # Image of each run2 profile, one `profile=localhost/ra-runner-PROFILE:<16 hex> <64 hex image ID>` line per profile, written by
 # the installer (11-install-profiles.sh) after it built the images; each line also carries the 64 hex image ID. Fixed path, root-owned, never from the

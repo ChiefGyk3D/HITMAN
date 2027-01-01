@@ -51,7 +51,13 @@ Every component status below reflects the code currently verified on disk in thi
 `agentbox-profile` uses only the Python standard library (Python 3.12+):
 
 ```bash
-PYTHONPATH=agent-47/src python3 -I -m agentbox_profile.cli lint contracts/examples/box.profile.example.toml
+PYTHONPATH=agent-47/src python3 -m agentbox_profile.cli lint contracts/examples/box.profile.example.toml
+```
+
+Or install in editable mode (`pip install -e .`) and run in Python isolated mode (`-I`):
+
+```bash
+python3 -I -m agentbox_profile.cli lint contracts/examples/box.profile.example.toml
 ```
 
 ### 2. Run the Verification Suites

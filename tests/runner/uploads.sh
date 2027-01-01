@@ -38,9 +38,11 @@ EP="$T/entrypoint"
 # Admission uses absolute tools. Route stat through the existing ownership stub.
 for tool in realpath dirname ls grep getent id env awk cut; do ln -s "/usr/bin/$tool" "$T/stub/$tool"; done
 # Only the copy keeps fixture settings and skips the host configuration.
-sed -e '/# seam:settings$/c\HOST_SETTINGS=()' -e "s|/etc/ra-runner.conf|$T/no-host.conf|g" \
+sed -e '/# seam:settings$/c\HOST_SETTINGS=()' -e '/# seam:admission$/c\ADMISSION_CONFIG="${RA_ADMISSION_CONFIG:-/etc/ra-runner/admission.conf}"' \
+    -e "s|/etc/ra-runner.conf|$T/no-host.conf|g" \
     -e "s|^BIN=.*\$|BIN=$T/stub|" -e "s|/etc/ra-runner/admission.defaults|$TRUST/admission.defaults|" "$EP_PROD" >"$EP"
 grep -qxF 'HOST_SETTINGS=()' "$EP" || { bad "entrypoint: missing settings seam"; exit 1; }
+grep -qxF 'ADMISSION_CONFIG="${RA_ADMISSION_CONFIG:-/etc/ra-runner/admission.conf}"' "$EP" || { bad "entrypoint: missing admission seam"; exit 1; }
 chmod +x "$EP"
 cat >"$T/stub/stat" <<EOF
 #!/bin/sh
@@ -158,6 +160,14 @@ rm -rf "$T/extracted"; mkdir "$T/extracted"
 rc_is "extract: a limit of exactly the checkout size is enough" 0 "$EXTRACT" "$T/checkout-client.tar" "$T/extracted" "$CHECKOUT_BYTES"
 rm -rf "$T/extracted"; mkdir "$T/extracted"
 rc_is "extract: a limit one byte under the checkout size is refused" 2 "$EXTRACT" "$T/checkout-client.tar" "$T/extracted" "$((CHECKOUT_BYTES - 1))"
+
+# A pre-existing non-empty destination directory must be refused without deleting its contents.
+NONEMPTY="$T/nonempty-dest"
+mkdir -p "$NONEMPTY/nested"
+printf 'keep-me\n' >"$NONEMPTY/sentinel.txt"
+printf 'keep-nested\n' >"$NONEMPTY/nested/data.txt"
+rc_is "extract: pre-existing non-empty destination is refused" 2 "$EXTRACT" "$T/checkout-client.tar" "$NONEMPTY"
+check "extract: refused non-empty destination and sentinel survive untouched" bash -c '[ -d "$1" ] && [ -f "$1/sentinel.txt" ] && [ "$(cat "$1/sentinel.txt")" = keep-me ] && [ "$(cat "$1/nested/data.txt")" = keep-nested ]' _ "$NONEMPTY"
 check "extract: a refused checkout leaves nothing behind" test ! -e "$T/extracted"
 for badlimit in -1 1e9 0x10 '' ' 5' 1234567890123; do
     rm -rf "$T/extracted"; mkdir "$T/extracted"
