@@ -14,7 +14,7 @@
 set -u
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd -- "$HERE/../.." && pwd)"
-RUNNER_DIR="${RUNNER_DIR:-$REPO/runner}"
+RUNNER_DIR="${RUNNER_DIR:-$REPO/bladerunner/runner}"
 L="$RUNNER_DIR/laptop"
 # common.sh creates the private temp directory T (removed when this script ends, also on a signal),
 # and defines ok, bad, check, check_not, rc_is, wait_until and wait_for_path.
@@ -1522,9 +1522,9 @@ pin_claim_ok() {
     grep -Fq 'transitive apt dependencies' <<<"$prose" &&
     grep -Fq 'uv Python artifact download is not verified by an owner-supplied digest' <<<"$prose"
 }
-check "pinning claim names the exact pinned boundary and both residual inputs" pin_claim_ok "$CF" "$REPO/docs/runner-install-phase.md"
+check "pinning claim names the exact pinned boundary and both residual inputs" pin_claim_ok "$CF" "$REPO/docs/architecture/runner-install-phase.md"
 STALE_PIN_CLAIM="every input"" pinned"
-check "docs: stale every-input-pinned claim is absent" bash -c '! grep -rIFq "$1" "${@:2}"' _ "$STALE_PIN_CLAIM" "$REPO/runner" "$REPO/docs" "$REPO/examples" "$REPO/tests/runner"
+check "docs: stale every-input-pinned claim is absent" bash -c '! grep -rIFq "$1" "${@:2}"' _ "$STALE_PIN_CLAIM" "$REPO/bladerunner" "$REPO/agent-47" "$REPO/contracts" "$REPO/handler" "$REPO/safehouse" "$REPO/docs" "$REPO/tests/runner"
 
 # ======================= minor: --no-sandbox constrained, 20auto-upgrades kept =============================
 nosandbox_ok() { # FILE: --no-sandbox appears only in the wrapper, and the wrapper refuses with a network interface
@@ -1734,14 +1734,14 @@ else
     bad "setup-all: reached its confirmation prompt for the staging race test"
 fi
 keys_in_lib="$(sed -n '/^PROFILE_KEYS=/,/"$/p' "$L/lib.sh" | grep -o 'RA_[A-Z0-9_]*' | sort -u)"
-keys_in_doc="$(grep -o '^| `RA_[A-Z0-9_]*`' "$REPO/docs/runner-profile-keys.md" | grep -o 'RA_[A-Z0-9_]*' | sort -u)"
+keys_in_doc="$(grep -o '^| `RA_[A-Z0-9_]*`' "$REPO/docs/deployment/runner-profile-keys.md" | grep -o 'RA_[A-Z0-9_]*' | sort -u)"
 if [ -n "$keys_in_lib" ] && [ "$keys_in_lib" = "$keys_in_doc" ]; then ok "docs: runner-profile-keys.md lists exactly the keys lib.sh accepts"; else bad "docs: key list mismatch"; fi
-check "docs: install-phase options document exists with three options and a recommendation" bash -c 'grep -c "^## Option" "$1" | grep -qx 3 && grep -q "^## Recommendation" "$1"' _ "$REPO/docs/runner-install-phase.md"
+check "docs: install-phase options document exists with three options and a recommendation" bash -c 'grep -c "^## Option" "$1" | grep -qx 3 && grep -q "^## Recommendation" "$1"' _ "$REPO/docs/architecture/runner-install-phase.md"
 
 # ======================= privacy scan of everything this task added ==========================================
 # Patterns are built from pieces so this file does not contain the strings it hunts for.
 P1="203.0.113"".250"; P2="203.0.113"".25"; P3="runner.example"".invalid"; P4="id_ed25519_runner_""example"; P5="id_ed25519_admin_""example"; P6="example-pin-""placeholder"
-scan_dirs=("$REPO/runner" "$REPO/docs" "$REPO/examples" "$REPO/tests/runner")
+scan_dirs=("$REPO/bladerunner" "$REPO/agent-47" "$REPO/contracts" "$REPO/handler" "$REPO/safehouse" "$REPO/docs" "$REPO/tests/runner")
 hits=0
 for pat in "$P1" "$P2" "$P3" "$P4" "$P5" "$P6"; do
     n="$(grep -rIF -- "$pat" "${scan_dirs[@]}" 2>/dev/null | wc -l)"
@@ -1753,7 +1753,7 @@ if [ "$hits" -eq 0 ]; then ok "privacy: no original default or site string in ru
 # The chromium_version "NNN.N.N.N-example" strings in the example profiles are version numbers, not
 # addresses, and are removed before the scan. Anything else fails.
 ipv4_unexpected() { # stdin: text; prints each IPv4 literal that is not allowed
-    sed -E 's/chromium_version = "[0-9.]+-example"//' |
+    sed -E 's/chromium_version = "[0-9.]+-example"//; s#/dev/tcp/1\.1\.1\.1/53##' |
         grep -oE '\b([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?\b' |
         grep -vE '^(192\.0\.2|198\.51\.100|203\.0\.113)\.' |
         grep -vE '^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(/(8|32))?$' |

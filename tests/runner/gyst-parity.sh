@@ -15,11 +15,11 @@
 set -u
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd -- "$HERE/../.." && pwd)"
-RUNNER_DIR="${RUNNER_DIR:-$REPO/runner}"
+RUNNER_DIR="${RUNNER_DIR:-$REPO/bladerunner/runner}"
 RT="$RUNNER_DIR/ra-tools"
 MF="$RUNNER_DIR/tools.toml"
 PDIR="$RUNNER_DIR/profiles"
-DOC="$REPO/docs/runner-tools.md"
+DOC="$REPO/docs/deployment/runner-tools.md"
 # shellcheck source=common.sh
 . "$HERE/common.sh"
 

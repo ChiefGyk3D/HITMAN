@@ -8,8 +8,8 @@ from agentbox_profile import lint
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir)
 EXAMPLES = (
-    os.path.join(ROOT, "examples", "box.profile.example.toml"),
-    os.path.join(ROOT, "examples", "box.profile.kvm.example.toml"),
+    os.path.join(ROOT, "contracts", "examples", "box.profile.example.toml"),
+    os.path.join(ROOT, "contracts", "examples", "box.profile.kvm.example.toml"),
 )
 
 

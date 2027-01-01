@@ -1,4 +1,0 @@
-# Scanner test fixture: PEM header text only; 2026-12-06; agent-47#39.
-72d0381e4996b957b03aec0bcc9a1b0ce6b50fc0:tests/agent/run.sh:private-key:291
-# Fake test fixture token (0123456789abcdef x2), not a secret; 2026-12-13; agent-47#64.
-90e9ce2b737069e4b52c6d8e9dfe5f9f1b11d19d:tests/runner/server-apply.sh:generic-api-key:57

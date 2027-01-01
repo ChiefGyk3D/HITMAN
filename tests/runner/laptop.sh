@@ -13,7 +13,7 @@
 set -u
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd -- "$HERE/../.." && pwd)"
-RUNNER_DIR="${RUNNER_DIR:-$REPO/runner}"
+RUNNER_DIR="${RUNNER_DIR:-$REPO/bladerunner/runner}"
 L="$RUNNER_DIR/laptop"
 # shellcheck source=common.sh
 . "$HERE/common.sh"

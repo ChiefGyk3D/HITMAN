@@ -1,4 +1,4 @@
-"""Unit and hostile-input tests for runner/ra-build-requires."""
+"""Unit and hostile-input tests for bladerunner/runner/ra-build-requires."""
 
 import os
 import shutil
@@ -10,7 +10,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
-SCRIPT = os.path.join(REPO, "runner", "ra-build-requires")
+SCRIPT = os.path.join(REPO, "bladerunner", "runner", "ra-build-requires")
 WORK_ROOT = os.path.join(HERE, "_work")  # gitignored; never /tmp
 REFUSAL = "ra-build-requires: refused pyproject"
 

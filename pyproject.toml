@@ -6,6 +6,8 @@ build-backend = "setuptools.build_meta"
 name = "agentbox-profile"
 version = "0.1.0"
 description = "Schema and linter for the agent box profile (standard library only)"
+license = {text = "Apache-2.0"}
+authors = [{name = "ChiefGyk3D"}]
 requires-python = ">=3.11"
 dependencies = []
 
@@ -13,4 +15,7 @@ dependencies = []
 agentbox-profile = "agentbox_profile.cli:main"
 
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["agent-47/src"]
+
+[tool.ruff]
+src = ["agent-47/src"]

@@ -10,8 +10,8 @@
 set -u
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd -- "$HERE/../.." && pwd)"
-RUNNER_DIR="${RUNNER_DIR:-$REPO/runner}"
-DOC="${DOC:-$REPO/docs/runner/ai-server-apply.md}"
+RUNNER_DIR="${RUNNER_DIR:-$REPO/bladerunner/runner}"
+DOC="${DOC:-$REPO/safehouse/docs/ai-server-apply.md}"
 # shellcheck source=common.sh
 . "$HERE/common.sh"
 SRC="$RUNNER_DIR/server/apply-server.sh"
@@ -884,7 +884,7 @@ papply_ack proceed "${FLAGS[@]}" --host-addr 192.0.2.77
 check 'probe: an address that vanished before bind is skipped with a notice, the others are still probed (exit 0)' bash -c '[ "$1" = 0 ] && grep -q "address 192.0.2.77 is no longer on this host; not probed" <<<"$2" && grep -q "egress probe to own address 127.0.0.1" <<<"$2"' _ "$RC" "$OUT"
 
 # ---- the handoff key path passes the same trust rule the script applies -------------------------------------------------------------
-EX="$REPO/examples/server-apply.args.example"
+EX="$REPO/contracts/examples/server-apply.args.example"
 DKEY="$(sed -n 's/^--key-file //p' "$EX")"
 check 'doc: the example --key-file is under a root-only input directory, not the admin home' bash -c '[[ $1 == /root/ra-server/* ]]' _ "$DKEY"
 check 'doc: the handoff creates that directory root 0700 and installs the key and the args file as root' bash -c 'grep -q "install -d -m 0700 -o root -g root /root/ra-server" "$1" && grep -q "install -m 0644 -o root -g root \$STG/runner.pub $2" "$1" && grep -q "install -m 0600 -o root -g root \$STG/server-apply.args /root/ra-server/server-apply.args" "$1" && ! grep -q -- "--key-file /home/" "$1"' _ "$DOC" "$DKEY"

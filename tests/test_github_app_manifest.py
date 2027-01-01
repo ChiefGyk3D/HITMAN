@@ -20,7 +20,7 @@ from typing import ClassVar
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TOOL = os.path.join(HERE, os.pardir, "tools", "github_app_manifest.py")
+TOOL = os.path.join(HERE, os.pardir, "handler", "github_app_manifest.py")
 SPEC = importlib.util.spec_from_file_location("github_app_manifest", TOOL)
 manifest = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = manifest

@@ -33,7 +33,8 @@ MAX_COMMAND_BYTES = 16 * 1024
 HTTP_TIMEOUT = 30
 FLOW_TIMEOUT = 15 * 60
 SECRET_FIELDS = ("pem", "webhook_secret", "client_secret")
-ALLOWED_SINK_EXECUTABLES = ("/usr/local/libexec/chatty-kathy/secret-sink",)
+# Renamed from the legacy /usr/local/libexec/chatty-kathy/secret-sink path during HITMAN consolidation.
+ALLOWED_SINK_EXECUTABLES = ("/usr/local/libexec/hitman/secret-sink",)
 
 
 class ManifestError(Exception):

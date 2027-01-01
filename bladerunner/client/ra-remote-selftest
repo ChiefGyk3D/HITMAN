@@ -475,19 +475,42 @@ done
 for p in /home /srv /root /run/user; do
   if [ -e "$p" ] && [ -n "$(ls -A "$p" 2>/dev/null)" ]; then echo "not empty: $p"; fail=1; fi
 done
-# 3. mounts: only the expected set, with the expected types
-while read -r a b c d mp opts rest; do
+# 3. mounts: only the expected set, with the expected types and options. Fail closed: the list must hold
+# valid records, including the root mount; an empty, unreadable or unparseable list is a failure, not a pass.
+mi_seen=0; mi_root=0; mi_src=0; mi_deps=0; mi_cmd=0
+while read -r a b c d mp opts rest || [ -n "${a:-}" ]; do
   r=" $rest"; sep="${r#* - }"; fst="${sep%% *}"
+  if [ -z "$mp" ] || [ -z "$opts" ] || [ "$sep" = "$r" ] || [ -z "$fst" ]; then
+    echo "malformed mount record: $a $b $c $d $mp $opts $rest"; fail=1; continue
+  fi
+  mi_seen=$((mi_seen + 1))
   case "$mp" in
-    /) case "$fst" in overlay|fuse.fuse-overlayfs) ;; *) echo "rootfs is $fst, expected overlay"; fail=1 ;; esac
+    /) mi_root=1
+       case "$fst" in overlay|fuse.fuse-overlayfs) ;; *) echo "rootfs is $fst, expected overlay"; fail=1 ;; esac
        case ",$opts," in *,ro,*) ;; *) echo "rootfs is not read-only"; fail=1 ;; esac ;;
     /job) ;;
+    # The job binds the entrypoint makes in phase 2: exactly these three mountpoints and no
+    # others, each with the options the entrypoint gives it: -v src:/job/src:rw, -v deps:/job/deps:rw,
+    # -v command-file:/run/ra-command:ro. Checked by option, not by filesystem type.
+    /job/src|/job/deps) if [ "$mp" = /job/src ]; then mi_src=1; else mi_deps=1; fi
+       case ",$opts," in *,rw,*) ;; *) echo "$mp must be read-write (options: $opts)"; fail=1 ;; esac ;;
+    /run/ra-command) mi_cmd=1
+       case ",$opts," in *,ro,*) ;; *) echo "/run/ra-command must be read-only (options: $opts)"; fail=1 ;; esac
+       case ",$opts," in *,rw,*) echo "/run/ra-command must be read-only (options: $opts)"; fail=1 ;; esac ;;
     /scratch|/tmp|/run|/var/tmp) [ "$fst" = tmpfs ] || { echo "$mp is $fst, expected tmpfs"; fail=1; } ;;
     /proc|/proc/*|/sys|/sys/*|/dev|/dev/*) ;;
     /etc/passwd|/etc/group|/etc/hosts|/etc/resolv.conf|/etc/hostname|/run/.containerenv|/run/secrets) ;;
     *) echo "unexpected mount: $mp ($fst)"; fail=1 ;;
   esac
 done </proc/self/mountinfo
+[ "$mi_seen" -gt 0 ] || { echo "no valid mount records read from /proc/self/mountinfo"; fail=1; }
+[ "$mi_root" -eq 1 ] || { echo "no root mount record in /proc/self/mountinfo"; fail=1; }
+[ "$mi_seen" -ge 4 ] || { echo "only $mi_seen valid mount records (expected at least 4)"; fail=1; }
+# The three job mounts must all be present: a missing one means the job layout is not what the entrypoint builds.
+[ "$mi_src" -eq 1 ] || { echo "/job/src mount is missing"; fail=1; }
+[ "$mi_deps" -eq 1 ] || { echo "/job/deps mount is missing"; fail=1; }
+[ "$mi_cmd" -eq 1 ] || { echo "/run/ra-command mount is missing"; fail=1; }
+# end 3. mounts
 # 4. writes outside the job directory and the tmpfs fail
 for p in /ra-selftest /usr/ra-selftest /etc/ra-selftest /var/ra-selftest /opt/ra-selftest /home/ra-selftest /srv/ra-selftest /root/ra-selftest; do
   if touch "$p" 2>/dev/null; then echo "write outside the allowed set succeeded: $p"; fail=1; rm -f "$p"; fi

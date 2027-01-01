@@ -228,7 +228,7 @@ class CliChecks(TmpCase):
             "sys.argv = ['agentbox_profile.cli'] + sys.argv[2:]; "
             "runpy.run_module('agentbox_profile.cli', run_name='__main__')"
         )
-        src = os.path.join(HERE, os.pardir, "src")
+        src = os.path.join(HERE, os.pardir, "agent-47", "src")
         secret_path, _secret = self.write_secret_profile()
         cases = (
             (os.path.join(FIX, "base.toml"), 0),

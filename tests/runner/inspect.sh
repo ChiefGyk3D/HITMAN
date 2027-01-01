@@ -7,11 +7,11 @@
 set -u
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd -- "$HERE/../.." && pwd)"
-RUNNER_DIR="${RUNNER_DIR:-$REPO/runner}"
+RUNNER_DIR="${RUNNER_DIR:-$REPO/bladerunner/runner}"
 # shellcheck source=common.sh
 . "$HERE/common.sh"
 PROD="$RUNNER_DIR/server/inspect-packages.sh"
-DOC="${DOC:-$REPO/docs/runner/ai-server-apply.md}"
+DOC="${DOC:-$REPO/safehouse/docs/ai-server-apply.md}"
 ESC=$'\033'
 
 mk_case() { # NAME: SB, BIN, FIX, H (home), RUN (a copy of the script with the sandbox PATH), plan files

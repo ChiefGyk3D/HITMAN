@@ -14,7 +14,7 @@
 set -u
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd -- "$HERE/../.." && pwd)"
-RUNNER_DIR="${RUNNER_DIR:-$REPO/runner}"
+RUNNER_DIR="${RUNNER_DIR:-$REPO/bladerunner/runner}"
 L="$RUNNER_DIR/laptop"
 RT="$RUNNER_DIR/ra-tools"
 MF="$RUNNER_DIR/tools.toml"
@@ -46,7 +46,7 @@ ssh_pinned() { # $1 = manifest
 check "manifest: openssh-client is an apt tool at an exact trixie version and its smoke check expects that version" ssh_pinned "$MF"
 sed 's/^name = "openssh-client"$/name = "openssh-clientx"/' "$MF" >"$T/mf-nossh"
 check_not "manifest: the openssh-client guard bites on a manifest that no longer lists it" ssh_pinned "$T/mf-nossh"
-check "docs/runner-tools.md names openssh-client and ssh-keygen" bash -c 'grep -Fq "openssh-client" "$1" && grep -Fq "ssh-keygen" "$1"' _ "$REPO/docs/runner-tools.md"
+check "docs/runner-tools.md names openssh-client and ssh-keygen" bash -c 'grep -Fq "openssh-client" "$1" && grep -Fq "ssh-keygen" "$1"' _ "$REPO/docs/deployment/runner-tools.md"
 
 # the parser must agree with a real TOML parser on every key and value
 parity() {
@@ -181,7 +181,7 @@ every_dated() { # every non-apt tool and every locked package of the real manife
               exit bad }'
 }
 check "hold: every non-apt entry of the real manifest carries a released date" every_dated
-check "docs: runner-tools.md documents released, hold_waiver, requires and the apt manual-review class" bash -c 'for w in "\`released\`" "\`hold_waiver\`" "manual-review" "\`requires\`"; do grep -Fq -- "$w" "$1" || exit 1; done' _ "$REPO/docs/runner-tools.md"
+check "docs: runner-tools.md documents released, hold_waiver, requires and the apt manual-review class" bash -c 'for w in "\`released\`" "\`hold_waiver\`" "manual-review" "\`requires\`"; do grep -Fq -- "$w" "$1" || exit 1; done' _ "$REPO/docs/deployment/runner-tools.md"
 
 # ---- the pip closure (Daybreak round 1 (d)) ----------------------------------------------------------------
 drop_dep() { # NAME: $T/nodep.toml without that [[pip_dep]]
@@ -712,7 +712,7 @@ OUT="$(stage_parent_mode_after_helpers /var/lib/ra-runner-setup 2>&1)" || true
 [ "$OUT" = 755 ] && ok "stage: guard bites: the old parent (/var/lib/ra-runner-setup) ends 0755 after the helpers" || bad "stage: guard bites: the old parent ends 0755 after the helpers (mode $OUT)"
 
 # ======================= (F) the docs and the example ======================================================
-DOC="$REPO/docs/runner-tools.md"
+DOC="$REPO/docs/deployment/runner-tools.md"
 check "docs/runner-tools.md exists and explains every key a tool entry may carry" bash -c '
     [ -f "$1" ] && for k in name kind version purpose check expect ref digest url sha256 archive member dest schema_version pip_dep; do grep -Fq "\`$k\`" "$1" || { echo "undocumented: $k"; exit 1; }; done' _ "$DOC"
 check "docs/runner-tools.md names every kind and the commands of ra-tools" bash -c '
@@ -720,7 +720,7 @@ check "docs/runner-tools.md names every kind and the commands of ra-tools" bash 
 check "docs/runner-tools.md says the Proxmox builder reads the same file unchanged" bash -c 'grep -Fq "Proxmox" "$1" && grep -Fq "unchanged" "$1"' _ "$DOC"
 sed 's/`sha256`//g' "$DOC" >"$T/doc-nosha"
 check_not "docs guard bites on a copy that no longer documents sha256" bash -c 'grep -Fq "\`sha256\`" "$1"' _ "$T/doc-nosha"
-check "example profile carries no tool pin" bash -c '! grep -Eq "^RA_(UV|PY3|CHROMIUM|CURL|GIT|DEBIAN|NODE)" "$1"' _ "$REPO/examples/runner.env.example"
+check "example profile carries no tool pin" bash -c '! grep -Eq "^RA_(UV|PY3|CHROMIUM|CURL|GIT|DEBIAN|NODE)" "$1"' _ "$REPO/contracts/examples/runner.env.example"
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
