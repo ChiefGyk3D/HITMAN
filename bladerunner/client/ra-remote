@@ -1,0 +1,1980 @@
+#!/bin/bash -p
+# SPDX-License-Identifier: Apache-2.0
+#
+# ra-remote: run one heavy check from a local worktree on the remote runner,
+# inside a rootless, no-network container, and bring back the exit code.
+#
+#   ra-remote [--timeout SECS] [--cpus N] [--memory Ng] [--visual]
+#             [--py 3.11|3.12|3.13] [--profile NAME] [--no-deps] [--fetch RELPATH]...
+#             [--fetch-to DIR] [--with-uncommitted] [--snapshot-only] [--plan]
+#             WORKTREE -- COMMAND [ARG...]
+#
+#   ra-remote --timeout 3600 --cpus 8 --memory 32g ~/.local/share/reach-around-dev/agents/NNN-main \
+#       -- scripts/gate.sh
+#   ra-remote --visual --fetch out/report.pdf WORKTREE -- pytest --run-visual tests/test_kit_pdf.py
+#
+# Options (defaults)
+#   --timeout SECS   limit for the command, 5..7200      (3600)
+#   --cpus N         container CPU limit, 1..16          (8)
+#   --memory Ng      container memory limit, 1g..64g     (32g)
+#   --visual         set RA_CHROMIUM to the container's Chromium wrapper
+#   --py V           Python for the dependency venv      (3.13)
+#   --profile NAME   run in a named profile: py311, py312, py313, node or visual. Sent as the
+#                    run2 request; a runner without run2 refuses (intended). Cannot be combined
+#                    with --py or --visual (exit 2). Any other name refuses (exit 2) before any
+#                    connection. --plan prints it; the job log gets one line, profile=NAME.
+#   --no-deps        skip phase 1 (the networked, hash-pinned dependency install)
+#   --fetch REL      copy one result file (path relative to the worktree) back; repeatable
+#   --fetch-to DIR   where fetched files land (default: a per-job dir under the state dir)
+#   --plan           print what would be sent and run; connect nowhere
+#   --backend NAME   force one backend from the backend list (unknown NAME: exit 2)
+#
+# Environment (required, never stored in this file):
+#   RA_RUNNER_HOST   ssh config alias of the runner, defined by the owner in ~/.ssh/config
+#   RA_RUNNER_KEY    path to the pinned private key made for the runner only
+#   RA_RUNNER_USER   account name on the runner
+# Optional:
+#   RA_REMOTE_STATE  local state: stage dirs, logs, results
+#                    (default ~/.local/state/ra-remote, or $XDG_STATE_HOME/ra-remote)
+#   RA_EXTRA_EXCLUDES  file of extra rsync exclude patterns
+#                    Runbook threat model: the gate protects against accidental
+#                    disclosure, hostile repository content, other local users,
+#                    and lookalike metadata from other repositories. It cannot
+#                    protect against a same-user process that edits this
+#                    repository's own Git metadata. Such a process can already
+#                    read the submitted files. The owner accepts this limit.
+#
+# Backends (optional): when ~/.config/ra-remote/backends/order exists, it lists backend names, one per
+# line, first is primary. ~/.config/ra-remote/backends/NAME holds `host ALIAS`, `user ACCOUNT` and
+# `key PATH`; RA_RUNNER_* are then ignored. The list, profiles, deny file, allow file and dev roots
+# have no environment override. A job goes to the first backend that takes the upload. A backend's
+# exit code and stderr are not trusted: a data-free preflight (`exists JOB` answering "gone") must
+# pass before any source byte is sent, else the job goes to the next backend; an upload that then
+# ends in 255 or 75 goes to the next backend only after a confirmed cleanup (rm succeeds and exists
+# reads back gone), else cleanup-failed is logged and the run stops. A job whose command began is
+# never replayed and any other exit is returned as is. No health state is kept between jobs.
+# --backend NAME forces one backend and never fails over. The job log gets one line, backend=NAME
+# (backend=NAME forced); text a backend prints is prefixed "remote: " in the log. Without the list
+# file the single runner above works unchanged.
+#
+# Staging: by default only committed content is sent. HEAD's tree is listed by object id; every
+# entry must be a regular file (mode 100644 or 100755), and each blob's bytes are written into a
+# private 0700 snapshot under the state directory by this script (git archive is not used, since it
+# applies export-subst and export-ignore attributes). Symlinks, submodules and paths with control
+# characters or ".." refuse the run. The live worktree is not read for that content.
+# --with-uncommitted adds the dirty and untracked files that pass the same rules. Selection opens
+# each candidate through a directory-descriptor walk and records its device, inode, size, mtime,
+# link count and sha256; staging reopens it, requires the same identity and hash, copies from that
+# descriptor, and refuses if identity changes while it is copied.
+# The staged tree also carries a manifest (sha256 of every staged file) under the reserved name
+# .ra-remote-manifest; a repository file with that name refuses the run. The client hashes the
+# staged tree against the manifest after writing it and again immediately before the upload, and
+# refuses on any changed, extra or missing path. The runner does not verify the manifest: that
+# needs a runner-side change, which is out of scope here.
+# The state directory and its ancestors are checked by name (no symbolic link, no group or world
+# write bit, owned by you under HOME), then held as a descriptor; snapshot and stage directories are
+# re-identified before each use.
+# --snapshot-only stages locally, prints the manifest and makes no connection.
+# Guarantee wording, exactly what the checks prove: the bytes sent for committed content are the
+# bytes of the committed blobs, and the bytes sent for uncommitted content are the bytes that were
+# selected and hashed, if they are unchanged when staged. Outside the proof: a same-user writer to
+# the snapshot or stage directories during a run, a same-user writer to Git metadata (refs, objects,
+# config), and the runner's own handling of what it receives.
+#
+# Control files are fixed, not environment-selectable: the deny file is
+# /etc/ra-remote/deny and the allow file is /etc/ra-remote/allow. Only while a system
+# file is absent does the script fall back to the per-user file (~/.config/ra-remote/deny
+# or ~/.config/ra-remote/allow-private), and it prints a warning when it does.
+# The dev folders are fixed: ~/.local/share/reach-around-dev and ~/.local/share/safo-dev/agents,
+# and ~/.local/share/chatty-kathy-dev (added 2026-11-26 on the owner's instruction, issue #154) and
+# ~/.local/share/homelab-identity-dev (added 2026-11-26 on the owner's instruction, issue #158) and
+# ~/.local/share/fafo-dev (added 2026-12-01, issue #13).
+# A worktree must lie strictly below one of them, after symlinks and .. are resolved.
+#
+# Privacy gate (required): a deny file, made from ra-remote-deny.template. Worktrees under
+# a listed folder, or whose remote is a listed or non-public GitHub repo, are refused with
+# exit 2. A worktree with no git remote is refused unless its absolute path is listed in
+# the allow file. An exact repository in the allow file skips only the GitHub visibility
+# call. Deny entries, strict linked-worktree proof as defense in depth, and every
+# other client and runner control still apply. The supported invocation is
+# `ra-remote ...` as a program through this shebang. The privileged-mode check
+# below guards against accidental `bash client/ra-remote` or sourced invocation;
+# it cannot repair a shell whose startup environment has already run. Such a
+# hostile same-user environment is in the same accepted class described above.
+#
+# Maintenance calls used by ra-remote-selftest:
+#   ra-remote --check-deny          validate the deny file and print its entry counts
+#   ra-remote --check-allow         validate the allow file and print its entry count
+#   ra-remote --job-exists ID       print present or gone
+#   ra-remote --raw "REQUEST"       send one raw request to the forced command (stdin from /dev/null)
+#
+# Exit code: the command's own exit code. 2 usage or refused locally,
+# 75 runner busy or disk low, 124 timeout, 255 ssh failure (runner unreachable).
+# After every job the job directory is removed by exact path.
+
+# Refuse invocation paths where Bash startup processing has already occurred
+# without privileged mode. Nothing inside this script can make those paths safe.
+case $- in
+    *p*) ;;
+    *)
+        builtin printf '%s\n' \
+            'ra-remote: refused: run it as a program (its shebang makes bash privileged), not as an argument to bash' >&2
+        builtin exit 2
+        ;;
+esac
+
+# Privileged Bash ignores BASH_ENV, ENV and exported shell functions. Clear any
+# functions and inherited shell state anyway as defense in depth.
+for f in $(builtin compgen -A function); do
+    builtin unset -f "$f"
+done
+builtin unset BASH_ENV ENV CDPATH GLOBIGNORE
+builtin set +o allexport
+builtin set +o noclobber
+builtin set +o physical
+builtin set +o posix
+builtin unalias -a
+builtin unset IFS
+IFS=$' \t\n'
+builtin readonly TRUSTED_PATH=/usr/local/bin:/usr/bin:/bin
+builtin export PATH="$TRUSTED_PATH"
+builtin hash -r
+
+# Rebuild the environment from an allowlist for this script and every child it starts. Allowed
+# names keep their values in place and are re-exported; every other exported name is removed.
+# Readonly names bash will not unset (SHELLOPTS, BASHOPTS) lose their export attribute instead.
+# Values are never read into logs or printed. The check after the removal loop refuses to run if
+# any other name is still exported, so a missed name fails closed.
+# Not an exact-environment guarantee: after this block bash itself adds PWD, SHLVL and _ to each
+# child. They are benign (no loader, git, proxy or shell-startup control), and the selftest probe
+# asserts that these are the only names beyond the allowlist and the two GIT_ names set below.
+ra_keep=" PATH HOME LC_ALL XDG_STATE_HOME RA_RUNNER_HOST RA_RUNNER_KEY RA_RUNNER_USER RA_REMOTE_STATE RA_EXTRA_EXCLUDES "
+while IFS= read -r ra_name; do
+    case "$ra_keep" in *" $ra_name "*) continue ;; esac
+    builtin declare +x "$ra_name"
+    builtin unset "$ra_name" 2>/dev/null
+done < <(builtin compgen -e)
+while IFS= read -r ra_name; do
+    case "$ra_keep" in *" $ra_name "*) ;; *)
+        echo "ra-remote: refused: an inherited environment variable could not be removed" >&2
+        builtin exit 2
+        ;;
+    esac
+done < <(builtin compgen -e)
+for ra_name in $ra_keep; do
+    if [[ -v $ra_name ]]; then
+        builtin declare -x "$ra_name"
+    fi
+done
+builtin export LC_ALL=C
+builtin unset ra_keep ra_name
+
+# Every directory used for executable lookup must be controlled by root.
+trusted_path_rest="$TRUSTED_PATH"
+while :; do
+    trusted_dir="${trusted_path_rest%%:*}"
+    [ -n "$trusted_dir" ] && [ -d "$trusted_dir" ] || {
+        echo "ra-remote: refused: trusted PATH contains a missing or invalid directory: ${trusted_dir:-empty}" >&2
+        exit 2
+    }
+    trusted_metadata="$(/usr/bin/stat -Lc '%u|%a' -- "$trusted_dir" 2>/dev/null || true)"
+    trusted_owner="${trusted_metadata%%|*}"
+    trusted_mode="${trusted_metadata#*|}"
+    [ "$trusted_owner" = 0 ] && [[ $trusted_mode =~ ^[0-7]{3,4}$ ]] &&
+        (((8#$trusted_mode & 022) == 0)) || {
+        echo "ra-remote: refused: trusted PATH directory $trusted_dir is not root-owned and protected from group or world writes" >&2
+        exit 2
+    }
+    [[ $trusted_path_rest == *:* ]] || break
+    trusted_path_rest="${trusted_path_rest#*:}"
+done
+builtin unset f trusted_path_rest trusted_dir trusted_metadata trusted_owner trusted_mode
+
+# The account home comes from the account database for this uid, never from the caller's HOME:
+# every control path (backend list, deny and allow fallbacks, dev folders) and every ~/ expansion
+# below derives from it, so a hostile HOME cannot redirect the source to a runner of the caller's
+# choosing. The result must be an absolute directory owned by this uid.
+trusted_home() {
+    local uid line home owner
+    uid="$(/usr/bin/id -u)" || return 1
+    line="$(/usr/bin/getent passwd "$uid")" || {
+        echo "ra-remote: refused: no account database entry for this user" >&2
+        return 1
+    }
+    home="$(printf '%s\n' "$line" | /usr/bin/cut -d: -f6)"
+    owner="$(/usr/bin/stat -Lc %u -- "$home" 2>/dev/null || true)"
+    if [[ $home != /* ]] || [ ! -d "$home" ] || [ "$owner" != "$uid" ]; then
+        echo "ra-remote: refused: the account home is not an absolute directory owned by you" >&2
+        return 1
+    fi
+    printf '%s' "$home"
+}
+HOME="$(trusted_home)" || builtin exit 2
+builtin export HOME
+
+builtin set -euo pipefail
+
+# Repository and configuration selection must not come from the caller.
+while IFS= read -r git_var; do
+    builtin unset "$git_var"
+done < <(builtin compgen -v GIT_)
+# GIT_CONFIG_NOSYSTEM is not set here: the privacy gate must see system url rewrites. Only the
+# file listing sets it, for its own call (git_list).
+export GIT_TERMINAL_PROMPT=0
+
+builtin umask 077
+
+die() {
+    echo "ra-remote: $1" >&2
+    exit "${2:-2}"
+}
+
+# Backend list mode: when ~/.config/ra-remote/backends/order exists, the runner comes from the
+# ordered backend profiles and RA_RUNNER_HOST, RA_RUNNER_KEY and RA_RUNNER_USER are ignored. Without
+# the list file the single runner below is used, unchanged. The list location is fixed (no
+# environment input).
+BACKEND_DIR="$HOME/.config/ra-remote/backends"
+BACKEND_ORDER="$BACKEND_DIR/order"
+list_mode=0
+if [ -e "$BACKEND_ORDER" ] || [ -L "$BACKEND_ORDER" ]; then
+    list_mode=1
+fi
+
+# check_runner_fields HOST USER KEY LABEL: the one set of rules for a runner's alias, account and
+# key, shared by the single-runner mode and every backend profile.
+check_runner_fields() {
+    local host="$1" user="$2" key="$3" label="$4"
+    [[ $host =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "$label host must be an ssh alias"
+    [[ $user =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "$label user is not a valid account name"
+    [ -f "$key" ] || die "$label key is not a file"
+    case "$(stat -c %a "$key")" in
+        400 | 600) ;;
+        *) die "$label key must be mode 600 or 400" ;;
+    esac
+}
+
+# check_dir_safe DIR LABEL [sticky-ok]: a directory that other users could rename entries in is refused. It
+# must be owned by you (or by root when it lies outside the account home) and must not be world-
+# writable. Group-writable is accepted only when the directory is yours and its
+# group is your own user-private group (see private_group); any other group-writable
+# directory is refused. The sticky bit grants no exemption unless the third argument is the word
+# sticky-ok (only the backend key and control-file callers pass it); the dev-root loop never does.
+# The account home itself is checked, not only what is below it.
+check_dir_safe() {
+    local p="$1" label="$2" sticky_ok="${3:-}" meta owner mode gid
+    meta="$(stat -Lc '%u %a %g' -- "$p" 2>/dev/null || true)"
+    read -r owner mode gid <<<"$meta"
+    [[ $mode =~ ^[0-7]+$ ]] || die "$label directory cannot be read: $p"
+    if [ "$owner" != "$EUID" ] && { [ "$owner" != 0 ] || [ "$p" = "$HOME" ] || [[ $p == "$HOME"/* ]]; }; then
+        die "$label directory is not owned by you or root: $p"
+    fi
+    if [ "$sticky_ok" != sticky-ok ] || (((8#$mode & 01000) == 0)); then
+        if (((8#$mode & 0002) != 0)); then
+            die "$label directory is group or world writable: $p"
+        fi
+        if (((8#$mode & 0020) != 0)); then
+            { [ "$owner" = "$EUID" ] && private_group "$gid" "$p"; } || die "$label directory is group or world writable: $p"
+        fi
+    fi
+}
+
+# private_group GID DIR: true only when GID is the account's primary group, named like the account,
+# and nobody else can reach it: exactly one group entry has this gid and exactly one has this name,
+# no other passwd entry has it as primary group (getent's member list does not show those), the
+# member list holds at most the account, and DIR has no extended ACL (a group-write bit can be the
+# ACL mask). Everything is read with getent and fixed tools, never from the environment; any lookup
+# that fails, is empty or looks truncated or malformed refuses.
+private_group() {
+    local gid="$1" dir="$2" pws grs acct pgid n bad other gname members acl lsl
+    pws="$(/usr/bin/getent passwd)" || return 1
+    grs="$(/usr/bin/getent group)" || return 1
+    [ -n "$pws" ] && [ -n "$grs" ] || return 1
+    # Every line must have all fields; a short or odd line means truncated or garbled output.
+    bad="$(printf '%s\n' "$pws" | /usr/bin/awk -F: 'NF != 7 || $1 == "" || $3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ { print "x"; exit }')" || return 1
+    [ -z "$bad" ] || return 1
+    bad="$(printf '%s\n' "$grs" | /usr/bin/awk -F: 'NF != 4 || $1 == "" || $3 !~ /^[0-9]+$/ { print "x"; exit }')" || return 1
+    [ -z "$bad" ] || return 1
+    acct="$(printf '%s\n' "$pws" | /usr/bin/awk -F: -v u="$EUID" '$3 == u { print $1; n++ } END { exit n == 1 ? 0 : 1 }')" || return 1
+    pgid="$(printf '%s\n' "$pws" | /usr/bin/awk -F: -v u="$EUID" '$3 == u { print $4 }')"
+    [ -n "$acct" ] && [ "$gid" = "$pgid" ] || return 1
+    other="$(printf '%s\n' "$pws" | /usr/bin/awk -F: -v g="$gid" -v u="$EUID" '$4 == g && $3 != u { print "x"; exit }')"
+    [ -z "$other" ] || return 1
+    n="$(printf '%s\n' "$grs" | /usr/bin/awk -F: -v g="$gid" -v a="$acct" '$3 == g || $1 == a { c++; if ($3 != g || $1 != a) d = 1 } END { print (c == 1 && !d) ? "one" : "no" }')"
+    [ "$n" = one ] || return 1
+    gname="$(printf '%s\n' "$grs" | /usr/bin/awk -F: -v g="$gid" '$3 == g { print $1 }')"
+    members="$(printf '%s\n' "$grs" | /usr/bin/awk -F: -v g="$gid" '$3 == g { print $4 }')"
+    [ "$gname" = "$acct" ] || return 1
+    [ -z "$members" ] || [ "$members" = "$acct" ] || return 1
+    if [ -x /usr/bin/getfacl ]; then
+        acl="$(/usr/bin/getfacl -cp --skip-base -- "$dir" 2>/dev/null)" || return 1
+        [ -z "$acl" ] || return 1
+    else
+        lsl="$(/usr/bin/ls -ld -- "$dir" 2>/dev/null)" || return 1
+        [ -n "$lsl" ] || return 1
+        case "${lsl%% *}" in *+) return 1 ;; esac
+    fi
+    return 0
+}
+
+# check_key_path KEY LABEL: the key is named by an absolute path that holds no symbolic link, no
+# dot components and no directory that someone else could rename into: every directory on the way
+# (from the account home down for keys under it, from / otherwise) must be owned by you, or by root
+# outside the home, and must not be group- or world-writable unless it is sticky. The file itself
+# must be a regular file owned by you, and its mode is read from the opened descriptor. ssh reopens
+# the key by name, so a same-user process that can write the key's directory can still race; that is
+# the accepted same-user limit (README).
+check_key_path() {
+    local key="$1" label="$2" p rest comp meta owner mode kfd
+    [[ $key == /* ]] || die "$label key must be an absolute path"
+    case "$key" in */./* | */../* | */. | */.. | *//*) die "$label key path must not hold ., .. or empty components" ;; esac
+    if [[ $key == "$HOME"/* ]]; then
+        p="$HOME"
+        check_dir_safe "$HOME" "$label key" sticky-ok
+        rest="${key#"$HOME"/}"
+    else
+        p=""
+        rest="${key#/}"
+    fi
+    while [ -n "$rest" ]; do
+        comp="${rest%%/*}"
+        if [[ $rest == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+        p="$p/$comp"
+        [ ! -L "$p" ] || die "$label key path holds a symbolic link: $p"
+        [ -z "$rest" ] || check_dir_safe "$p" "$label key" sticky-ok
+    done
+    open_control_file "$label key" "$key" kfd 1
+    meta="$(stat -Lc '%u %a' -- "/proc/self/fd/$kfd" 2>/dev/null || true)"
+    exec {kfd}<&-
+    read -r owner mode <<<"$meta"
+    [ "$owner" = "$EUID" ] || die "$label key is not owned by you"
+    case "$mode" in
+        400 | 600) ;;
+        *) die "$label key must be mode 600 or 400" ;;
+    esac
+}
+
+if [ "$list_mode" -eq 0 ]; then
+    : "${RA_RUNNER_HOST:?set RA_RUNNER_HOST to the ssh config alias of the runner}"
+    : "${RA_RUNNER_KEY:?set RA_RUNNER_KEY to the pinned key path}"
+    : "${RA_RUNNER_USER:?set RA_RUNNER_USER to the runner account name}"
+    [[ $RA_RUNNER_HOST =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "RA_RUNNER_HOST must be an ssh alias"
+    [[ $RA_RUNNER_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "RA_RUNNER_USER is not a valid account name"
+    [ -f "$RA_RUNNER_KEY" ] || die "RA_RUNNER_KEY is not a file"
+    case "$(stat -c %a "$RA_RUNNER_KEY")" in
+        400 | 600) ;;
+        *) die "RA_RUNNER_KEY must be mode 600 or 400" ;;
+    esac
+fi
+
+# The dev folders are fixed (no environment input). Each that exists is resolved; a worktree
+# must lie strictly below one of them.
+home_real="$(realpath -e -- "$HOME")" || die "the account home cannot be resolved"
+DEV_ROOTS=()
+for dr_path in "$HOME/.local/share/reach-around-dev" "$HOME/.local/share/safo-dev/agents" "$HOME/.local/share/chatty-kathy-dev" "$HOME/.local/share/homelab-identity-dev" "$HOME/.local/share/fafo-dev"; do
+    if dr_real="$(realpath -e -- "$dr_path" 2>/dev/null)"; then
+        # The root must be where its name says: after symlinks are resolved, the path must equal the
+        # lexical path (with the account home resolved). A root, or a folder above it, that is a
+        # symbolic link is refused, never followed: it could widen the root to HOME or /tmp.
+        case "$dr_path" in
+            "$HOME"/*) dr_expect="$home_real/${dr_path#"$HOME"/}" ;;
+            *) dr_expect="$dr_path" ;;
+        esac
+        [ "$dr_real" = "$dr_expect" ] || die "refused: dev folder $dr_path resolves to $dr_real; a dev folder must not be a symbolic link or lie below one"
+        # No other user may be able to rename entries in the root or in any folder above it up to the
+        # account home (it could swap the validated root for a symlink). Same-user races are accepted.
+        dr_chain="$dr_path"
+        while :; do
+            check_dir_safe "$dr_chain" "dev folder"
+            [ "$dr_chain" != "$HOME" ] || break
+            dr_chain="$(dirname -- "$dr_chain")"
+            case "$dr_chain" in "$HOME" | "$HOME"/*) ;; *) break ;; esac
+        done
+        DEV_ROOTS+=("$dr_real")
+    fi
+done
+[ "${#DEV_ROOTS[@]}" -gt 0 ] || die "no dev folder exists (expected ~/.local/share/reach-around-dev, ~/.local/share/safo-dev/agents, ~/.local/share/chatty-kathy-dev, ~/.local/share/homelab-identity-dev or ~/.local/share/fafo-dev)"
+# ---- state chain ---------------------------------------------------------
+# The state directory and every ancestor are checked by lstat, by name, before anything is written
+# under them: no ancestor may be a symbolic link or be group- or world-writable; the state
+# directory and each ancestor under HOME must be owned by you. After the check the state directory
+# is opened once and every later state path goes through that descriptor (/proc/PID/fd/N), so a
+# later pathname swap of the state directory itself does not redirect the run.
+state_chain_check() {
+    local p="$1" owner mode
+    case "$p" in /*) ;; *) die "refused: the state directory must be an absolute path" ;; esac
+    while :; do
+        if [ -e "$p" ] || [ -L "$p" ]; then
+            [ ! -L "$p" ] || die "refused: a state directory ancestor is a symbolic link"
+            [ -d "$p" ] || die "refused: a state directory ancestor is not a directory"
+            read -r owner mode < <(stat -c '%u %a' -- "$p")
+            (((8#$mode & 022) == 0)) || die "refused: a state directory ancestor is group- or world-writable"
+            if [ "$p" = "$HOME" ] || [[ $p == "$HOME"/* ]] || [ "$p" = "$STATE_IN" ]; then
+                [ "$owner" = "$EUID" ] || die "refused: a state directory ancestor under HOME is not owned by you"
+            fi
+        fi
+        [ "$p" != / ] || break
+        p="${p%/*}"
+        [ -n "$p" ] || p=/
+    done
+}
+STATE_IN="${RA_REMOTE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/ra-remote}"
+state_chain_check "$STATE_IN"
+mkdir -p -- "$STATE_IN"
+state_chain_check "$STATE_IN"
+exec {STATE_FD}<"$STATE_IN" || die "state directory missing"
+# The descriptor must be the directory the chain check named (same device and inode).
+[ "$(stat -Lc '%d:%i' -- "/proc/$$/fd/$STATE_FD")" = "$(stat -c '%d:%i' -- "$STATE_IN")" ] ||
+    die "refused: the state directory was replaced while it was opened"
+STATE="/proc/$$/fd/$STATE_FD"
+mkdir -p -- "$STATE/stage" "$STATE/logs" "$STATE/results"
+
+# build_ssh: the ssh command line for the runner currently selected (RA_RUNNER_*).
+SSH=()
+build_ssh() {
+    SSH=(ssh -i "$RA_RUNNER_KEY" -o IdentitiesOnly=yes -o BatchMode=yes
+        -o "User=$RA_RUNNER_USER" -o ConnectTimeout=10
+        -o ServerAliveInterval=15 -o ServerAliveCountMax=4
+        -o StrictHostKeyChecking=yes -o ForwardAgent=no -o ForwardX11=no
+        -o ClearAllForwardings=yes -o RequestTTY=no -o ControlMaster=no
+        -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no)
+}
+[ "$list_mode" -eq 1 ] || build_ssh
+
+# runner REQUEST...: one request to the forced command.
+runner() { "${SSH[@]}" "$RA_RUNNER_HOST" "$*"; }
+
+# ---- privacy gate: private repos and private folders never go ------------
+# Threat model: this gate defends against accidental disclosure of private
+# source, hostile repository content, other local users, and lookalike metadata
+# from other repositories. It does not defend against a process running as the
+# same user that can edit the submitted repository's own Git metadata, including
+# config and linked-worktree records. The gate must read that configuration to
+# discover remotes, and such a process can already read the files it wants. The
+# owner accepts this limit. Strict linked-worktree proof remains defense in depth.
+#
+# The runner holds no secrets and is not trusted with private work. A worktree
+# is REFUSED (exit 2) when:
+#   - its path, or the main repository it belongs to, is under a folder listed
+#     as `path` in the deny file;
+#   - any of its git remotes is listed as `repo OWNER/NAME` or `owner OWNER`;
+#   - (strict mode, the default) any remote is not a GitHub URL, or GitHub's
+#     unauthenticated API does not answer 200 for it. Private, missing and
+#     unreachable all look the same and all refuse (fail closed).
+# The visibility decision uses only the unauthenticated HTTP status. Exactly
+# 200 means publicly visible. The response body is discarded and never parsed
+# or trusted.
+# A worktree with no git remote is refused unless its absolute path is listed in the
+# allow file; the `path` list is what protects the rest.
+# The deny file is required. Template: ra-remote-deny.template. The visibility mode is
+# strict: a GitHub visibility check runs for each remote.
+# An exact slug in the owner-protected allow file skips only the visibility call.
+# Under --plan the GitHub call is skipped, but allow-list membership is reported.
+RA_CONF_DIR=/etc/ra-remote
+RA_USER_CONF_DIR="$HOME/.config/ra-remote"
+# select_control_file SYSTEM_NAME USER_PATH: the system file wins; the per-user file is a
+# fallback only while the system file is absent, and the fallback is announced.
+select_control_file() {
+    local sys="$RA_CONF_DIR/$1"
+    if [ -e "$sys" ] || [ -L "$sys" ]; then
+        printf '%s' "$sys"
+        return 0
+    fi
+    echo "ra-remote: warning: $sys is absent; using the per-user file $2" >&2
+    printf '%s' "$2"
+}
+DENY_FILE="$(select_control_file deny "$RA_USER_CONF_DIR/deny")"
+ALLOW_FILE="$(select_control_file allow "$RA_USER_CONF_DIR/allow-private")"
+PRIVATE_CHECK=strict
+deny_paths=() deny_repos=() deny_owners=()
+allow_repos=() allowed_repos=() allow_paths=()
+deny_fd="" allow_fd=""
+
+# open_control_file KIND PATH FD_VAR REQUIRED: open PATH once on a new descriptor, stored in FD_VAR.
+# The pathname's identity is compared with the descriptor's, so a file swapped between the check
+# and the open is refused. Callers read only from the descriptor they were given.
+open_control_file() {
+    local kind="$1" path="$2" fd_var="$3" required="$4"
+    local before after fd
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+        [ "$required" -eq 0 ] && return 1
+        die "$kind file missing: $path"
+    fi
+    before="$(stat -c '%u|%a|%d:%i' -- "$path" 2>/dev/null || true)"
+    if [ ! -f "$path" ] || [ -L "$path" ] || [ -z "$before" ]; then
+        [ "$required" -eq 0 ] && return 1
+        die "$kind file is not a regular file: $path"
+    fi
+    exec {fd}<"$path" || {
+        [ "$required" -eq 0 ] && return 1
+        die "$kind file could not be opened: $path"
+    }
+    after="$(stat -Lc '%u|%a|%d:%i' -- "/proc/self/fd/$fd" 2>/dev/null || true)"
+    if [ ! -f "/proc/self/fd/$fd" ] || [ "$before" != "$after" ]; then
+        exec {fd}<&-
+        [ "$required" -eq 0 ] && return 1
+        die "$kind file changed while it was opened: $path"
+    fi
+    printf -v "$fd_var" '%s' "$fd"
+}
+
+load_deny() {
+    [ -f "$DENY_FILE" ] && [ ! -L "$DENY_FILE" ] ||
+        die "deny file missing: $DENY_FILE. Copy ra-remote-deny.template there and edit it. Private repositories and private security work folders must not be synced to the runner."
+    open_control_file deny "$DENY_FILE" deny_fd 1
+    local line k v n=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        line="${line%%#*}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [ -n "$line" ] || continue
+        k="${line%%[[:space:]]*}"
+        v="${line#"$k"}"
+        v="${v#"${v%%[![:space:]]*}"}"
+        [ -n "$v" ] || die "deny file line $n: '$k' needs a value"
+        case "$k" in
+            path)
+                case "$v" in \~/*) v="$HOME/${v#\~/}" ;; esac
+                [[ $v == /* ]] || die "deny file line $n: path must be absolute or start with ~/"
+                v="$(realpath -m -- "$v")"
+                [ "$v" != "/" ] || die "deny file line $n: refusing / as a path entry"
+                deny_paths+=("$v")
+                ;;
+            repo)
+                [[ $v =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "deny file line $n: repo must look like OWNER/NAME"
+                deny_repos+=("${v,,}")
+                ;;
+            owner)
+                [[ $v =~ ^[A-Za-z0-9._-]+$ ]] || die "deny file line $n: owner must be a plain name"
+                deny_owners+=("${v,,}")
+                ;;
+            *) die "deny file line $n: unknown key '$k' (use path, repo or owner)" ;;
+        esac
+    done <&"$deny_fd"
+    exec {deny_fd}<&-
+}
+
+allow_notice() {
+    echo "ra-remote: notice: allow file ignored: $1" >&2
+}
+
+load_allow() {
+    local uid mode dir dir_mode line n=0
+    [ -e "$ALLOW_FILE" ] || [ -L "$ALLOW_FILE" ] || return 0
+    if ! open_control_file allow "$ALLOW_FILE" allow_fd 0; then
+        allow_notice "$ALLOW_FILE is not a regular file owned directly by the current user"
+        return 0
+    fi
+    uid="$(stat -Lc %u -- "/proc/self/fd/$allow_fd" 2>/dev/null || true)"
+    if [ "$uid" != "$(id -u)" ]; then
+        exec {allow_fd}<&-
+        allow_notice "$ALLOW_FILE is not owned by the current user"
+        return 0
+    fi
+    mode="$(stat -Lc %a -- "/proc/self/fd/$allow_fd" 2>/dev/null || true)"
+    if [[ ! $mode =~ ^[0-7]+$ ]] || (((8#$mode & 07177) != 0)); then
+        exec {allow_fd}<&-
+        allow_notice "$ALLOW_FILE has mode ${mode:-unknown}; it must be no wider than 0600"
+        return 0
+    fi
+    dir="$(dirname -- "$ALLOW_FILE")"
+    dir_mode="$(stat -c %a -- "$dir" 2>/dev/null || true)"
+    if [[ ! $dir_mode =~ ^[0-7]+$ ]] || (((8#$dir_mode & 0022) != 0)); then
+        exec {allow_fd}<&-
+        allow_notice "$dir is group or world writable"
+        return 0
+    fi
+
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        line="${line%%#*}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [ -n "$line" ] || continue
+        if [[ $line =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            allow_repos+=("${line,,}")
+        elif [[ $line == /* ]]; then
+            allow_paths+=("$(realpath -m -- "$line")")
+        else
+            echo "ra-remote: notice: allow file line $n ignored: expected one exact OWNER/REPO slug" >&2
+        fi
+    done <&"$allow_fd"
+    exec {allow_fd}<&-
+}
+
+repo_is_allowed() {
+    local wanted="$1" entry
+    for entry in "${allow_repos[@]+"${allow_repos[@]}"}"; do
+        [ "$entry" != "$wanted" ] || return 0
+    done
+    return 1
+}
+
+# github_slug URL: print lowercase owner/name for a strict github.com URL, else nothing.
+# Accepted: https://github.com/OWNER/REPO, https://USER@github.com/OWNER/REPO (USER has
+# no / @ or :), git@github.com:OWNER/REPO, ssh://git@github.com/OWNER/REPO. Scheme and
+# host are matched case-insensitively (the URL is lowercased first); a port is refused.
+github_slug() {
+    local u="${1,,}" s=""
+    if [[ $u =~ ^https://([^/@:]+@)?github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/?$ ]]; then
+        s="${u#https://}"
+        s="${s#*/}"
+    elif [[ $u == git@github.com:* ]]; then
+        s="${u#git@github.com:}"
+    elif [[ $u == ssh://git@github.com/* ]]; then
+        s="${u#ssh://git@github.com/}"
+    else
+        return 0
+    fi
+    s="${s%/}"
+    s="${s%.git}"
+    [[ $s =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] && printf '%s' "${s,,}"
+    return 0
+}
+
+# git_at WORKTREE GIT_DIR ARGS...: every repository read names the git directory it was resolved to.
+git_at() {
+    local worktree_path="$1" git_dir_path="$2"
+    shift 2
+    # Repository reads: the effective config is kept, so the privacy gate sees global and system
+    # url rewrites. The repository's own helpers do not run (fsmonitor, hooks).
+    git --no-replace-objects -C "$worktree_path" --git-dir="$git_dir_path" --work-tree="$worktree_path" \
+        -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"
+}
+
+# git_list WORKTREE GIT_DIR ARGS...: the file listing only. It also ignores the untracked cache,
+# the excludes file and global or system config, so nothing outside the worktree decides what is
+# listed. These names are set for git only; they are not caller inputs.
+git_list() {
+    local worktree_path="$1" git_dir_path="$2"
+    shift 2
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        git --no-replace-objects -C "$worktree_path" --git-dir="$git_dir_path" --work-tree="$worktree_path" \
+        -c core.fsmonitor=false -c core.untrackedCache=false \
+        -c core.excludesFile=/dev/null -c core.hooksPath=/dev/null "$@"
+}
+
+# trusted_curl: print the fixed curl path after validating the production binary.
+# No environment variable can change it. The selftest tests a patched copy instead.
+trusted_curl() {
+    local curl_path metadata owner mode
+    if [ -e /usr/bin/curl ]; then
+        curl_path=/usr/bin/curl
+    elif [ -e /bin/curl ]; then
+        curl_path=/bin/curl
+    else
+        die "refused: trusted curl is unavailable; failing closed."
+    fi
+    [ -f "$curl_path" ] && [ -x "$curl_path" ] ||
+        die "refused: $curl_path is not an executable regular file; failing closed."
+    metadata="$(stat -Lc '%u|%a' -- "$curl_path" 2>/dev/null || true)"
+    owner="${metadata%%|*}"
+    mode="${metadata#*|}"
+    [ "$owner" = 0 ] && [[ $mode =~ ^[0-7]{3,4}$ ]] &&
+        (((8#$mode & 022) == 0)) ||
+        die "refused: $curl_path is not root-owned and protected from group or world writes; failing closed."
+    printf '%s' "$curl_path"
+}
+
+# check_not_private WORKTREE_REALPATH GIT_DIR  (refuses through die, exit 2)
+check_not_private() {
+    local wt="$1" git_dir="$2" p common url slug owner code listed rewrite name curl_path
+    local urls=() remotes=()
+    load_deny
+    load_allow
+    rewrite="$(git_at "$wt" "$git_dir" config --get-regexp '^url\..*\.(insteadof|pushinsteadof)$' 2>/dev/null |
+        awk '{print $1}' || true)"
+    if [ -n "$rewrite" ]; then
+        die "refused: effective git configuration contains a URL rewrite key: $rewrite"
+    fi
+    common="$(git_at "$wt" "$git_dir" rev-parse --git-common-dir 2>/dev/null || true)"
+    if [ -n "$common" ]; then
+        case "$common" in /*) ;; *) common="$wt/$common" ;; esac
+        common="$(realpath -m -- "$common")"
+    fi
+    for p in "${deny_paths[@]+"${deny_paths[@]}"}"; do
+        case "$wt/" in "$p"/*) die "refused: the worktree is under a denied folder ($p). Private work folders are not synced to the runner." ;; esac
+        if [ -n "$common" ]; then
+            case "$common/" in "$p"/*) die "refused: the repository behind this worktree is under a denied folder ($p)." ;; esac
+        fi
+    done
+    # The URLs git really uses: get-url applies rewrites, and --push reads the push URLs.
+    mapfile -t remotes < <(git_at "$wt" "$git_dir" remote)
+    for name in "${remotes[@]+"${remotes[@]}"}"; do
+        while IFS= read -r url; do
+            if [ -n "$url" ]; then urls+=("$url"); fi
+        done < <(git_at "$wt" "$git_dir" remote get-url --all "$name")
+        while IFS= read -r url; do
+            if [ -n "$url" ]; then urls+=("$url"); fi
+        done < <(git_at "$wt" "$git_dir" remote get-url --push --all "$name")
+    done
+    if [ "${#urls[@]}" -eq 0 ]; then
+        for p in "${allow_paths[@]+"${allow_paths[@]}"}"; do
+            if [ "$p" = "$wt" ]; then
+                echo "ra-remote: note: no git remote; $wt is listed by absolute path in the allow file" >&2
+                return 0
+            fi
+        done
+        die "refused: the worktree has no git remote. Only a worktree whose absolute path is listed in the allow file ($ALLOW_FILE) may be sent without one."
+    fi
+    for url in "${urls[@]}"; do
+        slug="$(github_slug "$url")"
+        if [ -z "$slug" ]; then
+            # Any remote that mentions github.com, in any scheme or letter case, that the strict
+            # parser did not turn into a slug is refused in every mode.
+            case "${url,,}" in
+                *github.com*)
+                    die "refused: malformed github.com remote URL: $url"
+                    ;;
+            esac
+            if [ "$PRIVATE_CHECK" = strict ]; then
+                die "refused: a git remote is not a github.com URL, so it cannot be confirmed public."
+            fi
+            continue
+        fi
+        owner="${slug%%/*}"
+        for p in "${deny_repos[@]+"${deny_repos[@]}"}"; do
+            [ "$p" != "$slug" ] || die "refused: remote $slug is on the deny list."
+        done
+        for p in "${deny_owners[@]+"${deny_owners[@]}"}"; do
+            [ "$p" != "$owner" ] || die "refused: owner $owner is on the deny list."
+        done
+        listed=0
+        repo_is_allowed "$slug" && listed=1
+        if [ "$plan" -eq 1 ]; then
+            if [ "$listed" -eq 1 ]; then
+                echo "ra-remote: plan: $slug is on the private repository allow list" >&2
+            else
+                echo "ra-remote: plan: $slug is not on the private repository allow list" >&2
+            fi
+        fi
+        [ "$PRIVATE_CHECK" = strict ] || continue
+        if [ "$plan" -eq 1 ]; then
+            echo "ra-remote: plan: GitHub visibility check for $slug skipped in --plan" >&2
+            continue
+        fi
+        if [ "$listed" -eq 1 ]; then
+            echo "ra-remote: repository $slug was allowed by the allow file $ALLOW_FILE" >&2
+            allowed_repos+=("$slug")
+            continue
+        fi
+        curl_path="$(trusted_curl)"
+        code="$(
+            env -i PATH="$TRUSTED_PATH" LC_ALL=C \
+                "$curl_path" -q -sS --proto '=https' --proto-redir '=https' \
+                --max-redirs 0 --connect-timeout 10 --max-time 20 \
+                -o /dev/null -w '%{http_code}' \
+                "https://api.github.com/repos/$slug" </dev/null
+        )" || code=
+        if [ "$code" != 200 ]; then
+            die "refused: GitHub did not report $slug as public (HTTP ${code:-none}). It is private, missing or unreachable; failing closed."
+        fi
+    done
+}
+
+# ---- backends ------------------------------------------------------------
+# Profiles live outside the repository: ~/.config/ra-remote/backends/order lists backend names, one
+# per line, first is tried first; ~/.config/ra-remote/backends/NAME holds three lines, `host ALIAS`,
+# `user ACCOUNT` and `key PATH`. Each file must be a regular file owned by you, mode no wider than
+# 0600, in a directory that is not group- or world-writable. Every profile is validated with the
+# same rules as the single runner. No health state is kept between jobs and nothing balances load.
+be_names=() be_host=() be_user=() be_key=()
+be_cur=-1 be_forced=0 be_count=0
+
+# backend_file_ok FD PATH: owner and mode of an opened backend file.
+backend_file_ok() {
+    local fd="$1" path="$2" uid mode dir_mode
+    uid="$(stat -Lc %u -- "/proc/self/fd/$fd" 2>/dev/null || true)"
+    [ "$uid" = "$(id -u)" ] || die "backend file is not owned by you: $path"
+    mode="$(stat -Lc %a -- "/proc/self/fd/$fd" 2>/dev/null || true)"
+    if [[ ! $mode =~ ^[0-7]+$ ]] || (((8#$mode & 07177) != 0)); then
+        die "backend file mode ${mode:-unknown} is wider than 0600: $path"
+    fi
+    dir_mode="$(stat -c %a -- "$(dirname -- "$path")" 2>/dev/null || true)"
+    if [[ ! $dir_mode =~ ^[0-7]+$ ]] || (((8#$dir_mode & 0022) != 0)); then
+        die "backend directory is group or world writable: $(dirname -- "$path")"
+    fi
+}
+
+load_backends() {
+    local be_fd line n=0 name k v host user key seen_host seen_user seen_key
+    local order_lines=() chain_dir
+    # The directories above the backend files are ancestors too: the home, .config, ra-remote and
+    # the backend directory itself must be owned by you and not writable by group or others.
+    for chain_dir in "$HOME" "$HOME/.config" "$HOME/.config/ra-remote" "$BACKEND_DIR"; do
+        check_dir_safe "$chain_dir" backend sticky-ok
+    done
+    open_control_file backend-order "$BACKEND_ORDER" be_fd 1
+    backend_file_ok "$be_fd" "$BACKEND_ORDER"
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        line="${line%%#*}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [ -n "$line" ] || continue
+        [[ $line =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || die "backend order line $n: a backend name is a-z, 0-9 and - (max 32)"
+        for name in "${order_lines[@]}"; do
+            [ "$name" != "$line" ] || die "backend order line $n: duplicate backend $line"
+        done
+        order_lines+=("$line")
+    done <&"$be_fd"
+    exec {be_fd}<&-
+    [ "${#order_lines[@]}" -ge 1 ] && [ "${#order_lines[@]}" -le 8 ] || die "backend order must list 1 to 8 backends"
+    for name in "${order_lines[@]}"; do
+        open_control_file backend "$BACKEND_DIR/$name" be_fd 1
+        backend_file_ok "$be_fd" "$BACKEND_DIR/$name"
+        host="" user="" key="" seen_host=0 seen_user=0 seen_key=0 n=0
+        while IFS= read -r line || [ -n "$line" ]; do
+            n=$((n + 1))
+            line="${line%%#*}"
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            [ -n "$line" ] || continue
+            k="${line%%[[:space:]]*}"
+            v="${line#"$k"}"
+            v="${v#"${v%%[![:space:]]*}"}"
+            [ -n "$v" ] || die "backend $name line $n: '$k' needs a value"
+            case "$k" in
+                host)
+                    [ "$seen_host" -eq 0 ] || die "backend $name line $n: host given twice"
+                    seen_host=1 host="$v"
+                    ;;
+                user)
+                    [ "$seen_user" -eq 0 ] || die "backend $name line $n: user given twice"
+                    seen_user=1 user="$v"
+                    ;;
+                key)
+                    [ "$seen_key" -eq 0 ] || die "backend $name line $n: key given twice"
+                    seen_key=1 key="$v"
+                    ;;
+                *) die "backend $name line $n: unknown key '$k' (use host, user or key)" ;;
+            esac
+        done <&"$be_fd"
+        exec {be_fd}<&-
+        [ "$seen_host" -eq 1 ] && [ "$seen_user" -eq 1 ] && [ "$seen_key" -eq 1 ] ||
+            die "backend $name needs host, user and key"
+        case "$key" in \~/*) key="$HOME/${key#\~/}" ;; esac
+        [[ $key == /* ]] || die "backend $name key must be an absolute path or start with ~/"
+        check_runner_fields "$host" "$user" "$key" "backend $name"
+        check_key_path "$key" "backend $name"
+        be_names+=("$name") be_host+=("$host") be_user+=("$user") be_key+=("$key")
+    done
+    be_count="${#be_names[@]}"
+}
+
+# select_backend INDEX: make backend INDEX the runner for every later call.
+select_backend() {
+    be_cur="$1"
+    RA_RUNNER_HOST="${be_host[$1]}"
+    RA_RUNNER_USER="${be_user[$1]}"
+    RA_RUNNER_KEY="${be_key[$1]}"
+    build_ssh
+}
+
+# choose_backend NAME: NAME empty means the first backend in the list; an unknown name refuses (exit 2).
+choose_backend() {
+    local want="$1" i
+    if [ -z "$want" ]; then
+        select_backend 0
+        be_forced=0
+        return 0
+    fi
+    [[ $want =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || die "unknown backend: $want"
+    [ "$list_mode" -eq 1 ] || die "unknown backend: $want (no backend list is configured)"
+    for i in "${!be_names[@]}"; do
+        if [ "${be_names[$i]}" = "$want" ]; then
+            select_backend "$i"
+            be_forced=1
+            return 0
+        fi
+    done
+    die "unknown backend: $want"
+}
+
+forced_name=""
+if [ "${1:-}" = "--backend" ]; then
+    [ -n "${2:-}" ] || die "--backend needs a name"
+    forced_name="$2"
+    shift 2
+fi
+if [ "$list_mode" -eq 1 ]; then
+    load_backends
+    choose_backend "$forced_name"
+elif [ -n "$forced_name" ]; then
+    choose_backend "$forced_name"
+fi
+
+# ---- maintenance calls ---------------------------------------------------
+case "${1:-}" in
+    --check-deny)
+        load_deny
+        echo "ra-remote: deny file OK: $DENY_FILE (${#deny_paths[@]} path, ${#deny_repos[@]} repo, ${#deny_owners[@]} owner entries; mode $PRIVATE_CHECK)"
+        exit 0
+        ;;
+    --check-allow)
+        load_allow
+        echo "ra-remote: allow file OK: $ALLOW_FILE (${#allow_repos[@]} repo entries)"
+        exit 0
+        ;;
+    --job-exists)
+        [[ ${2:-} =~ ^[a-f0-9]{16}$ ]] || die "job id must be 16 hex characters"
+        runner "exists $2" </dev/null
+        exit $?
+        ;;
+    --raw)
+        [ -n "${2:-}" ] || die "--raw needs a request"
+        runner "$2" </dev/null
+        exit $?
+        ;;
+esac
+
+# ---- options -------------------------------------------------------------
+secs=3600 cpus=8 mem=32g visual=0 py=3.13 deps=1 plan=0 fetch_to=""
+with_uncommitted=0 snapshot_only=0 profile="" py_given=0 visual_given=0
+fetch=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --timeout)
+            secs="${2:?}"
+            shift 2
+            ;;
+        --cpus)
+            cpus="${2:?}"
+            shift 2
+            ;;
+        --memory)
+            mem="${2:?}"
+            shift 2
+            ;;
+        --visual)
+            visual=1
+            visual_given=1
+            shift
+            ;;
+        --py)
+            py="${2:?}"
+            py_given=1
+            shift 2
+            ;;
+        --profile)
+            [ $# -ge 2 ] || die "--profile needs a name"
+            [ -z "$profile" ] || die "--profile given twice"
+            # Exact match against the fixed list; the name is never echoed back.
+            case "$2" in
+                py311 | py312 | py313 | node | visual) profile="$2" ;;
+                *) die "--profile must be exactly one of: py311 py312 py313 node visual" ;;
+            esac
+            shift 2
+            ;;
+        --no-deps)
+            deps=0
+            shift
+            ;;
+        --fetch)
+            fetch+=("${2:?}")
+            shift 2
+            ;;
+        --fetch-to)
+            fetch_to="${2:?}"
+            shift 2
+            ;;
+        --with-uncommitted)
+            with_uncommitted=1
+            shift
+            ;;
+        --snapshot-only)
+            snapshot_only=1
+            shift
+            ;;
+        --plan)
+            plan=1
+            shift
+            ;;
+        --backend)
+            [ -n "${2:-}" ] || die "--backend needs a name"
+            [ -z "$forced_name" ] || die "--backend given twice"
+            forced_name="$2"
+            choose_backend "$forced_name"
+            shift 2
+            ;;
+        -h | --help)
+            sed -n '4,40p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        --) break ;;
+        -*) die "unknown option: $1" ;;
+        *) break ;;
+    esac
+done
+[ $# -ge 3 ] || die "usage: ra-remote [options] WORKTREE -- COMMAND [ARG...]"
+worktree="$1"
+shift
+[ "$1" = "--" ] || die "expected -- after the worktree"
+shift
+[ $# -ge 1 ] || die "no command given"
+
+[[ $secs =~ ^[0-9]{1,4}$ ]] && [ "$secs" -ge 5 ] && [ "$secs" -le 7200 ] || die "--timeout must be 5..7200"
+[[ $cpus =~ ^[0-9]{1,2}$ ]] && [ "$cpus" -ge 1 ] && [ "$cpus" -le 16 ] || die "--cpus must be 1..16"
+[[ $mem =~ ^[0-9]{1,2}g$ ]] && [ "${mem%g}" -ge 1 ] && [ "${mem%g}" -le 64 ] || die "--memory must be like 32g (1g..64g)"
+[[ $py =~ ^3\.(11|12|13)$ ]] || die "--py must be 3.11, 3.12 or 3.13"
+if [ -n "$profile" ] && { [ "$py_given" -eq 1 ] || [ "$visual_given" -eq 1 ]; }; then
+    die "--profile cannot be combined with --py or --visual (the profile already implies them)"
+fi
+for f in "${fetch[@]}"; do
+    [[ $f =~ ^[A-Za-z0-9._/-]{1,300}$ ]] || die "--fetch path has characters outside A-Za-z0-9._/-: $f"
+    case "$f" in /* | ../* | */../* | */.. | ..) die "--fetch path must be relative and stay inside the worktree: $f" ;; esac
+done
+
+# ---- worktree validation -------------------------------------------------
+wt="$(realpath -e -- "$worktree")" || die "worktree does not exist: $worktree"
+in_dev_root=0
+for dr in "${DEV_ROOTS[@]}"; do
+    case "$wt" in "$dr"/*) in_dev_root=1 ;; esac
+done
+[ "$in_dev_root" -eq 1 ] || die "worktree must be under a dev folder (${DEV_ROOTS[*]}), not the folder itself or outside them"
+[ -d "$wt" ] || die "worktree is not a directory"
+repo_git_dir=""
+if [ -d "$wt/.git" ] && [ ! -L "$wt/.git" ]; then
+    git_dir="$(realpath -e -- "$wt/.git")" || die "git directory does not exist"
+    [ "$git_dir" = "$(realpath -e -- "$wt/.git")" ] ||
+        die "refused: the top-level .git entry must be the worktree's own directory"
+    repo_git_dir="$git_dir"
+else
+    [ -f "$wt/.git" ] && [ ! -L "$wt/.git" ] ||
+        die "refused: the top-level .git entry must be the worktree's own directory"
+    mapfile -t git_file_lines <"$wt/.git"
+    [ "${#git_file_lines[@]}" -eq 1 ] && [[ ${git_file_lines[0]} == "gitdir: "* ]] ||
+        die "refused: the top-level .git file must contain one gitdir line"
+    git_dir_text="${git_file_lines[0]#gitdir: }"
+    [ -n "$git_dir_text" ] || die "refused: the top-level .git file has an empty gitdir"
+    case "$git_dir_text" in
+        /*) git_dir_candidate="$git_dir_text" ;;
+        *) git_dir_candidate="$wt/$git_dir_text" ;;
+    esac
+    git_dir="$(realpath -e -- "$git_dir_candidate" 2>/dev/null || true)"
+    [ -n "$git_dir" ] && [ -d "$git_dir" ] ||
+        die "refused: the linked-worktree git directory does not exist"
+    worktrees_dir="$(dirname -- "$git_dir")"
+    [ "$(basename -- "$worktrees_dir")" = worktrees ] ||
+        die "refused: the linked-worktree git directory is not directly below worktrees"
+    git_common="$(dirname -- "$worktrees_dir")"
+    [ -d "$git_common" ] && [ ! -L "$git_common" ] && [ -f "$git_common/config" ] ||
+        die "refused: the linked-worktree common directory is not a real repository directory"
+    [ -f "$git_dir/gitdir" ] && [ ! -L "$git_dir/gitdir" ] ||
+        die "refused: the linked-worktree record has no regular gitdir back-pointer"
+    mapfile -t back_pointer_lines <"$git_dir/gitdir"
+    [ "${#back_pointer_lines[@]}" -eq 1 ] &&
+        [ "${back_pointer_lines[0]}" = "$wt/.git" ] ||
+        die "refused: the linked-worktree back-pointer does not name this worktree"
+    [ -f "$git_dir/commondir" ] && [ ! -L "$git_dir/commondir" ] ||
+        die "refused: the linked-worktree record has no regular commondir file"
+    mapfile -t commondir_lines <"$git_dir/commondir"
+    [ "${#commondir_lines[@]}" -eq 1 ] &&
+        [ "${commondir_lines[0]}" = "../.." ] ||
+        die "refused: the linked-worktree commondir is not exactly ../.."
+    repo_git_dir="$git_common"
+fi
+top="$(git_at "$wt" "$git_dir" rev-parse --show-toplevel 2>/dev/null)" || die "not a git worktree: $wt"
+[ "$(realpath -e -- "$top")" = "$wt" ] || die "path is inside a git tree but is not its top level: $wt"
+check_not_private "$wt" "$repo_git_dir"
+
+# Nested repositories and submodules are outside the layouts this gate verifies.
+nested_count=0
+nested_first=""
+while IFS= read -r -d '' nested_git; do
+    nested_count=$((nested_count + 1))
+    [ -n "$nested_first" ] || nested_first="${nested_git#"$wt"/}"
+done < <(find "$wt" -mindepth 2 -name .git -print0)
+[ "$nested_count" -eq 0 ] ||
+    die "refused: found $nested_count nested .git entry or entries; first: $nested_first"
+
+# A hard link can make a file outside the worktree look like worktree content. Any regular file
+# with more than one link is refused, except inside the worktree's own .git directory (never sent).
+declare -A source_inodes=()
+hardlink_count=0
+hardlink_shown=0
+while IFS= read -r -d '' source_file; do
+    source_rel="${source_file#"$wt"/}"
+    source_stat="$(stat -c '%d:%i:%h' -- "$source_file")" ||
+        die "refused: source file changed during the hard-link scan: $source_rel"
+    source_inodes["$source_rel"]="$source_stat"
+    if [ "${source_stat##*:}" -gt 1 ]; then
+        hardlink_count=$((hardlink_count + 1))
+        if [ "$hardlink_shown" -lt 3 ]; then
+            echo "ra-remote: hard-linked file: $source_rel" >&2
+            hardlink_shown=$((hardlink_shown + 1))
+        fi
+    fi
+done < <(find "$wt" -path '*/.git' -prune -o -type f -print0)
+[ "$hardlink_count" -eq 0 ] ||
+    die "refused: worktree contains $hardlink_count regular file(s) with more than one hard link"
+
+# ---- job identity --------------------------------------------------------
+id="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+[[ $id =~ ^[a-f0-9]{16}$ ]] || die "could not make a job id"
+stage="$STATE/stage/$id"
+log="$STATE/logs/$id.log"
+# Everything a backend prints (ssh stderr, command output) is untrusted: it goes to this side file
+# first and reaches the job log only through flush_remote, which strips control characters and
+# prefixes every line with "remote: ". The client's own audit lines (backend=, failover from=,
+# cleanup-failed from=) are written straight to the log, so a backend cannot forge one.
+remote_out="$STATE/stage/$id.remote"
+flush_remote() {
+    [ -s "$remote_out" ] || return 0
+    # The final sed command appends a newline only when the last line lacks one, so the next
+    # audit line always starts on its own line.
+    LC_ALL=C tr -d '\000-\010\013-\037\177' <"$remote_out" | sed -e 's/^/remote: /' -e '$a\' >>"$log"
+    : >"$remote_out"
+}
+[ -n "$fetch_to" ] || fetch_to="$STATE/results/$id"
+if [ "${#allowed_repos[@]}" -gt 0 ]; then
+    allow_log="$STATE/allow-private.log"
+    if [ -e "$allow_log" ] && { [ -L "$allow_log" ] || [ ! -f "$allow_log" ]; }; then
+        die "allow log is not a regular file: $allow_log"
+    fi
+    touch -- "$allow_log"
+    chmod 0600 -- "$allow_log"
+    for slug in "${allowed_repos[@]}"; do
+        printf '%s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$slug" "$id" >>"$allow_log"
+    done
+fi
+
+# ---- the file filter -----------------------------------------------------
+# Sent: tracked and untracked source the tests need. Not sent: VCS internals,
+# dependency trees, virtualenvs, caches, env and credential-looking files, and
+# anything else in the dev folder (other clones). Names are matched narrowly so
+# source such as scripts/check-token-drift still goes; widen with
+# RA_EXTRA_EXCLUDES.
+excludes=(
+    --exclude=.git
+    --exclude=node_modules --exclude=.venv --exclude='venv' --exclude='venv-*'
+    --exclude='.tox' --exclude=__pycache__ --exclude='*.pyc'
+    --exclude=.pytest_cache --exclude=.mypy_cache --exclude=.ruff_cache
+    --exclude=.cache --exclude=.npm --exclude=.wrangler --exclude=.hypothesis
+    --exclude=.coverage --exclude='coverage.xml' --exclude=htmlcov
+    --exclude='.env' --exclude='.env.*' --exclude='*.env' --exclude=.envrc
+    --exclude=.dev.vars --exclude='.dev.vars.*'
+    --exclude='.npmrc' --exclude='.netrc' --exclude='.pypirc' --exclude='.git-credentials'
+    --exclude='*.pem' --exclude='*.key' --exclude='*.p12' --exclude='*.pfx'
+    --exclude='*.kdbx' --exclude='*.gpg' --exclude='*.asc'
+    --exclude='id_rsa*' --exclude='id_ed25519*' --exclude='id_ecdsa*' --exclude='id_dsa*'
+    --exclude='credentials' --exclude='*.credentials'
+    --exclude='.aws' --exclude='.ssh' --exclude='.gnupg' --exclude='.doppler*'
+    --exclude='secrets.*' --exclude='*.secret' --exclude='*.secrets'
+    --exclude='.DS_Store'
+)
+if [ -n "${RA_EXTRA_EXCLUDES:-}" ]; then
+    [ -f "$RA_EXTRA_EXCLUDES" ] || die "RA_EXTRA_EXCLUDES is not a file"
+    excludes+=(--exclude-from="$RA_EXTRA_EXCLUDES")
+fi
+# credentials.* names are secret stores unless the name is a known source-file extension. This
+# block comes after the owner's excludes so an owner exclude still wins. rsync takes the first
+# matching rule: a directory named credentials.* is excluded whole, the source names are included,
+# and every other credentials.<anything> (credentials.json, credentials.py.bak, ...) is excluded.
+excludes+=(--exclude='credentials.*/' --include='credentials.py' --include='credentials.go'
+    --include='credentials.rs' --include='credentials.js' --include='credentials.ts'
+    --exclude='credentials.*')
+
+# The command, shell-quoted word by word, run by bash inside the container.
+cmd_text="set -o pipefail"$'\n'"$(printf '%q ' "$@")"$'\n'
+cmd_b64="$(printf '%s' "$cmd_text" | base64 -w0)"
+[ "${#cmd_b64}" -le 5000 ] || die "command is too long"
+
+# drop_list_files: remove every list and probe this run wrote, by exact name.
+drop_list_files() {
+    [ -n "${id:-}" ] || return 0
+    rm -f -- "$STATE/stage/$id.raw" "$STATE/stage/$id.safe" "$STATE/stage/$id.report" \
+        "$STATE/stage/$id.report.err" "$STATE/stage/$id.selected" "$STATE/stage/$id.files"
+    rm -rf --one-file-system -- "$STATE/stage/$id.probe" "$STATE/stage/$id.placeholder" "$STATE/stage/$id.placeholder.probe"
+    rm -f -- "$STATE/stage/$id.tree" "$STATE/stage/$id.dirty" "$STATE/stage/$id.manifest" "$STATE/stage/$id.verify"
+    return 0
+}
+
+# ---- the file list ---------------------------------------------------------
+# Which files are sent is decided by rsync, with the same exclude options it uses for the
+# transfer: its whole-tree selection, from a dry run into an empty probe directory, is intersected
+# with the git-listed entries. rsync's --files-from does not apply excludes to the entries it is
+# given, so the list is never filtered by this script.
+# Git-listed entries are data, not trusted: an entry is dropped (and counted) when it is absolute,
+# has an empty, "." or ".." part, has a symlink in a parent component, is a symlink whose target
+# leaves the worktree, or contains a control character (rsync escapes those in its report).
+raw_list="$STATE/stage/$id.raw"
+safe_list="$STATE/stage/$id.safe"
+report_list="$STATE/stage/$id.report"
+report_err="$STATE/stage/$id.report.err"
+selected_list="$STATE/stage/$id.selected"
+send_list="$STATE/stage/$id.files"
+probe_dir="$STATE/stage/$id.probe"
+git_list "$wt" "$git_dir" ls-files -c -o --exclude-standard -z >"$raw_list" || {
+    drop_list_files
+    die "could not list the worktree files with git"
+}
+ignored_count="$(git_list "$wt" "$git_dir" ls-files -o -i --exclude-standard -z | tr -cd '\0' | wc -c)"
+unsafe_count=0
+: >"$safe_list"
+while IFS= read -r -d '' entry; do
+    unsafe=0
+    parts=()
+    rest="$entry"
+    while [[ $rest == */* ]]; do
+        parts+=("${rest%%/*}")
+        rest="${rest#*/}"
+    done
+    parts+=("$rest")
+    case "$entry" in
+        "" | /*) unsafe=1 ;;
+    esac
+    if [[ $entry == *[[:cntrl:]]* ]]; then
+        unsafe=1
+    fi
+    prefix=""
+    for ((i = 0; i < ${#parts[@]} && unsafe == 0; i++)); do
+        part="${parts[i]}"
+        case "$part" in
+            "" | . | ..)
+                unsafe=1
+                continue
+                ;;
+        esac
+        if [ "$i" -lt $((${#parts[@]} - 1)) ]; then
+            prefix="${prefix:+$prefix/}$part"
+            if [ -L "$wt/$prefix" ]; then
+                unsafe=1
+            fi
+        fi
+    done
+    if [ "$unsafe" -eq 0 ] && [ -L "$wt/$entry" ]; then
+        case "$(realpath -m -- "$wt/$entry")" in
+            "$wt"/*) ;;
+            *) unsafe=1 ;;
+        esac
+    fi
+    if [ "$unsafe" -eq 1 ]; then
+        unsafe_count=$((unsafe_count + 1))
+    else
+        printf '%s\n' "$entry" >>"$safe_list"
+    fi
+done <"$raw_list"
+rm -f -- "$raw_list"
+
+mkdir -m 0700 -- "$probe_dir"
+rsync_rc=0
+rsync -a --dry-run --no-H --safe-links --no-specials --no-devices -8 "${excludes[@]}" --out-format='%n' \
+    "$wt/" "$probe_dir/" >"$report_list" 2>"$report_err" || rsync_rc=$?
+if [ "$rsync_rc" -ne 0 ]; then
+    head -n 1 -- "$report_err" >&2
+    drop_list_files
+    die "refused: rsync rejected the exclude rules (exit $rsync_rc); nothing is sent"
+fi
+LC_ALL=C sort -u -o "$selected_list" -- "$report_list"
+LC_ALL=C sort -u -o "$safe_list" -- "$safe_list"
+LC_ALL=C comm -12 -- "$safe_list" "$selected_list" | tr '\n' '\0' >"$send_list"
+safe_count="$(wc -l <"$safe_list")"
+sent_count="$(tr -cd '\0' <"$send_list" | wc -c)"
+excluded_count=$((safe_count - sent_count))
+rm -f -- "$safe_list" "$report_list" "$report_err" "$selected_list"
+rm -rf --one-file-system -- "$probe_dir"
+echo "ra-remote: skipped $ignored_count gitignored, $excluded_count excluded by rsync's rules and $unsafe_count unsafe index entries; none of them are sent" >&2
+
+if [ "$plan" -eq 1 ]; then
+    echo "ra-remote plan (nothing sent, no connection made)"
+    echo "  job id      : $id"
+    echo "  worktree    : $wt"
+    if [ -n "$profile" ]; then
+        # The profile decides the Python version and the visual setting; run2 sends neither.
+        echo "  limits      : cpus=$cpus memory=$mem timeout=${secs}s deps=$deps profile=$profile"
+        echo "  profile     : $profile"
+    else
+        echo "  limits      : cpus=$cpus memory=$mem timeout=${secs}s python=$py deps=$deps visual=$visual"
+    fi
+    echo "  command     : $*"
+    echo "  fetch       : ${fetch[*]:-none}"
+    if [ "$list_mode" -eq 1 ]; then
+        if [ "$be_forced" -eq 1 ]; then
+            echo "  backends    : ${be_names[$be_cur]} (forced)"
+        else
+            echo "  backends    : ${be_names[*]} (in order)"
+        fi
+    fi
+    echo "  files sent  : (names from the live worktree; a real run sends the committed snapshot unless --with-uncommitted)"
+    rsync -a --no-H --dry-run --safe-links --no-specials --no-devices --no-implied-dirs --from0 --files-from="$send_list" --ignore-missing-args --out-format='%n' "${excludes[@]}" "$wt/" "$STATE/stage/" | wc -l
+    drop_list_files
+    exit 0
+fi
+
+# ---- cleanup, always ----------------------------------------------------
+cleaned=0
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    if [ -n "${stage:-}" ] && [ -d "$stage" ] && [ "$(dirname -- "$stage")" = "$STATE/stage" ]; then
+        rm -rf --one-file-system -- "$stage"
+    fi
+    if [ -n "${snap:-}" ] && [ -d "$snap" ] && [ "$(dirname -- "$snap")" = "${snap_root:-}" ]; then
+        rm -rf --one-file-system -- "$snap"
+    fi
+    drop_list_files
+    if [ -n "${remote_out:-}" ]; then
+        flush_remote 2>/dev/null || true
+        rm -f -- "$remote_out"
+    fi
+    if [ "$cleaned" -eq 0 ] && [ "${job_started:-0}" -eq 1 ]; then
+        if timeout 60 "${SSH[@]}" "$RA_RUNNER_HOST" "rm $id" </dev/null >/dev/null 2>&1; then
+            state="$(timeout 30 "${SSH[@]}" "$RA_RUNNER_HOST" "exists $id" </dev/null 2>/dev/null || echo unknown)"
+            if [ "$state" = "gone" ]; then
+                echo "ra-remote: job directory removed on the runner ($id)" >&2
+            else
+                echo "ra-remote: WARNING job directory may remain on the runner ($id); the sweep timer will remove it" >&2
+            fi
+        else
+            echo "ra-remote: WARNING could not remove the runner job directory ($id); the sweep timer will remove it" >&2
+        fi
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT
+job_started=0
+
+# ---- stage and send ------------------------------------------------------
+# The source is never the live worktree. Committed content is read from HEAD's tree object by
+# object id and written into a private snapshot by this script. git archive is not used: it applies
+# attributes (export-subst expands placeholders from commit metadata and notes, export-ignore drops
+# paths), so its bytes need not equal the committed blobs. Every tree entry must be a regular file
+# (mode 100644 or 100755); a symlink, a submodule or any other object type refuses the run.
+RESERVED_MANIFEST=".ra-remote-manifest"
+# Size cap for the staged tree, in bytes (2 GiB). It is checked from each blob header before the blob
+# is written, and from the selected sizes before any uncommitted file is read. The selftest seam sets
+# a smaller cap in a patched copy only.
+size_cap=2147483648
+placeholder_dir="$STATE/stage/$id.placeholder"
+# child_identity PATH: the device and inode of a real directory, checked by lstat.
+child_identity() {
+    [ ! -L "$1" ] && [ -d "$1" ] || return 1
+    stat -c '%d:%i' -- "$1"
+}
+# verify_child PATH IDENTITY WHAT: refuse unless PATH is still the directory that was created.
+verify_child() {
+    [ "$(child_identity "$1" 2>/dev/null || true)" = "$2" ] ||
+        die "refused: the $3 directory was replaced during the run; nothing is sent"
+}
+snap_root="$STATE/snapshot"
+mkdir -p -- "$snap_root"
+[ -d "$snap_root" ] && [ ! -L "$snap_root" ] && [ "$(stat -c '%u %a' -- "$snap_root")" = "$(id -u) 700" ] ||
+    die "refused: the snapshot directory must be a real directory owned by you with mode 0700: $snap_root"
+mkdir -m 0700 -- "$snap_root/$id" || die "refused: snapshot name already exists: $id"
+snap="$snap_root/$id"
+snap_id="$(child_identity "$snap")" || die "refused: the snapshot directory is not a plain directory"
+snap_tree="$snap/tree"
+mkdir -m 0700 -- "$snap_tree"
+tree_id="$(child_identity "$snap_tree")" || die "refused: the snapshot tree is not a plain directory"
+tree="$(git_at "$wt" "$git_dir" rev-parse --verify -q 'HEAD^{tree}')" ||
+    die "refused: nothing to stage, HEAD does not resolve (make a commit first)"
+tree_list="$STATE/stage/$id.tree"
+git_at "$wt" "$git_dir" ls-tree -r -z --full-tree "$tree" >"$tree_list" || die "refused: could not list the committed tree"
+# materialize_committed_tree: every entry is checked (path, object type, mode) and each blob is
+# written from its object id. Nothing is written for a refused entry; the run stops at the first.
+materialize_committed_tree() {
+    verify_child "$snap" "$snap_id" snapshot
+    verify_child "$snap_tree" "$tree_id" snapshot
+    materialized_bytes="$(
+        python3 -I - "$git_dir" "$wt" "$tree_list" "$snap_tree" "$RESERVED_MANIFEST" \
+            "$size_cap" "$placeholder_dir" "$placeholder_dir.probe" "${excludes[@]}" <<'PY'
+import os
+import shutil
+import subprocess
+import sys
+
+git_dir, wt, tree_file, out_root, reserved, cap_arg, placeholder, probe = (os.fsencode(a) for a in sys.argv[1:9])
+excludes = [os.fsencode(a) for a in sys.argv[9:]]
+cap = int(cap_arg)
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def refuse(msg):
+    sys.stderr.write("ra-remote: refused: " + msg + "\n")
+    sys.exit(1)
+
+
+def path_ok(rel):
+    if not rel or rel.startswith(b"/"):
+        return False
+    if any(c < 32 or c == 127 for c in rel):
+        return False
+    return all(p not in (b"", b".", b"..") for p in rel.split(b"/"))
+
+
+def open_dir_chain(root_fd, parts):
+    chain = [os.dup(root_fd)]
+    try:
+        for part in parts:
+            try:
+                nxt = os.open(part, DIR_FLAGS, dir_fd=chain[-1])
+            except FileNotFoundError:
+                os.mkdir(part, 0o700, dir_fd=chain[-1])
+                nxt = os.open(part, DIR_FLAGS, dir_fd=chain[-1])
+            chain.append(nxt)
+    except BaseException:
+        for fd in chain:
+            os.close(fd)
+        raise
+    return chain
+
+
+entries = []
+with open(tree_file, "rb") as f:
+    for rec in f.read().split(b"\0"):
+        if not rec:
+            continue
+        meta, sep, rel = rec.partition(b"\t")
+        fields = meta.split(b" ")
+        if not sep or len(fields) != 3:
+            refuse("the committed tree listing is malformed")
+        mode, kind, oid = fields
+        if kind != b"blob" or mode not in (b"100644", b"100755"):
+            refuse("the committed tree has an entry that is not a regular file (mode %s, type %s)"
+                   % (mode.decode(), kind.decode()))
+        if not path_ok(rel):
+            refuse("the committed tree has an unsafe path entry")
+        if rel == reserved:
+            refuse("a committed file uses the name reserved for the manifest")
+        entries.append((rel, mode, oid))
+
+# Selection, before any blob is read: a zero-byte placeholder for every committed path, then the
+# same rsync rules the stage copy uses decide which paths are sent. Excluded content is never expanded.
+os.mkdir(placeholder, 0o700)
+os.mkdir(probe, 0o700)
+root_fd = os.open(placeholder, DIR_FLAGS)
+try:
+    for rel, _mode, _oid in entries:
+        parts = rel.split(b"/")
+        chain = open_dir_chain(root_fd, parts[:-1])
+        try:
+            os.close(os.open(parts[-1], NEW_FILE, 0o600, dir_fd=chain[-1]))
+        finally:
+            for c in chain:
+                os.close(c)
+finally:
+    os.close(root_fd)
+cmd = [b"rsync", b"-a", b"--dry-run", b"-8", b"--no-H", b"--safe-links", b"--no-specials", b"--no-devices",
+       b"--no-implied-dirs"] + excludes + [b"--out-format=%n", placeholder + b"/", probe + b"/"]
+listed = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        timeout=300)
+if listed.returncode != 0:
+    refuse("rsync rejected the selection of the committed tree (exit %d)" % listed.returncode)
+allowed = set(line for line in listed.stdout.split(b"\n") if line)
+shutil.rmtree(placeholder)
+shutil.rmtree(probe)
+
+proc = subprocess.Popen([b"git", b"--git-dir=" + git_dir, b"--no-replace-objects", b"-c",
+                         b"core.hooksPath=/dev/null", b"cat-file", b"--batch"],
+                        cwd=wt, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+root_fd = os.open(out_root, DIR_FLAGS)
+written = 0
+try:
+    for rel, mode, oid in entries:
+        if rel not in allowed:
+            continue
+        parts = rel.split(b"/")
+        chain = open_dir_chain(root_fd, parts[:-1])
+        try:
+            fd = os.open(parts[-1], NEW_FILE, 0o600, dir_fd=chain[-1])
+            try:
+                proc.stdin.write(oid + b"\n")
+                proc.stdin.flush()
+                header = proc.stdout.readline().split()
+                if len(header) != 3 or header[0] != oid or header[1] != b"blob":
+                    refuse("git cat-file did not return a blob for a committed entry")
+                size = int(header[2])
+                # Checked from the header before the blob is written: the total is cumulative.
+                if written + size > cap:
+                    refuse("the committed tree would exceed the size cap before writing a blob (cap %d bytes); nothing is sent" % cap)
+                remaining = size
+                while remaining:
+                    chunk = proc.stdout.read(min(remaining, 1 << 20))
+                    if not chunk:
+                        refuse("git cat-file ended early")
+                    remaining -= len(chunk)
+                    view = memoryview(chunk)
+                    while view:
+                        view = view[os.write(fd, view):]
+                if proc.stdout.read(1) != b"\n":
+                    refuse("git cat-file output is malformed")
+                written += size
+                os.fchmod(fd, 0o755 if mode == b"100755" else 0o644)
+            finally:
+                os.close(fd)
+        finally:
+            for c in chain:
+                os.close(c)
+finally:
+    os.close(root_fd)
+    proc.stdin.close()
+    proc.stdout.close()
+    if proc.wait() != 0:
+        refuse("git cat-file exited with an error")
+sys.stdout.write("%d\n" % written)
+PY
+    )" || die "refused: could not materialize the committed tree; nothing is sent"
+}
+
+mkdir -m 0700 -- "$stage"
+stage_id="$(child_identity "$stage")" || die "refused: the stage directory is not a plain directory"
+materialize_committed_tree
+verify_child "$stage" "$stage_id" stage
+rsync -a --no-H --safe-links --no-specials --no-devices --no-implied-dirs "${excludes[@]}" "$snap_tree/" "$stage/"
+
+# --with-uncommitted: dirty, untracked and index-added files that pass the same rule set (the
+# names in send_list) are copied from one open descriptor each, by the helper below. Staged modes are
+# normalized (0755 when the file had an execute bit at selection, else 0644; setuid, setgid and sticky
+# are never kept). The manifest is sha256sum output and records content only, not modes.
+if [ "$with_uncommitted" -eq 1 ]; then
+    dirty_list="$STATE/stage/$id.dirty"
+    {
+        git_list "$wt" "$git_dir" ls-files -m -z
+        git_list "$wt" "$git_dir" ls-files -o --exclude-standard -z
+        git_list "$wt" "$git_dir" diff --cached --name-only -z HEAD
+    } >"$dirty_list" || die "could not list the uncommitted files with git"
+    python3 -I - "$wt" "$stage" "$dirty_list" "$send_list" "$materialized_bytes" "$size_cap" <<'PY' || die "refused: the uncommitted-file overlay failed; nothing is sent"
+import hashlib
+import os
+import stat
+import sys
+
+wt, stage, dirty_file, send_file = (os.fsencode(a) for a in sys.argv[1:5])
+committed_bytes = int(sys.argv[5])
+size_cap = int(sys.argv[6])
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def refuse(msg):
+    sys.stderr.write("ra-remote: refused: " + msg + "\n")
+    sys.exit(1)
+
+
+def read_names(path):
+    with open(path, "rb") as f:
+        return [n for n in f.read().split(b"\0") if n]
+
+
+def rel_ok(rel):
+    return not rel.startswith(b"/") and all(p not in (b"", b".", b"..") for p in rel.split(b"/"))
+
+
+def open_dirs(root_fd, parts, create):
+    """Walk parts from root_fd one component at a time, each relative to the previous directory
+    descriptor, never following a symlink. Returns the descriptor chain (root first); caller closes."""
+    chain = [os.dup(root_fd)]
+    try:
+        for part in parts:
+            try:
+                nxt = os.open(part, DIR_FLAGS, dir_fd=chain[-1])
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(part, 0o700, dir_fd=chain[-1])
+                nxt = os.open(part, DIR_FLAGS, dir_fd=chain[-1])
+            chain.append(nxt)
+    except BaseException:
+        for fd in chain:
+            os.close(fd)
+        raise
+    return chain
+
+
+def close_all(chain):
+    for fd in chain:
+        os.close(fd)
+
+
+def same_dir(a, b):
+    sa, sb = os.fstat(a), os.fstat(b)
+    return (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
+
+
+def live_absent(parts):
+    try:
+        chain = open_dirs(wt_fd, parts[:-1], False)
+    except FileNotFoundError:
+        return True
+    try:
+        try:
+            os.stat(parts[-1], dir_fd=chain[-1], follow_symlinks=False)
+            return False
+        except FileNotFoundError:
+            return True
+    finally:
+        close_all(chain)
+
+
+def copy_one(rel, parts, sel_ident, sel_sha, sel_exec, allowance):
+    live_chain = open_dirs(wt_fd, parts[:-1], False)
+    try:
+        leaf = os.open(parts[-1], FILE_FLAGS, dir_fd=live_chain[-1])
+        try:
+            before = os.fstat(leaf)
+            # Bound at selection: the object opened now must be the one whose bytes were hashed then.
+            if ident_rec_of(before) != sel_ident:
+                refuse("an uncommitted file changed after it was selected")
+            if ((before.st_mode & 0o111) != 0) != sel_exec:
+                refuse("an uncommitted file's execute bit changed after it was selected")
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_dev != root_dev:
+                refuse("an uncommitted file is not a single-link regular file on the worktree device")
+            digest = hashlib.sha256()
+            stage_chain = open_dirs(stage_fd, parts[:-1], True)
+            try:
+                parent = stage_chain[-1]
+                try:
+                    existing = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    existing = None
+                if existing is not None:
+                    if stat.S_ISDIR(existing.st_mode):
+                        refuse("a staged path is a directory")
+                    os.unlink(parts[-1], dir_fd=parent)
+                out = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              0o600, dir_fd=parent)
+                try:
+                    copied_bytes = 0
+                    while True:
+                        chunk = os.read(leaf, 1 << 20)
+                        if not chunk:
+                            break
+                        copied_bytes += len(chunk)
+                        if copied_bytes > allowance:
+                            refuse("an uncommitted file grew past the size cap while it was copied")
+                        digest.update(chunk)
+                        view = memoryview(chunk)
+                        while view:
+                            view = view[os.write(out, view):]
+                    # Normalized: 0755 if the file had any execute bit at selection, else 0644.
+                    # setuid, setgid and sticky are never set (the mode is set, not masked).
+                    os.fchmod(out, 0o755 if sel_exec else 0o644)
+                    os.fsync(out)
+                finally:
+                    os.close(out)
+                if digest.hexdigest() != sel_sha:
+                    refuse("an uncommitted file's content changed after it was selected")
+                if identity(os.fstat(leaf)) != identity(before):
+                    refuse("an uncommitted file changed while it was copied")
+            finally:
+                close_all(stage_chain)
+            # The parents must still be the directories that were walked: a swap during the copy refuses.
+            try:
+                again = open_dirs(wt_fd, parts[:-1], False)
+            except OSError:
+                refuse("a parent of an uncommitted file was replaced while it was copied")
+            try:
+                if len(again) != len(live_chain) or not all(same_dir(a, b) for a, b in zip(live_chain, again)):
+                    refuse("a parent of an uncommitted file was replaced while it was copied")
+            finally:
+                close_all(again)
+        finally:
+            os.close(leaf)
+    finally:
+        close_all(live_chain)
+
+
+def identity(s):
+    return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
+
+def ident_rec_of(s):
+    # Recorded at selection and compared at staging: device, inode, size, mtime and link count.
+    return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_nlink)
+
+
+def select_one(parts, budget):
+    """Selection: open the candidate through the descriptor walk, record its identity and the sha256
+    of its bytes. Staging must reopen the same object with that identity and hash it again."""
+    chain = open_dirs(wt_fd, parts[:-1], False)
+    try:
+        fd = os.open(parts[-1], FILE_FLAGS, dir_fd=chain[-1])
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_dev != root_dev:
+                refuse("an uncommitted file is not a single-link regular file on the worktree device")
+            if before.st_size > budget:
+                refuse("uncommitted files would exceed the size cap at selection (cap %d bytes); nothing is sent" % size_cap)
+            digest = hashlib.sha256()
+            while True:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    break
+                digest.update(chunk)
+            if identity(os.fstat(fd)) != identity(before):
+                refuse("an uncommitted file changed while it was selected")
+            return ident_rec_of(before), digest.hexdigest(), int((before.st_mode & 0o111) != 0)
+        finally:
+            os.close(fd)
+    finally:
+        close_all(chain)
+
+
+def main():
+    global wt_fd, stage_fd, root_dev
+    wt_fd = os.open(wt, DIR_FLAGS)
+    stage_fd = os.open(stage, DIR_FLAGS)
+    root_dev = os.fstat(wt_fd).st_dev
+    send_set = set(read_names(send_file))
+    names = read_names(dirty_file)
+    selected = {}
+    selected_total = 0
+    for rel in names:
+        if not rel_ok(rel):
+            refuse("an uncommitted path is unsafe")
+        if rel in send_set:
+            # The budget is what the cap leaves after the committed bytes and the files selected so far.
+            selected[rel] = select_one(rel.split(b"/"), size_cap - committed_bytes - selected_total)
+            selected_total += selected[rel][0][2]  # ident record: (dev, ino, size, mtime, nlink)
+    copied = removed = 0
+    for rel in names:
+        parts = rel.split(b"/")
+        if rel not in send_set:
+            # Deleted in the worktree: a committed copy must not stay staged.
+            if live_absent(parts):
+                try:
+                    schain = open_dirs(stage_fd, parts[:-1], False)
+                except FileNotFoundError:
+                    continue
+                try:
+                    try:
+                        st = os.stat(parts[-1], dir_fd=schain[-1], follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        refuse("a staged path is a directory")
+                    os.unlink(parts[-1], dir_fd=schain[-1])
+                    removed += 1
+                finally:
+                    close_all(schain)
+            continue
+        sel_ident, sel_sha, sel_exec = selected[rel]
+        # This file may grow to the cap less the committed bytes and every other selected file.
+        allowance = size_cap - committed_bytes - (selected_total - sel_ident[2])
+        copy_one(rel, parts, sel_ident, sel_sha, sel_exec, allowance)
+        copied += 1
+    sys.stderr.write("ra-remote: overlay: %d uncommitted file(s) copied, %d removed\n" % (copied, removed))
+
+
+try:
+    main()
+except OSError as e:
+    refuse("overlay I/O error: " + str(e))
+PY
+fi
+
+# This second source scan narrows the scan-to-stage race. It does not close the race
+# against a hostile concurrent writer. Untrusted processes must not write the worktree
+# during a run.
+declare -A rescanned_inodes=()
+source_changed=0
+while IFS= read -r -d '' source_file; do
+    source_rel="${source_file#"$wt"/}"
+    source_stat="$(stat -c '%d:%i:%h' -- "$source_file" 2>/dev/null || true)"
+    rescanned_inodes["$source_rel"]="$source_stat"
+    if [ -z "$source_stat" ] ||
+        [ -z "${source_inodes[$source_rel]+present}" ] ||
+        [ "${source_inodes[$source_rel]}" != "$source_stat" ] ||
+        [ "${source_stat##*:}" -gt 1 ]; then
+        source_changed=1
+        break
+    fi
+done < <(find "$wt" -path '*/.git' -prune -o -type f -print0)
+if [ "$source_changed" -eq 0 ]; then
+    for source_rel in "${!source_inodes[@]}"; do
+        if [ -z "${rescanned_inodes[$source_rel]+present}" ]; then
+            source_changed=1
+            break
+        fi
+    done
+fi
+if [ "$source_changed" -ne 0 ]; then
+    rm -rf --one-file-system -- "$stage"
+    die "refused: source file inodes or hard-link counts changed while the tree was staged"
+fi
+
+bytes="$(du -sb -- "$stage" | cut -f1)"
+[ "$bytes" -le "$size_cap" ] || die "staged tree is over the size cap ($bytes bytes, cap $size_cap); trim it or extend RA_EXTRA_EXCLUDES"
+# ---- manifest ------------------------------------------------------------
+# The manifest (sha256 and path of every staged file, from the staged bytes) is written into the
+# staged tree under a reserved name, so it is sent with the files. A repository file with that name
+# refuses the run. The runner does not verify it (that needs a runner change, out of scope here);
+# the client hashes the staged tree again after writing it and again before the upload.
+manifest="$STATE/stage/$id.manifest"
+# hash_stage OUT: sha256 of every staged regular file except the manifest, sorted by path.
+# Any symbolic link, device, pipe or socket in the staged tree refuses the run.
+hash_stage() {
+    local out="$1" odd
+    odd="$(find "$stage" -mindepth 1 \( -type l -o -type b -o -type c -o -type p -o -type s \) -print -quit)"
+    [ -z "$odd" ] || die "refused: the staged tree holds a link or special file; nothing is sent"
+    (cd -- "$stage" && find . -type f ! -path "./$RESERVED_MANIFEST" -printf '%P\0' | LC_ALL=C sort -z |
+        xargs -0 -r sha256sum) >"$out"
+}
+# verify_stage: the staged files must hash exactly to the manifest: a changed, extra or missing path refuses.
+verify_stage() {
+    local now="$STATE/stage/$id.verify"
+    hash_stage "$now" || die "refused: could not recompute the staged hashes"
+    cmp -s -- "$now" "$manifest" || die "refused: the staged tree does not match its manifest; nothing is sent"
+    rm -f -- "$now"
+    verify_child "$stage" "$stage_id" stage
+}
+[ ! -e "$stage/$RESERVED_MANIFEST" ] && [ ! -L "$stage/$RESERVED_MANIFEST" ] ||
+    die "refused: a repository file uses the name reserved for the manifest; nothing is sent"
+hash_stage "$manifest" || die "refused: could not build the manifest"
+(set -C && cat -- "$manifest" >"$stage/$RESERVED_MANIFEST") ||
+    die "refused: could not write the manifest into the staged tree"
+# The cap applies to what is sent, so the manifest is measured too. The logged byte count is this final value.
+bytes="$(du -sb -- "$stage" | cut -f1)"
+[ "$bytes" -le "$size_cap" ] || die "staged tree is over the size cap with the manifest included ($bytes bytes, cap $size_cap); trim it or extend RA_EXTRA_EXCLUDES"
+verify_stage
+if [ "$with_uncommitted" -eq 1 ]; then
+    echo "ra-remote: mode uncommitted overlay: committed snapshot plus the dirty files above" >&2
+else
+    dirty_count="$(git_list "$wt" "$git_dir" ls-files -m -z | tr -cd '\0' | wc -c)"
+    untracked_count="$(git_list "$wt" "$git_dir" ls-files -o --exclude-standard -z | tr -cd '\0' | wc -c)"
+    echo "ra-remote: mode committed-only: $dirty_count modified and $untracked_count untracked file(s) not sent (use --with-uncommitted)" >&2
+fi
+if [ "$snapshot_only" -eq 1 ]; then
+    cat -- "$manifest"
+    exit 0
+fi
+# The last check before the upload: the staged bytes are hashed again and compared with the manifest.
+verify_stage
+echo "ra-remote: job $id, sending $bytes bytes" >&2
+
+job_started=1
+# The profile is recorded when the request is built, before the upload, so a failed upload still
+# leaves it in the job log.
+[ -z "$profile" ] || printf 'profile=%s\n' "$profile" >>"$log"
+# Failover happens here only, and only on a rule a backend cannot argue with. A backend controls
+# its own exit code and its own stderr, so neither proves that it kept nothing.
+#  1. Preflight: before any source byte goes to a backend in a failover list, one data-free call
+#     (`exists JOB`, the call --job-exists makes) must answer "gone" with exit 0. If it does not
+#     (255, 75, a timeout, any other answer) nothing was sent to that backend, so the job goes to
+#     the next one.
+#  2. Once the preflight passed and the upload started, an upload that ends in 255 or 75 fails
+#     over only after the cleanup is confirmed: `rm JOB` succeeds and `exists JOB` reads back
+#     "gone". Otherwise cleanup-failed is logged and the run stops with the upload's own exit code.
+# Each backend is tried once. A forced backend or the single runner never fails over. After the
+# upload succeeds the job has begun and nothing below this loop ever re-sends it.
+while :; do
+    if [ "$list_mode" -eq 1 ] && [ "$be_forced" -eq 0 ]; then
+        pf_rc=0
+        pf_out="$(timeout 30 "${SSH[@]}" "$RA_RUNNER_HOST" "exists $id" </dev/null 2>/dev/null)" || pf_rc=$?
+        if [ "$pf_rc" -eq 0 ] && [ "$pf_out" != gone ]; then
+            pf_rc=255
+        fi
+        if [ "$pf_rc" -ne 0 ]; then
+            if [ "$((be_cur + 1))" -lt "$be_count" ]; then
+                echo "ra-remote: backend ${be_names[$be_cur]} did not answer the preflight (exit $pf_rc); nothing was sent to it; trying ${be_names[$((be_cur + 1))]}" >&2
+                printf 'failover from=%s exit=%s\n' "${be_names[$be_cur]}" "$pf_rc" >>"$log"
+                select_backend "$((be_cur + 1))"
+                continue
+            fi
+            case "$pf_rc" in
+                75) die "runner busy or disk low; nothing was sent" 75 ;;
+                *) die "runner unreachable or not answering; nothing was sent" 255 ;;
+            esac
+        fi
+    fi
+    set +e
+    tar -C "$stage" -b 1 -cf - . | "${SSH[@]}" "$RA_RUNNER_HOST" "put $id" >>"$remote_out" 2>&1
+    put_rc=("${PIPESTATUS[@]}")
+    set -e
+    flush_remote
+    if [ "${put_rc[0]}" -eq 0 ] && [ "${put_rc[1]}" -eq 0 ]; then
+        break
+    fi
+    case "${put_rc[1]}" in
+        255 | 75)
+            if [ "$list_mode" -eq 1 ] && [ "$be_forced" -eq 0 ] && [ "$((be_cur + 1))" -lt "$be_count" ]; then
+                # The upload started, so source bytes may sit on this backend whatever it printed
+                # or exited with. Only a confirmed cleanup lets the source go elsewhere.
+                cleanup_ok=0
+                if timeout 60 "${SSH[@]}" "$RA_RUNNER_HOST" "rm $id" </dev/null >/dev/null 2>&1 &&
+                    [ "$(timeout 30 "${SSH[@]}" "$RA_RUNNER_HOST" "exists $id" </dev/null 2>/dev/null || echo unknown)" = gone ]; then
+                    cleanup_ok=1
+                fi
+                if [ "$cleanup_ok" -eq 1 ]; then
+                    echo "ra-remote: backend ${be_names[$be_cur]} refused the upload (exit ${put_rc[1]}) and its job directory is confirmed removed; trying ${be_names[$((be_cur + 1))]}" >&2
+                    printf 'failover from=%s exit=%s\n' "${be_names[$be_cur]}" "${put_rc[1]}" >>"$log"
+                    select_backend "$((be_cur + 1))"
+                    continue
+                fi
+                printf 'cleanup-failed from=%s\n' "${be_names[$be_cur]}" >>"$log"
+                die "backend ${be_names[$be_cur]} refused the upload (exit ${put_rc[1]}) and its job directory could not be confirmed removed; not trying another backend" "${put_rc[1]}"
+            fi
+            ;;
+    esac
+    tail -n 20 -- "$log" | LC_ALL=C tr -d '\000-\010\013-\037\177' >&2
+    case "${put_rc[1]}" in
+        255) die "runner unreachable (ssh exit 255); nothing ran" 255 ;;
+        75) die "runner busy or disk low; nothing ran" 75 ;;
+        *) die "sync failed (tar=${put_rc[0]} ssh=${put_rc[1]}); nothing ran" 1 ;;
+    esac
+done
+if [ "$list_mode" -eq 1 ]; then
+    if [ "$be_forced" -eq 1 ]; then
+        printf 'backend=%s forced\n' "${be_names[$be_cur]}" >>"$log"
+    else
+        printf 'backend=%s\n' "${be_names[$be_cur]}" >>"$log"
+    fi
+    echo "ra-remote: backend ${be_names[$be_cur]}" >&2
+fi
+
+# ---- run -----------------------------------------------------------------
+if [ -n "$profile" ]; then
+    run_req="run2 $id $profile $cpus $mem $secs $deps $cmd_b64"
+    echo "ra-remote: running (cpus=$cpus memory=$mem timeout=${secs}s profile=$profile): $*" >&2
+else
+    run_req="run $id $py $cpus $mem $secs $visual $deps $cmd_b64"
+    echo "ra-remote: running (cpus=$cpus memory=$mem timeout=${secs}s py=$py): $*" >&2
+fi
+set +e
+timeout --kill-after=60 $((secs + 900 + 180)) \
+    "${SSH[@]}" "$RA_RUNNER_HOST" "$run_req" </dev/null 2>&1 |
+    tee -a -- "$remote_out" | LC_ALL=C tr -d '\000-\010\013-\037\177'
+rc="${PIPESTATUS[0]}"
+set -e
+flush_remote
+
+# ---- results back, allowlist only ---------------------------------------
+if [ "${#fetch[@]}" -gt 0 ]; then
+    mkdir -p -- "$fetch_to"
+    got_tar="$STATE/stage/$id.results.tar"
+    if timeout 300 "${SSH[@]}" "$RA_RUNNER_HOST" "get $id ${fetch[*]}" </dev/null >"$got_tar" 2>>"$remote_out"; then
+        # The runner is not trusted: the archive must hold exactly the files
+        # asked for, all regular files, before anything is extracted.
+        want="$(printf '%s\n' "${fetch[@]}" | sort)"
+        have="$(tar -tf "$got_tar" | sort)"
+        types="$(tar -tvf "$got_tar" | cut -c1 | grep -Evc '^-$' || true)"
+        if [ "$want" = "$have" ] && [ "${types:-0}" -eq 0 ]; then
+            tar -xf "$got_tar" -C "$fetch_to" --no-same-owner --no-same-permissions
+            echo "ra-remote: fetched ${#fetch[@]} file(s) to $fetch_to" >&2
+        else
+            echo "ra-remote: results archive did not match the allowlist; nothing extracted" >&2
+        fi
+    else
+        echo "ra-remote: could not fetch results (see $log)" >&2
+    fi
+    rm -f -- "$got_tar"
+    flush_remote
+fi
+
+# ---- summary -------------------------------------------------------------
+case "$rc" in
+    255) echo "ra-remote: ssh failed mid-run (255); the runner may be down" >&2 ;;
+    124) echo "ra-remote: command timed out after ${secs}s" >&2 ;;
+    75) echo "ra-remote: runner busy or disk low" >&2 ;;
+esac
+echo "ra-remote: job $id exit=$rc; log: $log" >&2
+echo "ra-remote: last 25 lines of the log" >&2
+tail -n 25 -- "$log" | LC_ALL=C tr -d '\000-\010\013-\037\177' >&2
+
+# Local logs older than 14 days: exact name pattern, this directory only.
+find "$STATE/logs" -maxdepth 1 -type f -regextype posix-extended \
+    -regex '.*/[a-f0-9]{16}\.log' -mtime +14 -delete 2>/dev/null || true
+
+exit "$rc"

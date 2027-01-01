@@ -1,0 +1,365 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# ra-tools: read the runner tool manifest (runner/tools.toml) and act on it. Pure bash and awk, no Python,
+# so it runs in the bare Debian base image, on the runner host and on the Proxmox builder. The manifest is
+# data: it is parsed, never executed, and every value is checked against a narrow character set before it
+# reaches a command line.
+#
+# usage: ra-tools COMMAND MANIFEST [ARGS]
+#   validate MANIFEST                          check the whole manifest; exit 0, or 2 naming the problem
+#   dump MANIFEST                              normalized records, tab separated (tests, other tools)
+#   get MANIFEST NAME FIELD                    one field of one tool
+#   build-args MANIFEST                        KEY=VALUE lines for the image build (base images, uv, Pythons)
+#   smoke-list MANIFEST                        NAME, CHECK and EXPECT for every tool, tab separated
+#   record MANIFEST                            "name version" for every tool (the image version record)
+#   install-apt MANIFEST [NAME...]             apt-get install every kind=apt tool at its exact version (root);
+#                                              with names, only those (each must be an apt tool of the manifest)
+#   install-downloads MANIFEST [BINDIR]        fetch, sha256-verify and unpack every kind=download tool
+#   install-pip MANIFEST VENV [BINDIR]         install every kind=pip tool and its locked closure, hashes required
+#
+# RA_TOOLS_DRY=1 makes the install commands print what they would run (prefixed "+ ") and run nothing.
+#
+# Manifest subset (anything else is refused): comment and blank lines; `schema_version = "1"`; `[[tool]]` and
+# `[[pip_dep]]` table headers; `key = "string"`; `key = ["a", "b"]` on one line. No escapes, no inline tables.
+
+set -Eeuo pipefail
+
+die() { echo "ra-tools: $*" >&2; exit 2; }
+
+# parse FILE: print "table<TAB>index<TAB>key<TAB>value" records, or refuse with the line number.
+parse() {
+    [ -f "$1" ] && [ ! -L "$1" ] || die "manifest is not a regular file: $1"
+    LC_ALL=C awk '
+    function fail(m) { print "ra-tools: manifest line " NR ": " m > "/dev/stderr"; bad = 1; exit 2 }
+    /^[ \t]*(#.*)?$/ { next }
+    $0 == "[[tool]]" { tab = "tool"; idx["tool"]++; next }
+    $0 == "[[pip_dep]]" { tab = "pip_dep"; idx["pip_dep"]++; next }
+    /^\[/ { fail("unsupported table header") }
+    {
+        if (match($0, /^[a-z0-9_]+ = /) == 0) fail("not a key = value line")
+        key = substr($0, 1, RLENGTH - 3); val = substr($0, RLENGTH + 1)
+        if (substr(val, 1, 1) == "\"") {
+            if (val !~ /^"[^"\\]*"$/) fail("string must be double quoted with no escapes")
+            val = substr(val, 2, length(val) - 2)
+        } else if (substr(val, 1, 1) == "[") {
+            if (val !~ /^\[("[^"\\]*"(, "[^"\\]*")*)?\]$/) fail("array must be one line of plain strings")
+            val = substr(val, 2, length(val) - 2); gsub(/"/, "", val); gsub(/, /, ",", val)
+        } else fail("value must be a string or an array of strings")
+        t = (tab == "" ? "top" : tab); i = (tab == "" ? 0 : idx[tab])
+        if ((t SUBSEP i SUBSEP key) in seen) fail("duplicate key " key)
+        seen[t SUBSEP i SUBSEP key] = 1
+        if (index(val, "\t") > 0) fail("tab in value")
+        print t "\t" i "\t" key "\t" val
+    }
+    END { if (bad) exit 2 }' "$1"
+}
+
+# Validated manifest records, loaded into associative arrays: V["tool:3:name"], NT (tool count), NP (dep count).
+declare -A V=()
+NT=0 NP=0
+load() {
+    local file="$1" out t i k v
+    out="$(parse "$file")" || exit 2
+    V=() NT=0 NP=0
+    while IFS=$'\t' read -r t i k v; do
+        V["$t:$i:$k"]="$v"
+        case "$t" in
+        tool) [ "$i" -le "$NT" ] || NT="$i" ;;
+        pip_dep) [ "$i" -le "$NP" ] || NP="$i" ;;
+        esac
+    done <<<"$out"
+    validate_loaded
+}
+
+f() { printf '%s' "${V[$1:$2:$3]-}"; } # f TABLE INDEX KEY
+
+re_name='^[a-z0-9][a-z0-9.-]*$'
+re_ver='^[A-Za-z0-9.+:~-]+$'
+re_text='^[A-Za-z0-9 .,;:()/_+-]+$'
+re_cmd='^[A-Za-z0-9 ._/=:+~-]+$'
+re_url='^https://[A-Za-z0-9._/{}-]+$'
+re_member='^[A-Za-z0-9._/{}-]+$'
+re_hex='^[0-9a-f]{64}$'
+re_date='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+HOLD_DAYS=7
+MANUAL_REVIEW=() WAIVED=()
+
+# check_hold LABEL KEY-PREFIX INDEX REQUIRED(1|0): the 7-day hold. `released` is the publisher's release date
+# (YYYY-MM-DD, UTC). It must be a real date, not in the future, and at least HOLD_DAYS before today's UTC date,
+# unless the entry carries `hold_waiver` (a reason of 12 or more characters, for a Critical or High security fix).
+# A waiver on an entry that already passes the hold is stale and refused. Nothing may override `today`.
+check_hold() {
+    local label="$1" t="$2" i="$3" required="$4" rel waiver today cutoff
+    rel="${V[$t:$i:released]-}"
+    waiver="${V[$t:$i:hold_waiver]-}"
+    if [ -n "${V[$t:$i:hold_waiver]+x}" ]; then
+        [[ $waiver =~ $re_text ]] && [ "${#waiver}" -ge 12 ] || die "$label: hold_waiver needs a reason of at least 12 characters from the plain-text set"
+    fi
+    if [ -z "${V[$t:$i:released]+x}" ]; then
+        [ "$required" = 0 ] || die "$label: missing key released (publisher release date, YYYY-MM-DD)"
+        return 0
+    fi
+    [[ $rel =~ $re_date ]] || die "$label: released must be YYYY-MM-DD"
+    [ "$(date -u -d "$rel" +%F 2>/dev/null)" = "$rel" ] || die "$label: released is not a real date"
+    today="$(date -u +%F)"
+    cutoff="$(date -u -d "$today - $HOLD_DAYS days" +%F)"
+    [[ ! $rel > $today ]] || die "$label: released is in the future"
+    if [[ $rel > $cutoff ]]; then
+        [ -n "$waiver" ] || die "$label: released $rel is less than $HOLD_DAYS days before $today (the hold); add hold_waiver = \"<reason>\" only for a Critical or High security fix"
+        WAIVED+=("$label")
+    elif [ -n "$waiver" ]; then
+        die "$label: hold_waiver on an entry that already passes the hold; remove it"
+    fi
+}
+
+# need_key TABLE IDX KEY LABEL REGEX
+need_key() {
+    local val
+    [ -n "${V[$1:$2:$3]+x}" ] || die "$4: missing key $3"
+    val="${V[$1:$2:$3]}"
+    [[ $val =~ $5 ]] || die "$4: key $3 is empty or has characters outside the allowed set"
+}
+
+validate_loaded() {
+    local i n kind k allowed seen_names=" " label key lowered
+    [ "${V[top:0:schema_version]-}" = "1" ] || die "schema_version must be \"1\""
+    for key in "${!V[@]}"; do
+        case "$key" in top:0:schema_version | tool:* | pip_dep:*) ;; *) die "unknown top-level key ${key#top:0:}" ;; esac
+    done
+    [ "$NT" -gt 0 ] || die "the manifest lists no tools"
+    for ((i = 1; i <= NT; i++)); do
+        n="$(f tool "$i" name)"
+        label="tool #$i${n:+ ($n)}"
+        need_key tool "$i" name "$label" "$re_name"
+        n="$(f tool "$i" name)"
+        label="tool $n"
+        case "$seen_names" in *" $n "*) die "$label: listed twice" ;; esac
+        seen_names+="$n "
+        need_key tool "$i" kind "$label" '^[a-z-]+$'
+        need_key tool "$i" version "$label" "$re_ver"
+        need_key tool "$i" purpose "$label" "$re_text"
+        need_key tool "$i" check "$label" "$re_cmd"
+        need_key tool "$i" expect "$label" "$re_cmd"
+        kind="$(f tool "$i" kind)"
+        [ "$(f tool "$i" version)" != latest ] || die "$label: version must be exact, not latest"
+        case "$kind" in
+        apt | uv-python | pip) allowed=" name kind version purpose check expect released hold_waiver " ;;
+        image)
+            allowed=" name kind version purpose check expect ref digest released hold_waiver "
+            need_key tool "$i" ref "$label" '^[a-z0-9./_:-]+$'
+            need_key tool "$i" digest "$label" '^sha256:[0-9a-f]{64}$'
+            ;;
+        download)
+            allowed=" name kind version purpose check expect url sha256 archive dest member released hold_waiver "
+            need_key tool "$i" url "$label" "$re_url"
+            [[ "$(f tool "$i" url)" == *"{version}"* ]] || die "$label: url must contain {version}"
+            need_key tool "$i" sha256 "$label" "$re_hex"
+            need_key tool "$i" dest "$label" '^[a-z0-9][a-z0-9._-]*$'
+            need_key tool "$i" archive "$label" '^(tar\.gz|tar\.xz|zip|raw)$'
+            if [ "$(f tool "$i" archive)" = raw ]; then
+                [ -z "${V[tool:$i:member]+x}" ] || die "$label: a raw download has no member"
+            else
+                need_key tool "$i" member "$label" "$re_member"
+                [[ "$(f tool "$i" member)" != *..* && "$(f tool "$i" member)" != /* ]] || die "$label: member must be a relative path without .."
+            fi
+            ;;
+        *) die "$label: unknown kind $kind" ;;
+        esac
+        case "$kind" in
+        apt)
+            check_hold "$label" tool "$i" 0
+            [ -n "${V[tool:$i:released]+x}" ] || MANUAL_REVIEW+=("$n")
+            ;;
+        *) check_hold "$label" tool "$i" 1 ;;
+        esac
+        [ "$kind" != uv-python ] || [[ "$(f tool "$i" version)" =~ ^3\.[0-9]+\.[0-9]+$ ]] || die "$label: a uv-python version must be a full X.Y.Z"
+        [ "$kind" != image ] || [[ "$(f tool "$i" ref)" != *@* ]] || die "$label: ref carries no digest; the digest is its own key"
+        for k in "${!V[@]}"; do
+            case "$k" in tool:"$i":*) [[ $allowed == *" ${k##*:} "* ]] || die "$label: key ${k##*:} is not allowed for kind $kind" ;; esac
+        done
+    done
+    for ((i = 1; i <= NP; i++)); do
+        label="pip_dep #$i"
+        need_key pip_dep "$i" name "$label" "$re_name"
+        label="pip_dep $(f pip_dep "$i" name)"
+        need_key pip_dep "$i" version "$label" "$re_ver"
+        need_key pip_dep "$i" sha256 "$label" '^[0-9a-f]{64}(,[0-9a-f]{64})*$'
+        check_hold "$label" pip_dep "$i" 1
+        [ -z "${V[pip_dep:$i:requires]+x}" ] || [[ "${V[pip_dep:$i:requires]}" =~ ^[a-z0-9][a-z0-9.,-]*$ ]] || die "$label: requires must list package names"
+        for k in "${!V[@]}"; do
+            case "$k" in pip_dep:"$i":*) [[ " name version sha256 released hold_waiver requires " == *" ${k##*:} "* ]] || die "$label: key ${k##*:} is not allowed" ;; esac
+        done
+    done
+    # Cross checks. The build needs these by name; pip tools must be in the lock; unpackers must be installed.
+    for n in debian node uv python3.11 python3.12 python3.13; do
+        case "$seen_names" in *" $n "*) ;; *) die "required tool missing: $n" ;; esac
+    done
+    [ "$(tool_field debian kind)" = image ] && [ "$(tool_field node kind)" = image ] && [ "$(tool_field uv kind)" = image ] ||
+        die "debian, node and uv must be kind=image"
+    for ((i = 1; i <= NT; i++)); do
+        kind="$(f tool "$i" kind)"
+        if [ "$kind" = pip ]; then
+            lowered="$(f tool "$i" name)"
+            have_dep "$lowered" "$(f tool "$i" version)" || die "tool $lowered: no matching [[pip_dep]] (name and version) in the lock"
+        fi
+        if [ "$kind" = download ]; then
+            case "$(f tool "$i" archive)" in
+            zip) case "$seen_names" in *" unzip "*) ;; *) die "tool $(f tool "$i" name): a zip download needs the apt tool unzip" ;; esac ;;
+            tar.xz) case "$seen_names" in *" xz-utils "*) ;; *) die "tool $(f tool "$i" name): a tar.xz download needs the apt tool xz-utils" ;; esac ;;
+            esac
+        fi
+    done
+    case "$seen_names" in *" curl "*) ;; *) die "required tool missing: curl (downloads need it)" ;; esac
+    # The lock must be a closed set: every package a locked package requires is itself locked.
+    local j req r
+    for ((j = 1; j <= NP; j++)); do
+        [ -n "${V[pip_dep:$j:requires]+x}" ] || continue
+        IFS=, read -r -a req <<<"${V[pip_dep:$j:requires]}"
+        for r in "${req[@]}"; do
+            have_dep_name "$r" || die "pip_dep $(f pip_dep "$j" name): requires $r, which is not in the lock"
+        done
+    done
+}
+
+have_dep_name() { # NAME
+    local j
+    for ((j = 1; j <= NP; j++)); do [ "$(f pip_dep "$j" name)" = "$1" ] && return 0; done
+    return 1
+}
+
+have_dep() { # NAME VERSION
+    local j
+    for ((j = 1; j <= NP; j++)); do
+        [ "$(f pip_dep "$j" name)" = "$1" ] && [ "$(f pip_dep "$j" version)" = "$2" ] && return 0
+    done
+    return 1
+}
+
+tool_index() { # NAME -> index on stdout
+    local i
+    for ((i = 1; i <= NT; i++)); do
+        [ "$(f tool "$i" name)" = "$1" ] && { echo "$i"; return 0; }
+    done
+    return 1
+}
+tool_field() { local i; i="$(tool_index "$1")" || die "no such tool: $1"; f tool "$i" "$2"; }
+
+run() {
+    if [ "${RA_TOOLS_DRY:-0}" = 1 ]; then printf '+'; printf ' %s' "$@"; printf '\n'; else "$@"; fi
+}
+
+expand() { printf '%s' "${1//\{version\}/$2}"; }
+
+cmd_install_apt() {
+    local i args=() want n found
+    # Names given: install exactly those, and refuse a name that is not an apt tool of the manifest.
+    for want in "$@"; do
+        found=0
+        for ((i = 1; i <= NT; i++)); do
+            n="$(f tool "$i" name)"
+            if [ "$n" = "$want" ] && [ "$(f tool "$i" kind)" = apt ]; then found=1; fi
+        done
+        [ "$found" -eq 1 ] || die "install-apt: not an apt tool of the manifest: $want"
+    done
+    for ((i = 1; i <= NT; i++)); do
+        [ "$(f tool "$i" kind)" = apt ] || continue
+        n="$(f tool "$i" name)"
+        if [ "$#" -eq 0 ]; then
+            args+=("$n=$(f tool "$i" version)")
+        else
+            for want in "$@"; do
+                [ "$want" = "$n" ] && args+=("$n=$(f tool "$i" version)")
+            done
+        fi
+    done
+    [ "${#args[@]}" -gt 0 ] || die "no apt tools in the manifest"
+    run apt-get update
+    run apt-get install -y --no-install-recommends "${args[@]}"
+    if [ "${RA_TOOLS_DRY:-0}" != 1 ]; then rm -rf /var/lib/apt/lists/*; else echo "+ rm -rf /var/lib/apt/lists/*"; fi
+}
+
+cmd_install_downloads() {
+    local bindir="${1:-/usr/local/bin}" i name ver url sha arch member dest tmp work
+    tmp="$(mktemp -d)"
+    for ((i = 1; i <= NT; i++)); do
+        [ "$(f tool "$i" kind)" = download ] || continue
+        name="$(f tool "$i" name)" ver="$(f tool "$i" version)"
+        url="$(expand "$(f tool "$i" url)" "$ver")" sha="$(f tool "$i" sha256)" arch="$(f tool "$i" archive)"
+        dest="$(f tool "$i" dest)" member="$(expand "$(f tool "$i" member)" "$ver")"
+        work="$tmp/$name"
+        mkdir -p -- "$work"
+        run curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$work/download" "$url"
+        if [ "${RA_TOOLS_DRY:-0}" = 1 ]; then
+            echo "+ sha256sum -c: $sha  $work/download"
+        else
+            printf '%s  %s\n' "$sha" "$work/download" | sha256sum -c --status - || die "$name: sha256 mismatch for $url"
+        fi
+        case "$arch" in
+        raw) run cp -- "$work/download" "$work/out" ;;
+        tar.gz) run tar -xzf "$work/download" -C "$work" -- "$member"; run mv -- "$work/$member" "$work/out" ;;
+        tar.xz) run tar -xJf "$work/download" -C "$work" -- "$member"; run mv -- "$work/$member" "$work/out" ;;
+        zip) run unzip -q -j "$work/download" "$member" -d "$work/unz"; run mv -- "$work/unz/${member##*/}" "$work/out" ;;
+        esac
+        run install -m 0755 -- "$work/out" "$bindir/$dest"
+    done
+    rm -rf -- "$tmp"
+}
+
+cmd_install_pip() {
+    local venv="$1" bindir="${2:-/usr/local/bin}" i j req exe seen=" " tmp
+    tmp="$(mktemp -d)"
+    req="$tmp/requirements.txt"
+    : >"$req"
+    for ((j = 1; j <= NP; j++)); do
+        {
+            printf '%s==%s' "$(f pip_dep "$j" name)" "$(f pip_dep "$j" version)"
+            IFS=, read -r -a hs <<<"$(f pip_dep "$j" sha256)"
+            for h in "${hs[@]}"; do printf ' \\\n    --hash=sha256:%s' "$h"; done
+            printf '\n'
+        } >>"$req"
+    done
+    run uv venv --no-config -q --python /usr/local/bin/python3.13 "$venv"
+    run uv pip install --no-config -q --python "$venv/bin/python" --require-hashes --no-deps --only-binary :all: -r "$req"
+    # --no-deps trusts the lock; `uv pip check` makes the resolver confirm it: a missing or conflicting
+    # dependency in the installed environment fails the build.
+    run uv pip check --python "$venv/bin/python" || die "pip check failed: the locked closure is incomplete or inconsistent"
+    for ((i = 1; i <= NT; i++)); do
+        [ "$(f tool "$i" kind)" = pip ] || continue
+        exe="$(f tool "$i" check)"; exe="${exe%% *}"
+        case "$seen" in *" $exe "*) continue ;; esac
+        seen+="$exe "
+        if [ "${RA_TOOLS_DRY:-0}" != 1 ]; then [ -x "$venv/bin/$exe" ] || die "$(f tool "$i" name): $venv/bin/$exe was not installed"; fi
+        run ln -s "$venv/bin/$exe" "$bindir/$exe"
+    done
+    rm -rf -- "$tmp"
+}
+
+main() {
+    local cmd="${1:-}" manifest="${2:-}" i
+    [ -n "$cmd" ] && [ -n "$manifest" ] || { sed -n '9,22p' "$0" >&2; exit 2; }
+    load "$manifest"
+    case "$cmd" in
+    validate)
+        echo "ra-tools: OK: $NT tools, $NP locked packages (hold: every dated entry released at least $HOLD_DAYS days before $(date -u +%F))"
+        [ "${#WAIVED[@]}" -eq 0 ] || echo "ra-tools: hold waived for: ${WAIVED[*]}"
+        [ "${#MANUAL_REVIEW[@]}" -eq 0 ] || echo "ra-tools: manual review (apt, no release date the validator can check): ${MANUAL_REVIEW[*]}"
+        ;;
+    dump) parse "$manifest" ;;
+    get) [ $# -eq 4 ] || die "usage: get MANIFEST NAME FIELD"; tool_field "$3" "$4"; echo ;;
+    build-args)
+        for n in debian:DEBIAN_IMAGE node:NODE_IMAGE uv:UV_IMAGE; do
+            printf '%s=%s@%s\n' "${n#*:}" "$(tool_field "${n%%:*}" ref)" "$(tool_field "${n%%:*}" digest)"
+        done
+        printf 'UV_VERSION=%s\n' "$(tool_field uv version)"
+        for n in 11 12 13; do printf 'PY3%s_VERSION=%s\n' "$n" "$(tool_field "python3.$n" version)"; done
+        ;;
+    smoke-list) for ((i = 1; i <= NT; i++)); do printf '%s\t%s\t%s\n' "$(f tool "$i" name)" "$(f tool "$i" check)" "$(f tool "$i" expect)"; done ;;
+    record) for ((i = 1; i <= NT; i++)); do printf '%s %s %s\n' "$(f tool "$i" kind)" "$(f tool "$i" name)" "$(f tool "$i" version)"; done ;;
+    install-apt) shift 2; cmd_install_apt "$@" ;;
+    install-downloads) cmd_install_downloads "${3:-/usr/local/bin}" ;;
+    install-pip) [ -n "${3:-}" ] || die "usage: install-pip MANIFEST VENV [BINDIR]"; cmd_install_pip "$3" "${4:-/usr/local/bin}" ;;
+    *) die "unknown command: $cmd" ;;
+    esac
+}
+main "$@"

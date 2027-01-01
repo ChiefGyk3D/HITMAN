@@ -1,0 +1,214 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: Apache-2.0
+import os
+import pathlib
+import shutil
+import sys
+import tarfile
+import warnings
+
+MAX_MEMBERS = 10_000
+MAX_NAME_BYTES = 4096
+MAX_TOTAL = 2 * 1024 * 1024 * 1024
+MAX_MEMBER = 2 * 1024 * 1024 * 1024
+COPY_CHUNK = 1024 * 1024
+# GNU tar's default blocking factor pads archives to 20 512-byte records.
+MAX_TRAILING_BYTES = 20 * 512
+REFUSAL = "ra-archive-extract: refused archive"
+
+
+class Refused(Exception):
+    pass
+
+
+def safe_parts(name: str) -> tuple[str, ...]:
+    path = pathlib.PurePosixPath(name)
+    if (
+        not name
+        or path.is_absolute()
+        or ".." in path.parts
+        or len(name.encode("utf-8")) > MAX_NAME_BYTES
+    ):
+        raise Refused
+    parts = tuple(part for part in path.parts if part not in ("", "."))
+    if not parts and name not in (".", "./"):
+        raise Refused
+    return parts
+
+
+def open_directory(root_fd: int, parts: tuple[str, ...], create: bool) -> int:
+    current = os.dup(root_fd)
+    try:
+        for part in parts:
+            if create:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=current)
+                except FileExistsError:
+                    pass
+            following = os.open(
+                part,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=current,
+            )
+            os.close(current)
+            current = following
+        return current
+    except BaseException:
+        os.close(current)
+        raise
+
+
+def validate_trailing_data(path: pathlib.Path, offset: int) -> None:
+    trailer_length = 0
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        while chunk := stream.read(COPY_CHUNK):
+            trailer_length += len(chunk)
+            if any(chunk) or trailer_length > MAX_TRAILING_BYTES:
+                raise Refused
+    if trailer_length < 1024:
+        raise Refused
+
+
+def inspect(
+    archive: tarfile.TarFile, path: pathlib.Path, max_total: int = MAX_TOTAL
+) -> tuple[list[tuple[tarfile.TarInfo, tuple[str, ...]]], int]:
+    members: list[tuple[tarfile.TarInfo, tuple[str, ...]]] = []
+    names: set[str] = set()
+    total = 0
+    for member in archive:
+        if len(members) >= MAX_MEMBERS:
+            raise Refused
+        parts = safe_parts(member.name)
+        if not parts and not member.isdir():
+            raise Refused
+        normalized = "/".join(parts)
+        if normalized in names:
+            raise Refused
+        names.add(normalized)
+        if not (member.isfile() or member.isdir()):
+            raise Refused
+        if member.mode & 0o6000 or member.size < 0 or member.size > MAX_MEMBER:
+            raise Refused
+        total += member.size
+        if total > max_total:
+            raise Refused
+        # Apply Python's supported extraction policy even though this helper performs
+        # the final no-follow opens itself.
+        tarfile.data_filter(member, str(path.parent))
+        members.append((member, parts))
+    validate_trailing_data(path, archive.offset)
+    return members, total
+
+
+def extract(
+    archive: tarfile.TarFile,
+    destination: pathlib.Path,
+    members: list[tuple[tarfile.TarInfo, tuple[str, ...]]],
+    max_total: int = MAX_TOTAL,
+) -> int:
+    written_total = 0
+    root_fd = os.open(destination, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for member, parts in members:
+            if member.isdir():
+                directory_fd = open_directory(root_fd, parts, True)
+                # 0700: the job container runs as the same uid (podman --userns=keep-id, image without a USER
+                # line; a 0700 host folder is already used that way for the cache), so only the owner needs it.
+                # The rule flags any literal mode above 0600, but a directory needs the owner x bit.
+                os.fchmod(directory_fd, 0o700)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+                os.close(directory_fd)
+                continue
+            parent_fd = open_directory(root_fd, parts[:-1], True)
+            try:
+                output_fd = os.open(
+                    parts[-1],
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=parent_fd,
+                )
+            finally:
+                os.close(parent_fd)
+            source = archive.extractfile(member)
+            if source is None:
+                os.close(output_fd)
+                raise Refused
+            member_written = 0
+            try:
+                while True:
+                    # allowance is what the caps still permit, NOT the read size. Reading one
+                    # byte past it (and never more than one chunk) detects a member that would
+                    # cross a cap without refusing every ordinary file larger than one chunk.
+                    allowance = min(MAX_MEMBER - member_written, max_total - written_total)
+                    if allowance < 0:
+                        raise Refused
+                    chunk = source.read(min(COPY_CHUNK, allowance + 1))
+                    if not chunk:
+                        break
+                    if len(chunk) > allowance:
+                        raise Refused
+                    view = memoryview(chunk)
+                    while view:
+                        count = os.write(output_fd, view)
+                        if count <= 0:
+                            raise Refused
+                        view = view[count:]
+                        member_written += count
+                        written_total += count
+                        if member_written > MAX_MEMBER or written_total > max_total:
+                            raise Refused
+                if member_written != member.size:
+                    raise Refused
+                os.fchmod(output_fd, 0o755 if member.mode & 0o111 else 0o644)
+            finally:
+                source.close()
+                os.close(output_fd)
+    finally:
+        os.close(root_fd)
+    return written_total
+
+
+def main() -> int:
+    if sys.version_info < (3, 12):
+        print("ra-archive-extract: Python 3.12 or newer is required", file=sys.stderr)
+        return 2
+    # usage: ra-archive-extract ARCHIVE EMPTY_DIRECTORY [MAX_EXTRACTED_BYTES]
+    # The optional third argument can only lower the fixed total cap, never raise it.
+    if len(sys.argv) not in (3, 4):
+        print(REFUSAL, file=sys.stderr)
+        return 2
+    max_total = MAX_TOTAL
+    if len(sys.argv) == 4:
+        if not (sys.argv[3].isascii() and sys.argv[3].isdigit() and len(sys.argv[3]) <= 12):
+            print(REFUSAL, file=sys.stderr)
+            return 2
+        max_total = min(MAX_TOTAL, int(sys.argv[3]))
+    archive_path = pathlib.Path(sys.argv[1])
+    destination = pathlib.Path(sys.argv[2])
+    may_clean_dest = False
+    try:
+        if destination.is_symlink() or not destination.is_dir() or any(destination.iterdir()):
+            raise Refused
+        may_clean_dest = True
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with tarfile.open(archive_path, "r:") as archive:
+                members, _ = inspect(archive, archive_path, max_total)
+                written = extract(archive, destination, members, max_total)
+        print(len(members))
+        print(written)
+        return 0
+    except BaseException as error:
+        if isinstance(error, (KeyboardInterrupt, SystemExit)):
+            raise
+        if may_clean_dest:
+            try:
+                shutil.rmtree(destination)
+            except OSError:
+                pass
+        print(REFUSAL, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

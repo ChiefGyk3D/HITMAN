@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# ra-claude-ro-entrypoint: the forced command for the read-only diagnostics account (script 10).
+# Installed root-owned, mode 0755, at /usr/local/lib/ra-runner/ra-claude-ro-entrypoint.
+#
+# The client's requested command arrives in SSH_ORIGINAL_COMMAND. It must be EXACTLY one of the words
+# below, with no arguments. Anything else prints the allowlist and exits 2. No pipes, redirects,
+# expansion or eval of client text: the text is only compared to fixed words with `case`.
+#
+#   checks       run the installed 01-readonly-checks.sh --non-interactive
+#   status       uptime, load, memory, disk, lid and sleep policy, Wi-Fi state, the sweep timer and the
+#                egress filter unit (no addresses)
+#   ssh-sources  last five ssh "Accepted" log lines (SHOWS SOURCE ADDRESSES; screen only, never paste or save)
+#   ufw          sudo ufw status numbered
+#   nft          sudo nft list table inet ra_runner
+#   journal-ra   last 100 lines of the runner sweep and egress units
+#   ping         prints ok
+#
+# This account can read diagnostics but cannot change anything. Root is reached only through the exact
+# sudoers lines script 10 installs.
+#
+# Fact status:
+#   VERIFIED  sshd_config(5) ForceCommand: the original client command is in SSH_ORIGINAL_COMMAND.
+#   INFERRED  with ForceCommand set, sshd runs it through the account's login shell with -c, so the
+#             account needs a real shell (not nologin); sudo -n fails instead of prompting.
+
+set -Eeuo pipefail
+
+LIBDIR=/usr/local/lib/ra-runner
+CHECKS="$LIBDIR/claude-ro/01-readonly-checks.sh"
+
+# Re-exec with an empty environment so nothing the client sent (AcceptEnv names such as LANG) reaches
+# a command. $1 is a fixed marker, never client data.
+if [ "${1:-}" != "--cleaned" ]; then
+    exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C HOME=/nonexistent \
+        SSH_ORIGINAL_COMMAND="${SSH_ORIGINAL_COMMAND:-}" \
+        /bin/bash "$0" --cleaned
+fi
+umask 077
+
+log() { if command -v logger >/dev/null 2>&1; then logger -t ra-claude-ro -- "$1" || true; fi; }
+
+allowlist() {
+    cat >&2 <<'EOF'
+allowed commands (no arguments):
+  checks       read-only survey (01-readonly-checks, non-interactive)
+  status       uptime, load, memory, disk, lid and sleep policy, wifi, units
+  ssh-sources  last five ssh Accepted log lines (source addresses; screen only)
+  ufw          ufw status numbered
+  nft          nft list table inet ra_runner
+  journal-ra   last 100 lines of the runner sweep and egress units
+  ping         prints ok
+EOF
+}
+
+cmd="${SSH_ORIGINAL_COMMAND:-}"
+case "$cmd" in
+checks)
+    log "run checks"
+    exec "$CHECKS" --non-interactive
+    ;;
+status)
+    log "run status"
+    echo "== uptime =="
+    uptime
+    echo "== load =="
+    cat /proc/loadavg
+    echo "== memory =="
+    free -h
+    echo "== disk =="
+    for p in / /srv; do [ -d "$p" ] && df -h --output=target,size,used,avail,pcent "$p" | tail -n 1; done
+    echo "== lid and idle policy (merged logind config) =="
+    systemd-analyze cat-config systemd/logind.conf 2>/dev/null |
+        grep -E '^[[:space:]]*(HandleLidSwitch|HandleLidSwitchExternalPower|HandleLidSwitchDocked|IdleAction)=' || echo "(none set)"
+    echo "== sleep targets =="
+    for t in sleep.target suspend.target hibernate.target hybrid-sleep.target; do
+        printf '%s: %s\n' "$t" "$(systemctl is-enabled "$t" 2>/dev/null || true)"
+    done
+    echo "== wifi (device, type, state only) =="
+    if command -v nmcli >/dev/null 2>&1; then
+        nmcli -t -f DEVICE,TYPE,STATE device status 2>/dev/null | grep ':wifi:' || echo "(no wifi device)"
+        wl="$(nmcli -t -f DEVICE,TYPE device status 2>/dev/null | awk -F: '$2=="wifi" {print $1; exit}' || true)"
+        if [ -n "$wl" ] && command -v iw >/dev/null 2>&1; then
+            printf 'power save: %s\n' "$(iw dev "$wl" get power_save 2>&1 | head -n 1 | tr 'A-Z' 'a-z' | sed 's/^power save: *//')"
+        fi
+    else
+        echo "(nmcli not installed)"
+    fi
+    echo "== runner units =="
+    for u in ra-runner-sweep.timer ra-runner-egress.service; do
+        printf '%s: active=%s enabled=%s\n' "$u" "$(systemctl is-active "$u" 2>/dev/null || true)" "$(systemctl is-enabled "$u" 2>/dev/null || true)"
+    done
+    ;;
+ssh-sources)
+    log "run ssh-sources"
+    echo "(source addresses below: read on screen only, do not paste or save)"
+    sudo -n /usr/bin/journalctl -u ssh -g Accepted --no-pager -o cat -n 5 | tail -n 5
+    ;;
+ufw)
+    log "run ufw"
+    sudo -n /usr/sbin/ufw status numbered
+    ;;
+nft)
+    log "run nft"
+    sudo -n /usr/sbin/nft list table inet ra_runner
+    ;;
+journal-ra)
+    log "run journal-ra"
+    sudo -n /usr/bin/journalctl -u ra-runner-sweep.service -u ra-runner-egress.service -n 100 --no-pager -o short-iso
+    ;;
+ping)
+    echo ok
+    ;;
+*)
+    # The refused text is deliberately not logged (no log injection).
+    log "refused a command outside the allowlist"
+    allowlist
+    exit 2
+    ;;
+esac

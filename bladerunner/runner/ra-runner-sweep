@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# ra-runner-sweep: remove job directories older than N hours from the runner. Run by a systemd timer
+# as the unprivileged runner user (step 04).
+#
+#   ra-runner-sweep [HOURS]      default 6; must be 3..168
+#
+# It touches only BASE/jobs/<16 hex> directories, one exact path at a time, and only after checking
+# that the path is a real directory directly under BASE/jobs. It never uses a wildcard delete and
+# never leaves BASE/jobs. A job whose container is still running is skipped.
+
+set -euo pipefail
+
+[ -r /etc/ra-runner.conf ] && . /etc/ra-runner.conf
+BASE="$(realpath -e -- "${RA_BASE:-/srv/ra-runner}")"
+hours="${1:-6}"
+[[ $hours =~ ^[0-9]{1,3}$ ]] && [ "$hours" -ge 3 ] && [ "$hours" -le 168 ] || {
+    echo "ra-runner-sweep: hours must be 3..168" >&2
+    exit 2
+}
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+jobs_dir="$BASE/jobs"
+[ -d "$jobs_dir" ] && [ ! -L "$jobs_dir" ] || {
+    echo "ra-runner-sweep: $jobs_dir missing" >&2
+    exit 2
+}
+
+reservations_dir="$BASE/locks/reservations"
+if [ -d "$reservations_dir" ] && [ ! -L "$reservations_dir" ] &&
+    [ "$(realpath -e -- "$reservations_dir")" = "$reservations_dir" ]; then
+    while IFS= read -r -d '' r; do
+        id="${r##*/}"
+        [[ $id =~ ^[a-f0-9]{16}$ ]] || continue
+        [ "$r" = "$reservations_dir/$id" ] || continue
+        [ -f "$r" ] && [ ! -L "$r" ] || continue
+        exec {reservationfd}<>"$r"
+        if flock -n "$reservationfd"; then
+            rm -f -- "$r"
+        fi
+        exec {reservationfd}>&-
+    done < <(find "$reservations_dir" -mindepth 1 -maxdepth 1 -type f -mmin "+$((hours * 60))" -print0)
+fi
+
+staging_dir="$BASE/staging"
+if [ -d "$staging_dir" ] && [ ! -L "$staging_dir" ] &&
+    [ "$(realpath -e -- "$staging_dir")" = "$staging_dir" ]; then
+    while IFS= read -r -d '' d; do
+        id="${d##*/}"
+        [[ $id =~ ^[a-f0-9]{16}$ ]] || continue
+        [ "$d" = "$staging_dir/$id" ] || continue
+        [ -d "$d" ] && [ ! -L "$d" ] || continue
+        [ "$(realpath -e -- "$d")" = "$d" ] || continue
+        reservation="$reservations_dir/$id"
+        if [ -f "$reservation" ] && [ ! -L "$reservation" ]; then
+            exec {reservationfd}<>"$reservation"
+            if ! flock -n "$reservationfd"; then
+                exec {reservationfd}>&-
+                continue
+            fi
+            if [ -z "$(find "$reservation" -maxdepth 0 -mmin "+$((hours * 60))" -print)" ]; then
+                exec {reservationfd}>&-
+                continue
+            fi
+            exec {reservationfd}>&-
+        fi
+        rm -rf --one-file-system -- "$d"
+        echo "ra-runner-sweep: removed stale staging upload $id"
+    done < <(find "$staging_dir" -mindepth 1 -maxdepth 1 -type d -mmin "+$((hours * 60))" -print0)
+fi
+
+removed=0
+failed=0
+mkdir -p -- "$BASE/locks"
+while IFS= read -r -d '' d; do
+    id="${d##*/}"
+    [[ $id =~ ^[a-f0-9]{16}$ ]] || continue
+    [ "$d" = "$jobs_dir/$id" ] || continue
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    [ "$(realpath -e -- "$d")" = "$d" ] || continue
+    # A run holds BASE/locks/job-ID.lock until it exits: a job that is busy is skipped, never waited for.
+    lock="$BASE/locks/job-$id.lock"
+    # Never write through a symlink or into a non-regular file: such a job is kept, loudly. Appending
+    # does not truncate. Residual: check and open are two steps; BASE/locks belongs to the runner user
+    # and is reachable from neither a job container nor the forced command.
+    if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then
+        echo "ra-runner-sweep: unsafe lock path for $id; job kept" >&2
+        failed=$((failed + 1))
+        continue
+    fi
+    exec {jobfd}>>"$lock"
+    if ! flock -n "$jobfd"; then
+        exec {jobfd}>&-
+        continue
+    fi
+    # Fail closed: when podman cannot say whether the container runs, the job stays. The error is
+    # left on stderr.
+    if ! running="$(podman ps -q --filter "name=^ra-$id\$")"; then
+        echo "ra-runner-sweep: podman ps failed for $id; job kept" >&2
+        failed=$((failed + 1))
+        exec {jobfd}>&-
+        continue
+    fi
+    if [ -n "$running" ]; then
+        exec {jobfd}>&-
+        continue
+    fi
+    podman rm -f -t 2 "ra-$id" >/dev/null 2>&1 || true
+    rm -rf --one-file-system -- "$d"
+    rm -f -- "$lock"
+    exec {jobfd}>&-
+    removed=$((removed + 1))
+    echo "ra-runner-sweep: removed $id"
+done < <(find "$jobs_dir" -mindepth 1 -maxdepth 1 -type d -mmin "+$((hours * 60))" -print0)
+
+echo "ra-runner-sweep: $removed job dir(s) older than ${hours}h removed"
+[ "$failed" -eq 0 ] || {
+    echo "ra-runner-sweep: $failed job(s) kept (podman ps failed or an unsafe lock path)" >&2
+    exit 1
+}

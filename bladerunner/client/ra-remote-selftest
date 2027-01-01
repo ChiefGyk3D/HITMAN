@@ -1,0 +1,3120 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# ra-remote-selftest: prove the runner's isolation with a tiny throwaway job.
+# It makes a one-file git repo under the dev folder, runs a handful of small
+# jobs through ra-remote, and prints PASS or FAIL per check. Exit 0 only if
+# every check passes. It needs the same RA_RUNNER_HOST, RA_RUNNER_KEY and
+# RA_RUNNER_USER as ra-remote and talks to the runner only through ra-remote.
+#
+# Checks: exit code propagation, no network, filesystem isolation (mounts,
+# read-only root, no VCS data, no credential-looking files, nothing outside the
+# job), refusal of malformed and escaping requests, timeout, result allowlist,
+# and that every job directory is gone afterwards. Also the privacy gate: the
+# real deny file is valid, and private folders, listed repos and non-public
+# remotes are refused (checks run with --plan; nothing connects).
+#
+# RA_SELFTEST_ONLY=privacy runs only the local privacy-gate checks (sections 0, 9 and
+# 10). It overrides the runner settings with placeholders that cannot resolve, puts a
+# fake ssh and scp first on PATH, and asserts after every case that the fakes were
+# never called (they log the argument count only). RA_SELFTEST_ONLY=all is the default.
+
+set -uo pipefail
+umask 077
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ra_orig="${RA_REMOTE_BIN:-$here/ra-remote}"
+ra_src="$ra_orig"
+RA="$ra_src"
+ra_real="$RA"
+DEV_ROOT="$(realpath -e -- "${RA_DEV_ROOT:-$HOME/.local/share/reach-around-dev}")" || exit 2
+[ -x "$RA" ] || {
+    echo "selftest: $RA is not executable" >&2
+    exit 2
+}
+
+sid="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+repo="$DEV_ROOT/ra-selftest-$sid"
+outside="$(mktemp -d -p "${XDG_RUNTIME_DIR:-/tmp}" ra-selftest-outside.XXXXXX)"
+work="$(mktemp -d -p "${XDG_RUNTIME_DIR:-/tmp}" ra-selftest-work.XXXXXX)"
+patched_dir="$(mktemp -d -p "${XDG_RUNTIME_DIR:-/tmp}" ra-selftest-patched.XXXXXX)"
+
+# Home seam, in a patched copy only: production takes HOME from the account database (BR-11-01),
+# never from the environment. Every other check here sets a fake HOME, so ra_src is a copy that
+# re-reads HOME before the environment is cleared. ra_orig stays the unpatched production file.
+ra_src="$work/ra-remote-homeseam"
+{
+    sed -n '1p' "$ra_orig"
+    printf '%s\n' 'RA_HOMESEAM="${HOME:-}"'
+    sed -e '1d' -e 's|^HOME="$(trusted_home)" \|\| builtin exit 2$|HOME="$RA_HOMESEAM"|' "$ra_orig"
+} >"$ra_src"
+chmod 0700 "$ra_src"
+RA="$ra_src"
+ra_real="$RA"
+
+# Test seam, in a patched copy only: the production script reads no environment control.
+# This copy re-reads the four test variables into shell variables before the environment is
+# cleared, then uses them where production uses fixed paths. Every line must match exactly once.
+ra_seam="$work/ra-remote-seam"
+{
+    sed -n '1p' "$ra_src"
+    printf '%s\n' 'RA_SEAM_DENY="${RA_REMOTE_DENY:-}"; RA_SEAM_ALLOW="${RA_REMOTE_ALLOW:-}"; RA_SEAM_CHECK="${RA_REMOTE_PRIVATE_CHECK:-}"; RA_SEAM_DEV="${RA_DEV_ROOT:-}"; RA_SEAM_GITSYS="${RA_TEST_GIT_SYSTEM:-}"; RA_SEAM_CAP="${RA_REMOTE_CAP:-}"'
+    sed -e '1d' \
+        -e 's|^for dr_path in "$HOME/.local/share/reach-around-dev" "$HOME/.local/share/safo-dev/agents" "$HOME/.local/share/chatty-kathy-dev" "$HOME/.local/share/homelab-identity-dev" "$HOME/.local/share/fafo-dev"; do|for dr_path in "${RA_SEAM_DEV:-$HOME/.local/share/reach-around-dev}" "$HOME/.local/share/safo-dev/agents" "$HOME/.local/share/chatty-kathy-dev" "$HOME/.local/share/homelab-identity-dev" "$HOME/.local/share/fafo-dev"; do|' \
+        -e 's|^DENY_FILE="$(select_control_file deny "$RA_USER_CONF_DIR/deny")"|DENY_FILE="${RA_SEAM_DENY:-$(select_control_file deny "$RA_USER_CONF_DIR/deny")}"|' \
+        -e 's|^ALLOW_FILE="$(select_control_file allow "$RA_USER_CONF_DIR/allow-private")"|ALLOW_FILE="${RA_SEAM_ALLOW:-$(select_control_file allow "$RA_USER_CONF_DIR/allow-private")}"|' \
+        -e 's|^PRIVATE_CHECK=strict$|PRIVATE_CHECK="${RA_SEAM_CHECK:-strict}"|' \
+        -e 's|^    git --no-replace-objects -C "$worktree_path" --git-dir="$git_dir_path"|    env GIT_CONFIG_SYSTEM="${RA_SEAM_GITSYS:-/dev/null}" git --no-replace-objects -C "$worktree_path" --git-dir="$git_dir_path"|' \
+        -e 's|^size_cap=2147483648$|size_cap="${RA_SEAM_CAP:-2147483648}"|' \
+        "$ra_src"
+} >"$ra_seam"
+if [ "$(grep -c 'RA_SEAM_' "$ra_seam")" -ne 7 ]; then
+    echo "selftest: the seam patch did not apply to every control line; stopping" >&2
+    exit 2
+fi
+chmod 0700 "$ra_seam"
+RA="$ra_seam"
+ra_real="$RA"
+pass=0
+fail=0
+jobs_seen=()
+
+cleanup() {
+    # Exact paths this script made, nothing matched by a wildcard.
+    [[ $repo =~ ^"$DEV_ROOT"/ra-selftest-[a-f0-9]{8}$ ]] && [ -d "$repo" ] && rm -rf --one-file-system -- "$repo"
+    [ -d "$outside" ] && rm -rf --one-file-system -- "$outside"
+    [ -d "$work" ] && rm -rf --one-file-system -- "$work"
+    [ -d "$patched_dir" ] && rm -rf --one-file-system -- "$patched_dir"
+    [[ ${snap_repo:-} =~ ^"$DEV_ROOT"/ra-selftest-snap-[a-f0-9]{8}$ ]] && [ -d "$snap_repo" ] && rm -rf --one-file-system -- "$snap_repo"
+    [[ ${modes_repo:-} =~ ^"$DEV_ROOT"/ra-selftest-modes-[a-f0-9]{8}$ ]] && [ -d "$modes_repo" ] && rm -rf --one-file-system -- "$modes_repo"
+    [[ ${size_repo:-} =~ ^"$DEV_ROOT"/ra-selftest-size-[a-f0-9]{8}$ ]] && [ -d "$size_repo" ] && rm -rf --one-file-system -- "$size_repo"
+}
+trap cleanup EXIT
+
+ok() {
+    echo "PASS  $1"
+    pass=$((pass + 1))
+}
+bad() {
+    echo "FAIL  $1  ($2)"
+    fail=$((fail + 1))
+}
+expect_rc() { # NAME WANT GOT
+    if [ "$3" -eq "$2" ]; then ok "$1"; else bad "$1" "wanted exit $2, got $3"; fi
+}
+note_job() { # STDERR-FILE
+    local j
+    j="$(grep -Eo 'job [a-f0-9]{16}' "$1" | head -n 1 | cut -d' ' -f2 || true)"
+    [ -n "$j" ] && jobs_seen+=("$j")
+}
+
+# ---- the throwaway repo --------------------------------------------------
+mkdir -m 0700 -- "$repo"
+git -C "$repo" init -q
+printf 'keep\n' >"$repo/keepme.txt"
+# Canaries: names the filter must keep off the runner. Contents are harmless.
+printf 'CANARY_NOT_A_SECRET\n' >"$repo/.env"
+printf 'CANARY_NOT_A_KEY\n' >"$repo/id_ed25519"
+mkdir -p "$repo/node_modules/x"
+printf 'x\n' >"$repo/node_modules/x/index.js"
+# Default staging sends committed content only, so the throwaway repo gets one commit.
+git -C "$repo" add -A
+git -C "$repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture
+# Uncommitted symlink: must not travel. (A committed symlink now refuses the run, by design.)
+ln -s /etc/passwd "$repo/escape-link" # must not travel (--safe-links)
+
+R() { "$RA" "$@"; }
+
+: >"$work/deny-empty"
+export RA_REMOTE_DENY="$work/deny-empty"
+# Fixture worktrees have no git remote, so the gate refuses them unless their absolute path is
+# listed here. Each throwaway fixture that must reach a later check is added to this file.
+printf '%s\n' "$repo" >"$work/allow-fixtures"
+chmod 0600 "$work/allow-fixtures"
+export RA_REMOTE_ALLOW="$work/allow-fixtures"
+# RA_SELFTEST_ONLY=privacy runs only the local privacy-gate checks (sections 0, 9 and
+# 10 below): nothing in that subset reaches the runner. The default, all, runs every check.
+only="${RA_SELFTEST_ONLY:-all}"
+case "$only" in all | privacy) ;; *)
+    echo "selftest: RA_SELFTEST_ONLY must be all or privacy" >&2
+    exit 2
+    ;;
+esac
+stub_log="$work/runner-stub.log"
+rsync_log="$work/rsync-stub.log"
+env_names_log="$work/env-names.log"
+: >"$stub_log"
+: >"$rsync_log"
+: >"$env_names_log"
+# untouched NAME: after each privacy case, the fake runner transports were never called.
+untouched() {
+    [ "$only" = privacy ] || return 0
+    if [ -s "$stub_log" ]; then
+        bad "runner untouched after: $1" "fake ssh or scp was called"
+        : >"$stub_log"
+    else
+        ok "runner untouched after: $1"
+    fi
+}
+if [ "$only" = privacy ]; then
+    # Placeholders that cannot reach anything; these replace any real runner settings.
+    export RA_RUNNER_HOST="ra-selftest-unresolvable.invalid"
+    export RA_RUNNER_USER="ra-selftest-stub"
+    printf 'placeholder, not a key\n' >"$work/runner-key"
+    chmod 0600 "$work/runner-key"
+    export RA_RUNNER_KEY="$work/runner-key"
+    mkdir -m 0700 -- "$work/stubbin"
+    for cmd in ssh scp curl gh; do
+        cat >"$work/stubbin/$cmd" <<EOF
+#!/usr/bin/env bash
+printf '$cmd called (%s args)\n' "\$#" >>"$stub_log"
+{ printf '%s env-names:' '$cmd'; builtin compgen -e | while IFS= read -r name; do printf ' %s' "\$name"; done; printf '\n'; } >>"$env_names_log"
+exit 99
+EOF
+        chmod 0700 "$work/stubbin/$cmd"
+    done
+    real_rsync="$(command -v rsync)"
+    cat >"$work/stubbin/rsync" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+    if [ "\$arg" = --dry-run ]; then
+        dry_run=1
+    fi
+done
+if [ "\${dry_run:-0}" -eq 0 ] && [ -s "$work/hardlink-source" ]; then
+    ln "\$(<"$work/hardlink-source")" "\$(<"$work/hardlink-target")"
+fi
+for arg in "\$@"; do
+    if [ "\$arg" = -H ] || [ "\$arg" = --hard-links ]; then
+        printf 'hard-link option used\n' >>"$rsync_log"
+    fi
+    case "\$arg" in
+        --files-from=*) tr '\\0' '\\n' <"\${arg#--files-from=}" >>"$work/rsync-files.log" 2>/dev/null ;;
+    esac
+done
+exec "$real_rsync" "\$@"
+EOF
+    chmod 0700 "$work/stubbin/rsync"
+    export PATH="$work/stubbin:$PATH"
+fi
+
+# stub_order NAME: in privacy-only mode the fake transports must be the first match on PATH.
+# Checked before each privacy group; a real curl, gh, ssh, scp or rsync outside the stubs fails the suite.
+stub_order() {
+    [ "$only" = privacy ] || return 0
+    if [ "$(command -v curl)" = "$work/stubbin/curl" ] && [ "$(command -v gh)" = "$work/stubbin/gh" ] &&
+        [ "$(command -v ssh)" = "$work/stubbin/ssh" ] && [ "$(command -v scp)" = "$work/stubbin/scp" ] &&
+        [ "$(command -v rsync)" = "$work/stubbin/rsync" ]; then
+        ok "stub order: fake transports first on PATH before $1"
+    else
+        bad "stub order: fake transports first on PATH before $1" "a transport resolves outside the stubs"
+    fi
+}
+
+# The production entry point must select privileged Bash by absolute path.
+IFS= read -r production_shebang <"$ra_real"
+if [ "$production_shebang" = '#!/bin/bash -p' ]; then
+    ok "privacy gate: production uses the privileged absolute Bash shebang"
+else
+    bad "privacy gate: production uses the privileged absolute Bash shebang" "found: $production_shebang"
+fi
+
+# Direct execution must not resolve Bash or security-relevant tools through the caller's PATH.
+hostile_startup_marker="$work/hostile-startup-called"
+hostile_startup_dir="$work/hostile-startup-bin"
+mkdir -m 0700 -- "$hostile_startup_dir"
+for cmd in bash env ssh git; do
+    printf '#!/bin/sh\n: >"$hostile_startup_marker"\nexit 99\n' >"$hostile_startup_dir/$cmd"
+    chmod 0700 "$hostile_startup_dir/$cmd"
+done
+rm -f -- "$hostile_startup_marker"
+PATH="$hostile_startup_dir:/usr/local/bin:/usr/bin:/bin" hostile_startup_marker="$hostile_startup_marker" \
+    "$ra_real" --plan "$repo" -- true >/dev/null 2>"$work/e-hostile-startup"
+rc=$?
+if [ "$rc" -eq 0 ] && [ ! -e "$hostile_startup_marker" ]; then
+    ok "privacy gate: direct execution ignores hostile bash, env, ssh and git on PATH"
+else
+    bad "privacy gate: direct execution ignores hostile bash, env, ssh and git on PATH" \
+        "exit $rc or a hostile executable ran"
+fi
+untouched "direct execution ignores hostile startup PATH"
+
+# Privileged Bash must not import exported functions, including functions used by hardening.
+rm -f -- "$hostile_startup_marker"
+(
+    for cmd in compgen unset hash command builtin exec echo printf test "[" cd; do
+        eval "function $cmd { : >\"\$hostile_startup_marker\"; return 99; }"
+        declare -fx "$cmd"
+    done
+    hostile_startup_marker="$hostile_startup_marker" \
+        "$ra_real" --plan "$repo" -- true >/dev/null 2>"$work/e-hostile-builtins"
+)
+rc=$?
+if [ "$rc" -eq 0 ] && [ ! -e "$hostile_startup_marker" ]; then
+    ok "privacy gate: direct execution ignores exported hardening functions"
+else
+    bad "privacy gate: direct execution ignores exported hardening functions" \
+        "exit $rc or an exported function ran"
+fi
+untouched "direct execution ignores exported hardening functions"
+
+# Privileged Bash must ignore BASH_ENV on the supported direct path.
+bash_env_file="$work/hostile-bash-env"
+printf ': >"$hostile_startup_marker"\n' >"$bash_env_file"
+rm -f -- "$hostile_startup_marker"
+BASH_ENV="$bash_env_file" hostile_startup_marker="$hostile_startup_marker" \
+    "$ra_real" --plan "$repo" -- true >/dev/null 2>"$work/e-bash-env"
+rc=$?
+if [ "$rc" -eq 0 ] && [ ! -e "$hostile_startup_marker" ]; then
+    ok "privacy gate: direct execution ignores BASH_ENV"
+else
+    bad "privacy gate: direct execution ignores BASH_ENV" "exit $rc or BASH_ENV ran"
+fi
+untouched "direct execution ignores BASH_ENV"
+
+# Invoking the file as an argument to Bash is unsupported and refused. This
+# clean-environment test does not claim safety from startup code already run.
+refused_message='ra-remote: refused: run it as a program (its shebang makes bash privileged), not as an argument to bash'
+/usr/bin/env -i HOME="$HOME" PATH=/usr/local/bin:/usr/bin:/bin \
+    /bin/bash "$ra_real" >"$work/o-bash-argument" 2>"$work/e-bash-argument"
+rc=$?
+if [ "$rc" -eq 2 ] && [ ! -s "$work/o-bash-argument" ] &&
+    grep -Fxq "$refused_message" "$work/e-bash-argument"; then
+    ok "privacy gate: invocation as an argument to Bash is refused"
+else
+    bad "privacy gate: invocation as an argument to Bash is refused" \
+        "exit $rc or refusal message differed"
+fi
+untouched "invocation as an argument to Bash is refused"
+
+# 0. privacy gate: the owner's real deny file exists and parses. The rest of the
+# run uses an empty deny file so the throwaway repo is never blocked by it; the
+# gate itself is exercised in check 9 with purpose-made deny files. Runs in both
+# modes, after the privacy-only placeholders are in place.
+"$RA" --check-deny >"$work/o0" 2>&1
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "deny file present and valid"; else bad "deny file present and valid" "$(tail -n 1 "$work/o0")"; fi
+
+# patch_once SRC DST FROM TO: write DST as SRC with FROM replaced by TO. FROM must occur
+# exactly once in SRC (one line, one occurrence), or the setup stops; the production script
+# is never edited. The copy is byte-preserving: every trailing newline of SRC is kept. The
+# diff check then requires DST to differ from SRC only on the declared line, or setup stops.
+patch_once() {
+    local src="$1" dst="$2" from="$3" to="$4" count content rest occurrences
+    local diff_file expected hunks minus plus other drc
+    count="$(grep -cF -- "$from" "$src")" || count=0
+    if [ "$count" -ne 1 ]; then
+        echo "selftest: patch pattern matched $count times in $src; stopping" >&2
+        exit 2
+    fi
+    # The trailing x stops command substitution from stripping the source's newlines.
+    content="$(
+        cat -- "$src"
+        printf x
+    )"
+    content="${content%x}"
+    rest="$content"
+    occurrences=0
+    while [[ $rest == *"$from"* ]]; do
+        occurrences=$((occurrences + 1))
+        rest="${rest#*"$from"}"
+    done
+    if [ "$occurrences" -ne 1 ]; then
+        echo "selftest: patch pattern occurs $occurrences times in $src; stopping" >&2
+        exit 2
+    fi
+    printf '%s' "${content/"$from"/"$to"}" >"$dst"
+    chmod 0700 "$dst"
+    # Diff check: -U0 leaves only changed lines. A no-op expects no changes; a real
+    # substitution expects one hunk with one removed and one added line. Anything else,
+    # including a "\ No newline" marker, stops setup.
+    diff_file="$dst.diff"
+    diff -U0 -- "$src" "$dst" >"$diff_file"
+    drc=$?
+    if [ "$from" = "$to" ]; then expected=0; else expected=$count; fi
+    read -r hunks minus plus other < <(awk 'NR > 2 {
+        if (/^@@/) h++; else if (/^-/) m++; else if (/^\+/) p++; else o++
+    } END { printf "%d %d %d %d\n", h + 0, m + 0, p + 0, o + 0 }' "$diff_file")
+    if [ "$drc" -gt 1 ] || [ "$hunks" -ne "$expected" ] || [ "$minus" -ne "$expected" ] ||
+        [ "$plus" -ne "$expected" ] || [ "$other" -ne 0 ]; then
+        echo "selftest: $dst differs from $src outside the declared substitution; stopping" >&2
+        exit 2
+    fi
+    rm -f -- "$diff_file"
+}
+
+# 0a. patch_once is byte-preserving and refuses any change beyond the declared substitution.
+# Each case runs in a subshell because patch_once exits when it refuses.
+pt_src="$work/pt-src"
+pt_dst="$work/pt-dst"
+pt_exp="$work/pt-exp"
+printf 'alpha=TOKEN_X\nbeta=1\n\n\n' >"$pt_src"
+printf 'alpha=TOKEN_Y\nbeta=1\n\n\n' >"$pt_exp"
+(patch_once "$pt_src" "$pt_dst" 'TOKEN_X' 'TOKEN_Y') 2>/dev/null
+rc=$?
+if [ "$rc" -eq 0 ] && cmp -s "$pt_exp" "$pt_dst"; then
+    ok "patch_once keeps two trailing newlines and changes only the declared line"
+else
+    bad "patch_once keeps two trailing newlines and changes only the declared line" \
+        "exit $rc, or the patched copy differed from the expected bytes (cmp)"
+fi
+(patch_once "$pt_src" "$pt_dst" 'TOKEN_X' 'TOKEN_X') 2>/dev/null
+rc=$?
+if [ "$rc" -eq 0 ] && cmp -s "$pt_src" "$pt_dst"; then
+    ok "patch_once no-op copy is byte-identical (cmp)"
+else
+    bad "patch_once no-op copy is byte-identical (cmp)" "exit $rc, or the copy differed from the source (cmp)"
+fi
+printf 'pair=TOKEN_X TOKEN_X\n' >"$work/pt-twice"
+rm -f -- "$pt_dst"
+(patch_once "$work/pt-twice" "$pt_dst" 'TOKEN_X' 'TOKEN_Y') 2>/dev/null
+rc=$?
+if [ "$rc" -eq 2 ] && [ ! -e "$pt_dst" ]; then
+    ok "patch_once refuses a second occurrence on the same line"
+else
+    bad "patch_once refuses a second occurrence on the same line" "exit $rc or a copy was written"
+fi
+printf 'one=TOKEN_X\ntwo=TOKEN_X\n' >"$work/pt-lines"
+rm -f -- "$pt_dst"
+(patch_once "$work/pt-lines" "$pt_dst" 'TOKEN_X' 'TOKEN_Y') 2>/dev/null
+rc=$?
+if [ "$rc" -eq 2 ] && [ ! -e "$pt_dst" ]; then
+    ok "patch_once refuses a second matching line"
+else
+    bad "patch_once refuses a second matching line" "exit $rc or a copy was written"
+fi
+rm -f -- "$pt_src" "$pt_dst" "$pt_exp" "$work/pt-twice" "$work/pt-lines"
+
+# 0b. the production gate carries no test seam: no RA_SELFTEST read anywhere in it.
+grep -Fq RA_SELFTEST "$ra_real"
+seam_grep_rc=$?
+if [ "$seam_grep_rc" -eq 1 ]; then ok "production gate has no test seam"; else bad "production gate has no test seam" "grep exit $seam_grep_rc (1 means no RA_SELFTEST string)"; fi
+
+# 0c. test-mode variables in the environment are ignored by the production gate. Its curl is
+# /usr/bin/curl (or /bin/curl), never the fake. unshare -rn keeps any real call off the network;
+# the root-owned check may refuse first (a user namespace shows root-owned files as unmapped),
+# so either the absolute-path refusal or a no-network "HTTP none" is accepted, never a pass.
+printf '#!/usr/bin/env bash\n: >"%s"\nprintf 200\n' "$work/seam-called" >"$work/seam-curl"
+chmod 0700 "$work/seam-curl"
+git -C "$repo" remote add ra-seam-remote "https://github.com/ChiefGyk3D/example-private.git"
+rm -f "$work/seam-called"
+RA_SELFTEST_ONLY=privacy RA_SELFTEST_CURL="$work/seam-curl" RA_REMOTE_STATE="$work/seam-state" \
+    RA_REMOTE_DENY="$work/deny-empty" unshare -rn "$ra_real" "$repo" -- true >/dev/null 2>"$work/e-seam"
+rc=$?
+git -C "$repo" remote remove ra-seam-remote
+if [ "$rc" -eq 2 ] && [ ! -e "$work/seam-called" ] &&
+    { grep -Fq '/usr/bin/curl' "$work/e-seam" || grep -Fq 'HTTP none' "$work/e-seam" ||
+        grep -Fq 'trusted PATH directory' "$work/e-seam"; }; then
+    ok "privacy gate: test-mode variables in the environment are ignored (absolute curl path)"
+else
+    bad "privacy gate: test-mode variables in the environment are ignored (absolute curl path)" \
+        "exit $rc, fake curl was called, or the refusal was not the absolute-path or no-network one"
+fi
+untouched "test-mode variables in the environment are ignored"
+
+if [ "$only" = all ]; then
+    # 1. exit code propagation
+    R --no-deps --timeout 60 --cpus 2 --memory 4g "$repo" -- bash -c 'exit 7' >/dev/null 2>"$work/e1"
+    expect_rc "exit code 7 propagates" 7 $?
+    note_job "$work/e1"
+    R --no-deps --timeout 60 --cpus 2 --memory 4g "$repo" -- true >/dev/null 2>"$work/e2"
+    expect_rc "exit code 0 propagates" 0 $?
+    note_job "$work/e2"
+
+    # 2. no network: only loopback exists and a connect fails fast
+    R --no-deps --timeout 60 --cpus 2 --memory 4g "$repo" -- bash -c '
+  n="$(ls /sys/class/net | tr "\n" " ")"
+  [ "$n" = "lo " ] || { echo "interfaces: $n"; exit 11; }
+  if timeout 5 bash -c "exec 3<>/dev/tcp/1.1.1.1/53" 2>/dev/null; then echo "connected"; exit 12; fi
+  exit 0' >"$work/o3" 2>"$work/e3"
+    expect_rc "no network (only lo, outbound connect fails)" 0 $?
+    note_job "$work/e3"
+
+    # 3. filesystem and environment isolation inside the container, with REAL canaries.
+    # A unique marker file is planted on the runner side (runner home and base directory) before the job; the job proves it
+    # cannot see it. Expected values come from what podman really does: a read-only overlay root, a rw job mount, tmpfs on
+    # /scratch /tmp /run /var/tmp, pseudo filesystems, and podman-managed bind mounts of /etc/passwd /etc/group /etc/hosts
+    # /etc/resolv.conf /etc/hostname (keep-id user mapping). /home /srv /root exist as EMPTY directories in a Debian image,
+    # so they must be empty, not absent. Every real isolation assertion stays strict; a failing run prints the actual
+    # mounts, listings and environment.
+    cid="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+    canary_made=0
+    home_p="" base_p=""
+    cout="$(R --raw "canary $cid" 2>/dev/null)" && canary_made=1
+    if [ "$canary_made" -eq 1 ]; then
+        home_p="$(sed -n 's/^home=//p' <<<"$cout" | head -n 1)"
+        base_p="$(sed -n 's/^base=//p' <<<"$cout" | head -n 1)"
+        [[ $home_p =~ ^/[A-Za-z0-9._/-]+$ && $base_p =~ ^/[A-Za-z0-9._/-]+$ ]] || {
+            canary_made=0
+            bad "filesystem and environment isolation" "canary paths came back in an unexpected shape"
+        }
+    fi
+    export RA_SELFTEST_CLIENT_MARKER="client-env-$cid"
+    local_user="$(id -un)"
+    runner_user="${RA_RUNNER_USER:-ra-runner}"
+    if [ "$canary_made" -eq 1 ]; then
+        iso_script="$(
+            cat <<'EOS'
+fail=0
+diag() {
+  echo "---- actual mounts (mountpoint fstype options) ----"
+  while read -r a b c d mp opts rest; do
+    r=" $rest"; sep="${r#* - }"; fst="${sep%% *}"
+    echo "  $mp $fst $opts"
+  done </proc/self/mountinfo
+  echo "---- directory listings ----"
+  for p in /home /srv /root /run/user /run /var/tmp; do echo "  $p:"; ls -la "$p" 2>&1 | sed "s/^/    /"; done
+  echo "---- environment (names only) ----"
+  env | sed "s/=.*//" | sort | tr "\n" " "; echo
+}
+# 1. canaries planted on the runner side are not visible
+for p in "@HOMEP@/.ra-canary-@CID@" "@BASEP@/.ra-canary-@CID@"; do
+  [ ! -e "$p" ] && [ ! -L "$p" ] || { echo "host canary visible: $p"; fail=1; }
+done
+# 2. host directories that exist in any Debian image must be EMPTY, and /run/user must not hold a runner session
+for p in /home /srv /root /run/user; do
+  if [ -e "$p" ] && [ -n "$(ls -A "$p" 2>/dev/null)" ]; then echo "not empty: $p"; fail=1; fi
+done
+# 3. mounts: only the expected set, with the expected types and options. Fail closed: the list must hold
+# valid records, including the root mount; an empty, unreadable or unparseable list is a failure, not a pass.
+mi_seen=0; mi_root=0; mi_src=0; mi_deps=0; mi_cmd=0
+while read -r a b c d mp opts rest || [ -n "${a:-}" ]; do
+  r=" $rest"; sep="${r#* - }"; fst="${sep%% *}"
+  if [ -z "$mp" ] || [ -z "$opts" ] || [ "$sep" = "$r" ] || [ -z "$fst" ]; then
+    echo "malformed mount record: $a $b $c $d $mp $opts $rest"; fail=1; continue
+  fi
+  mi_seen=$((mi_seen + 1))
+  case "$mp" in
+    /) mi_root=1
+       case "$fst" in overlay|fuse.fuse-overlayfs) ;; *) echo "rootfs is $fst, expected overlay"; fail=1 ;; esac
+       case ",$opts," in *,ro,*) ;; *) echo "rootfs is not read-only"; fail=1 ;; esac ;;
+    /job) ;;
+    # The job binds the entrypoint makes in phase 2: exactly these three mountpoints and no
+    # others, each with the options the entrypoint gives it: -v src:/job/src:rw, -v deps:/job/deps:rw,
+    # -v command-file:/run/ra-command:ro. Checked by option, not by filesystem type.
+    /job/src|/job/deps) if [ "$mp" = /job/src ]; then mi_src=1; else mi_deps=1; fi
+       case ",$opts," in *,rw,*) ;; *) echo "$mp must be read-write (options: $opts)"; fail=1 ;; esac ;;
+    /run/ra-command) mi_cmd=1
+       case ",$opts," in *,ro,*) ;; *) echo "/run/ra-command must be read-only (options: $opts)"; fail=1 ;; esac
+       case ",$opts," in *,rw,*) echo "/run/ra-command must be read-only (options: $opts)"; fail=1 ;; esac ;;
+    /scratch|/tmp|/run|/var/tmp) [ "$fst" = tmpfs ] || { echo "$mp is $fst, expected tmpfs"; fail=1; } ;;
+    /proc|/proc/*|/sys|/sys/*|/dev|/dev/*) ;;
+    /etc/passwd|/etc/group|/etc/hosts|/etc/resolv.conf|/etc/hostname|/run/.containerenv|/run/secrets) ;;
+    *) echo "unexpected mount: $mp ($fst)"; fail=1 ;;
+  esac
+done </proc/self/mountinfo
+[ "$mi_seen" -gt 0 ] || { echo "no valid mount records read from /proc/self/mountinfo"; fail=1; }
+[ "$mi_root" -eq 1 ] || { echo "no root mount record in /proc/self/mountinfo"; fail=1; }
+[ "$mi_seen" -ge 4 ] || { echo "only $mi_seen valid mount records (expected at least 4)"; fail=1; }
+# The three job mounts must all be present: a missing one means the job layout is not what the entrypoint builds.
+[ "$mi_src" -eq 1 ] || { echo "/job/src mount is missing"; fail=1; }
+[ "$mi_deps" -eq 1 ] || { echo "/job/deps mount is missing"; fail=1; }
+[ "$mi_cmd" -eq 1 ] || { echo "/run/ra-command mount is missing"; fail=1; }
+# end 3. mounts
+# 4. writes outside the job directory and the tmpfs fail
+for p in /ra-selftest /usr/ra-selftest /etc/ra-selftest /var/ra-selftest /opt/ra-selftest /home/ra-selftest /srv/ra-selftest /root/ra-selftest; do
+  if touch "$p" 2>/dev/null; then echo "write outside the allowed set succeeded: $p"; fail=1; rm -f "$p"; fi
+done
+# 5. the job tree and the scratch space are writable, and TMPDIR/HOME really exist there
+touch /job/src/ra-write-test || { echo "job tree not writable"; fail=1; }
+[ -f /job/src/keepme.txt ] || { echo "keepme.txt missing"; fail=1; }
+case "$TMPDIR" in /scratch/*) ;; *) echo "TMPDIR not in scratch: $TMPDIR"; fail=1 ;; esac
+[ -d "$TMPDIR" ] && touch "$TMPDIR/ra-write-test" 2>/dev/null || { echo "TMPDIR is not a writable directory: $TMPDIR (the scratch tmpfs must let the job user create it)"; fail=1; }
+[ -d "$HOME" ] && touch "$HOME/ra-write-test" 2>/dev/null || { echo "HOME is not a writable directory: $HOME"; fail=1; }
+# 6. things that must not have been sent
+for p in /job/src/.git /job/src/.env /job/src/id_ed25519 /job/src/node_modules /job/src/escape-link; do
+  [ ! -e "$p" ] && [ ! -L "$p" ] || { echo "present but must not be: $p"; fail=1; }
+done
+# 7. no network interface except lo
+n="$(ls /sys/class/net | tr "\n" " ")"
+[ "$n" = "lo " ] || { echo "interfaces: $n"; fail=1; }
+# 8. environment: nothing from the client, no host username, no secret-looking names
+if env | grep -q "RA_SELFTEST"; then echo "a client variable reached the container"; fail=1; fi
+if env | grep -Fqw -- "@LOCALUSER@"; then echo "the client user name appears in the environment"; fail=1; fi
+if env | grep -Fqw -- "@RUNNERUSER@"; then echo "the runner user name appears in the environment"; fail=1; fi
+if env | grep -Eiq "token|secret|password|api_key|ssh_|doppler"; then echo "secret-looking env var present"; fail=1; fi
+[ "$HOME" = /scratch/home ] || { echo "HOME is $HOME, expected /scratch/home"; fail=1; }
+if [ "$fail" -ne 0 ]; then diag; fi
+exit "$fail"
+EOS
+        )"
+        iso_script="${iso_script//@HOMEP@/$home_p}"
+        iso_script="${iso_script//@BASEP@/$base_p}"
+        iso_script="${iso_script//@CID@/$cid}"
+        iso_script="${iso_script//@LOCALUSER@/$local_user}"
+        iso_script="${iso_script//@RUNNERUSER@/$runner_user}"
+        R --no-deps --timeout 60 --cpus 2 --memory 4g "$repo" -- bash -c "$iso_script" >"$work/o4" 2>"$work/e4"
+        rc=$?
+        expect_rc "filesystem and environment isolation" 0 $rc
+        [ "$rc" -eq 0 ] || {
+            sed 's/^/        /' "$work/o4"
+            sed 's/^/        stderr: /' "$work/e4" | tail -n 20
+        }
+        note_job "$work/e4"
+        R --raw "canary-rm $cid" >/dev/null 2>&1 || bad "canary removal" "could not remove the marker files on the runner (name .ra-canary-$cid in its home and base directory)"
+    else
+        [ -n "$home_p" ] || bad "filesystem and environment isolation" "canary could not be planted (is the runner entrypoint up to date? re-run setup-all.sh from phase tools)"
+    fi
+
+    # 4. malformed and escaping requests are refused by the forced command
+    for req in 'rm ../../etc' 'rm ....................' 'bash -c id' 'ping; id' 'put $(id)' 'get 0000000000000000 ../../etc/passwd' 'get 0000000000000000 /etc/passwd'; do
+        R --raw "$req" >/dev/null 2>"$work/er"
+        rc=$?
+        if [ "$rc" -eq 2 ]; then ok "refused: $req"; else bad "refused: $req" "exit $rc, wanted 2"; fi
+    done
+
+    # 5. a worktree outside the dev folder is refused locally, nothing is sent
+    git -C "$outside" init -q
+    R --no-deps "$outside" -- true >/dev/null 2>"$work/e5"
+    expect_rc "worktree outside the dev folder refused" 2 $?
+
+    # 6. result allowlist: the one named file comes back, an escaping name is refused
+    R --no-deps --timeout 60 --cpus 2 --memory 4g --fetch out/result.txt --fetch-to "$work/fetched" "$repo" -- \
+        bash -c 'mkdir -p out && echo selftest-result > out/result.txt && echo other > out/other.txt' >/dev/null 2>"$work/e6"
+    rc=$?
+    note_job "$work/e6"
+    if [ "$rc" -eq 0 ] && [ "$(cat "$work/fetched/out/result.txt" 2>/dev/null)" = "selftest-result" ] && [ ! -e "$work/fetched/out/other.txt" ]; then
+        ok "only the allowlisted result file came back"
+    else
+        bad "result allowlist" "exit $rc"
+    fi
+    R --no-deps --fetch ../escape "$repo" -- true >/dev/null 2>&1
+    expect_rc "escaping --fetch path refused" 2 $?
+
+    # 7. timeout: 5 seconds against a 60 second sleep must give 124 quickly
+    start=$SECONDS
+    R --no-deps --timeout 5 --cpus 1 --memory 2g "$repo" -- sleep 60 >/dev/null 2>"$work/e7"
+    rc=$?
+    note_job "$work/e7"
+    elapsed=$((SECONDS - start))
+    if [ "$rc" -eq 124 ] && [ "$elapsed" -lt 120 ]; then ok "timeout kills a hung job (exit 124 in ${elapsed}s)"; else bad "timeout" "exit $rc after ${elapsed}s"; fi
+
+fi
+
+# 9. privacy gate: private folders and non-public repos are refused locally
+# (--plan, so nothing connects). Each refusal must be exit 2.
+priv() { # NAME WANT_RC DENY_CONTENT [MODE] [MESSAGE-THAT-MUST-APPEAR]
+    local name="$1" want="$2" content="$3" mode="${4:-strict}" msg="${5:-}" rc
+    printf '%s\n' "$content" >"$work/deny-case"
+    RA_REMOTE_DENY="$work/deny-case" RA_REMOTE_PRIVATE_CHECK="$mode" R --plan "$repo" -- true >/dev/null 2>"$work/ep"
+    rc=$?
+    if [ "$rc" -eq "$want" ] && { [ -z "$msg" ] || grep -Fq -- "$msg" "$work/ep"; }; then
+        ok "privacy gate: $name"
+    else
+        bad "privacy gate: $name" "exit $rc, wanted $want${msg:+, message: $msg}"
+    fi
+    untouched "privacy gate: $name"
+}
+stub_order "section 9"
+priv "no remote, empty deny list passes" 0 ""
+priv "folder deny list refuses the worktree path" 2 "path $repo"
+priv "folder deny list refuses a parent folder" 2 "path $DEV_ROOT"
+git -C "$repo" remote add ra-selftest-remote "git@github.com:Ra-Selftest-Owner/ra-selftest-repo.git"
+priv "listed repo is refused (case-insensitive)" 2 "repo ra-selftest-owner/RA-SELFTEST-REPO"
+priv "listed owner is refused" 2 "owner ra-selftest-owner"
+priv "unlisted GitHub repo passes the deny file (visibility call skipped in --plan)" 0 "owner someone-else"
+git -C "$repo" remote set-url ra-selftest-remote \
+    "https://evil@github.com.attacker.example/ChiefGyk3D/example-private"
+priv "lookalike host after user information is refused" 2 "" strict "malformed github.com remote URL"
+git -C "$repo" remote set-url ra-selftest-remote \
+    "https://github.com@attacker.example/ChiefGyk3D/example-private"
+priv "github.com user information on another host is refused" 2 "" strict "malformed github.com remote URL"
+git -C "$repo" remote set-url ra-selftest-remote \
+    "git@github.com:ChiefGyk3D/example-private.git"
+git -C "$repo" config url.https://github.com/ChiefGyk3D/.insteadOf git@github.com:ChiefGyk3D/
+priv "insteadOf URL rewrite is refused" 2 "" strict "URL rewrite key"
+git -C "$repo" config --unset-all url.https://github.com/ChiefGyk3D/.insteadOf
+git -C "$repo" remote set-url --add --push ra-selftest-remote \
+    "https://github.com@attacker.example/ChiefGyk3D/example-private"
+priv "effective push URL pointing elsewhere is refused" 2 "" strict "malformed github.com remote URL"
+git -C "$repo" remote set-url --delete --push ra-selftest-remote \
+    "https://github.com@attacker.example/ChiefGyk3D/example-private"
+git -C "$repo" remote set-url ra-selftest-remote "http://github.com/ChiefGyk3D/example-private"
+priv "plain http github.com URL is refused in strict mode" 2 "" strict "malformed github.com remote URL"
+priv "plain http github.com URL is refused in deny-only mode" 2 "" deny-only "malformed github.com remote URL"
+git -C "$repo" remote set-url ra-selftest-remote "HTTPS://GitHub.COM/ChiefGyk3D/example-private"
+priv "upper-case github.com host yields the slug, which the deny entry matches" 2 \
+    "repo ChiefGyk3D/example-private" strict "remote chiefgyk3d/example-private is on the deny list"
+git -C "$repo" remote set-url ra-selftest-remote "ssh://git@github.com:22/ChiefGyk3D/example-private.git"
+priv "ssh URL with an explicit port is refused in deny-only mode" 2 "" deny-only "malformed github.com remote URL"
+git -C "$repo" remote set-url ra-selftest-remote "https://example.invalid/github.com/ChiefGyk3D/example-private"
+priv "github.com in the path of another host is refused in deny-only mode" 2 "" deny-only "malformed github.com remote URL"
+git -C "$repo" remote set-url ra-selftest-remote "https://example.invalid/x/y.git?host=github.com"
+priv "github.com in the query of another host is refused in deny-only mode" 2 "" deny-only "malformed github.com remote URL"
+git -C "$repo" remote set-url ra-selftest-remote "https://example.invalid/x/y.git"
+priv "non-GitHub remote is refused in strict mode" 2 ""
+priv "non-GitHub remote passes in deny-only mode" 0 "" deny-only
+git -C "$repo" remote remove ra-selftest-remote
+printf 'bogus line\n' >"$work/deny-bad"
+RA_REMOTE_DENY="$work/deny-bad" R --plan "$repo" -- true >/dev/null 2>&1
+expect_rc "malformed deny file refuses" 2 $?
+RA_REMOTE_DENY="$work/does-not-exist" R --plan "$repo" -- true >/dev/null 2>&1
+expect_rc "missing deny file refuses" 2 $?
+
+# 10. exact private repository allow entries skip only the visibility call.
+# The fake curl and id come first: every case below that reaches the visibility call must use them.
+# A process running as this user can forge this repository's own linked-worktree
+# record. That accepted threat-model limit is documented here rather than tested
+# as a pass or failure because such a process can already read the submitted files.
+stub_order "section 10"
+mkdir -m 0700 -- "$work/fakebin"
+real_id="$(command -v id)"
+cat >"$work/fakebin/curl" <<'EOF'
+#!/usr/bin/env bash
+# Logs booleans and the argument count only, never the arguments themselves.
+stub_dir="${BASH_SOURCE[0]%/*}"
+marker="$stub_dir/../curl-called"
+status="$(<"$stub_dir/status")"
+failure="$(<"$stub_dir/fail")"
+proxy_state=absent
+environment_detail=
+for name in LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GCONV_PATH LOCALDOMAIN RES_OPTIONS \
+    HOSTALIASES HTTPS_PROXY CURL_HOME HOME SSL_CERT_FILE SSL_CERT_DIR \
+    http_proxy https_proxy all_proxy no_proxy HTTP_PROXY ALL_PROXY NO_PROXY \
+    CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR CURL_HOME XDG_CONFIG_HOME \
+    GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_AUTH_TOKEN; do
+    if [[ -v $name ]]; then
+        proxy_state=present
+        environment_detail+=" $name=present"
+    else
+        environment_detail+=" $name=absent"
+    fi
+done
+args=("$@")
+request_state=ok
+authorization_state=absent
+credential_state=absent
+[ "${args[0]:-}" = -q ] || request_state=bad
+want_pair() {
+    local flag="$1" value="$2" i
+    for ((i = 0; i < ${#args[@]} - 1; i++)); do
+        if [ "${args[i]}" = "$flag" ] && [ "${args[i + 1]}" = "$value" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+want_pair --proto '=https' || request_state=bad
+want_pair --proto-redir '=https' || request_state=bad
+want_pair --max-redirs 0 || request_state=bad
+want_pair --connect-timeout 10 || request_state=bad
+want_pair --max-time 20 || request_state=bad
+want_pair -o /dev/null || request_state=bad
+want_pair -w '%{http_code}' || request_state=bad
+[ "${args[@]: -1}" = 'https://api.github.com/repos/chiefgyk3d/example-private' ] || request_state=bad
+for ((i = 0; i < ${#args[@]}; i++)); do
+    case "${args[i]}" in
+    -H|--header)
+        if [[ ${args[i + 1]:-} =~ ^[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]: ]]; then
+            authorization_state=present
+        fi
+        ;;
+    -u|--user|-n|--netrc|--netrc-file|--netrc-optional)
+        credential_state=present
+        ;;
+    esac
+done
+printf 'called (%s args) environment=%s request=%s authorization=%s credentials=%s%s\n' \
+    "$#" "$proxy_state" "$request_state" "$authorization_state" "$credential_state" \
+    "$environment_detail" >>"$marker"
+{ printf 'env-names:'; builtin compgen -e | while IFS= read -r name; do printf ' %s' "$name"; done; printf '\n'; } >>"$marker"
+if [ "$failure" -eq 1 ]; then
+    printf '000'
+    exit 7
+fi
+printf '%s' "$status"
+EOF
+printf '404\n' >"$work/fakebin/status"
+printf '0\n' >"$work/fakebin/fail"
+cat >"$work/fakebin/id" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-u" ] && [ -s "$work/fakebin/other-uid" ]; then
+    printf '%s\n' "\$(<"$work/fakebin/other-uid")"
+else
+    exec "$real_id" "\$@"
+fi
+EOF
+chmod 0700 "$work/fakebin/curl" "$work/fakebin/id"
+# Patched copies use the test-controlled executable directory. Production has no environment
+# seam selecting this path. The visibility copy accepts test-owned trusted directories and
+# curl; the owner copy accepts only the trusted directories, leaving curl's owner check live.
+# step1 keeps the production directory owner rule, so it refuses the test-owned directory.
+test_trusted_path="$work/fakebin:$work/stubbin:/usr/local/bin:/usr/bin:/bin"
+patch_once "$ra_real" "$patched_dir/ra-remote-step1" \
+    'readonly TRUSTED_PATH=/usr/local/bin:/usr/bin:/bin' \
+    "readonly TRUSTED_PATH=$test_trusted_path"
+patch_once "$patched_dir/ra-remote-step1" "$patched_dir/ra-remote-step2" \
+    '[ "$trusted_owner" = 0 ]' '( [ "$trusted_owner" = 0 ] || [ "$trusted_owner" = "$EUID" ] )'
+patch_once "$patched_dir/ra-remote-step2" "$patched_dir/ra-remote-step3" \
+    'curl_path=/usr/bin/curl' \
+    "curl_path=$work/fakebin/curl"
+patch_once "$patched_dir/ra-remote-step3" "$patched_dir/ra-remote-vis" \
+    '[ "$owner" = 0 ]' '[ "$owner" = "$EUID" ]'
+patch_once "$patched_dir/ra-remote-step2" "$patched_dir/ra-remote-owner" \
+    'curl_path=/usr/bin/curl' \
+    "curl_path=$work/fakebin/curl"
+RA="$patched_dir/ra-remote-vis"
+IFS= read -r patched_shebang <"$RA"
+if [ -x "$RA" ] && [ "$patched_shebang" = '#!/bin/bash -p' ]; then
+    ok "privacy gate: patched copy remains directly executable through the privileged shebang"
+else
+    bad "privacy gate: patched copy remains directly executable through the privileged shebang" \
+        "copy is not executable or its shebang changed"
+fi
+
+# Negative case: the production owner rule refuses a directory the test user owns, before any command runs.
+"$patched_dir/ra-remote-step1" --plan "$repo" -- true >/dev/null 2>"$work/e-trusted-owner"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq "trusted PATH directory $work/fakebin" "$work/e-trusted-owner"; then
+    ok "privacy gate: a trusted PATH directory the test user owns is refused"
+else
+    bad "privacy gate: a trusted PATH directory the test user owns is refused" "exit $rc or no owner refusal"
+fi
+untouched "a trusted PATH directory the test user owns is refused"
+
+# Caller PATH entries and exported functions cannot replace security-relevant tools.
+hostile_marker="$work/hostile-tool-called"
+for cmd in ssh git stat rsync realpath find tar date mktemp; do
+    cat >"$repo/$cmd" <<EOF
+#!/usr/bin/env bash
+: >"$hostile_marker"
+exit 99
+EOF
+    chmod 0700 "$repo/$cmd"
+done
+for hostile_path in "$repo:$PATH" ".:$PATH" ":$PATH"; do
+    rm -f "$hostile_marker"
+    (
+        cd "$repo" || exit 1
+        PATH="$hostile_path" "$RA" --plan "$repo" -- true
+    ) >/dev/null 2>"$work/e-hostile-path"
+    rc=$?
+    if [ "$rc" -eq 0 ] && [ ! -e "$hostile_marker" ]; then
+        ok "privacy gate: hostile caller PATH entry cannot replace trusted tools"
+    else
+        bad "privacy gate: hostile caller PATH entry cannot replace trusted tools" \
+            "exit $rc or a hostile executable ran"
+    fi
+    untouched "hostile caller PATH entry cannot replace trusted tools"
+done
+for cmd in ssh git stat rsync realpath find tar date mktemp; do
+    eval "$cmd() { : >\"\$hostile_marker\"; return 99; }"
+    declare -fx "$cmd"
+done
+rm -f "$hostile_marker"
+hostile_marker="$hostile_marker" "$RA" --plan "$repo" -- true \
+    >/dev/null 2>"$work/e-hostile-functions"
+rc=$?
+if [ "$rc" -eq 0 ] && [ ! -e "$hostile_marker" ]; then
+    ok "privacy gate: exported tool functions are removed"
+else
+    bad "privacy gate: exported tool functions are removed" \
+        "exit $rc or an exported function ran"
+fi
+untouched "exported tool functions are removed"
+for cmd in ssh git stat rsync realpath find tar date mktemp; do
+    unset -f "$cmd"
+    rm -f -- "$repo/$cmd"
+done
+
+# Inherited Git selectors must not redirect inspection to another repository.
+unrelated="$work/unrelated-public"
+mkdir -m 0700 -- "$unrelated"
+git -C "$unrelated" init -q
+git -C "$unrelated" remote add origin "https://github.com/ChiefGyk3D/example-public.git"
+git -C "$repo" remote add ra-env-remote "git@github.com:ChiefGyk3D/example-private.git"
+rm -f "$work/curl-called"
+GIT_DIR="$unrelated/.git" GIT_WORK_TREE="$unrelated" \
+    RA_REMOTE_STATE="$work/git-env-state" RA_REMOTE_ALLOW="$work/allow-missing" \
+    RA_SELFTEST_CURL_MARKER="$work/curl-called" PATH="$work/fakebin:$PATH" \
+    R "$repo" -- true >/dev/null 2>"$work/e-git-env"
+rc=$?
+if [ "$rc" -eq 2 ] && [ -s "$work/curl-called" ] &&
+    grep -Fq 'GitHub did not report chiefgyk3d/example-private as public' "$work/e-git-env"; then
+    ok "privacy gate: inherited Git repository selectors are neutralized"
+else
+    bad "privacy gate: inherited Git repository selectors are neutralized" \
+        "exit $rc or the requested repository was not inspected"
+fi
+untouched "inherited Git repository selectors are neutralized"
+git -C "$repo" remote remove ra-env-remote
+
+# A .git file that names a repository's git directory (not its worktrees) is refused.
+gf_wt="$DEV_ROOT/ra-selftest-gitfile-$sid"
+mkdir -m 0700 -- "$gf_wt"
+printf '%s\n' "$gf_wt" >>"$work/allow-fixtures"
+printf 'gitdir: %s\n' "$unrelated/.git/worktrees/missing" >"$gf_wt/.git"
+RA_REMOTE_DENY="$work/deny-empty" R --plan "$gf_wt" -- true >/dev/null 2>"$work/e-gitfile"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'refused:' "$work/e-gitfile"; then
+    ok "privacy gate: unverifiable .git file layout is refused"
+else
+    bad "privacy gate: unverifiable .git file layout is refused" "exit $rc"
+fi
+untouched "privacy gate: unverifiable .git file layout is refused"
+rm -rf --one-file-system -- "$gf_wt"
+
+# Build a genuine linked worktree for positive and forged-layout controls.
+lw_src="$work/lw-src"
+mkdir -m 0700 -- "$lw_src"
+git -C "$lw_src" init -q
+printf 'linked\n' >"$lw_src/f.txt"
+git -C "$lw_src" add f.txt
+git -C "$lw_src" -c user.name=ra-selftest -c user.email=ra-selftest@example.invalid commit -q -m selftest
+lw="$DEV_ROOT/ra-selftest-linked-$sid"
+git -C "$lw_src" worktree add -q --detach "$lw"
+printf '%s\n' "$lw" >>"$work/allow-fixtures"
+RA_REMOTE_DENY="$work/deny-empty" R --plan "$lw" -- true >/dev/null 2>"$work/e-linked"
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    ok "privacy gate: linked worktree without remotes passes the plan check"
+else
+    bad "privacy gate: linked worktree without remotes passes the plan check" "exit $rc"
+fi
+untouched "privacy gate: linked worktree without remotes passes the plan check"
+lw_record_text="$(sed -n 's/^gitdir: //p' "$lw/.git")"
+lw_record="$(realpath -e -- "$lw_record_text")"
+lw_common="$(dirname -- "$(dirname -- "$lw_record")")"
+
+# Another repository's legitimate worktree record must not authenticate this path.
+foreign="$DEV_ROOT/ra-selftest-foreign-$sid"
+mkdir -m 0700 -- "$foreign"
+printf '%s\n' "$foreign" >>"$work/allow-fixtures"
+printf 'gitdir: %s\n' "$lw_record" >"$foreign/.git"
+RA_REMOTE_DENY="$work/deny-empty" R --plan "$foreign" -- true >/dev/null 2>"$work/e-foreign"
+rc=$?
+if [ "$rc" -eq 2 ] &&
+    grep -Fq 'back-pointer does not name this worktree' "$work/e-foreign"; then
+    ok "privacy gate: another repository's linked-worktree record is refused"
+else
+    bad "privacy gate: another repository's linked-worktree record is refused" "exit $rc or refusal missing"
+fi
+untouched "another repository's linked-worktree record is refused"
+rm -rf --one-file-system -- "$foreign"
+
+# A forged commondir is refused even when the record is below a worktrees directory.
+forged_record="$lw_common/worktrees/ra-selftest-forged-$sid"
+mkdir -m 0700 -- "$forged_record"
+printf '%s\n' "$DEV_ROOT/ra-selftest-commondir-$sid/.git" >"$forged_record/gitdir"
+printf '../wrong\n' >"$forged_record/commondir"
+forged="$DEV_ROOT/ra-selftest-commondir-$sid"
+mkdir -m 0700 -- "$forged"
+printf '%s\n' "$forged" >>"$work/allow-fixtures"
+printf 'gitdir: %s\n' "$forged_record" >"$forged/.git"
+RA_REMOTE_DENY="$work/deny-empty" R --plan "$forged" -- true >/dev/null 2>"$work/e-commondir"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'commondir is not exactly ../..' "$work/e-commondir"; then
+    ok "privacy gate: forged linked-worktree commondir is refused"
+else
+    bad "privacy gate: forged linked-worktree commondir is refused" "exit $rc or refusal missing"
+fi
+untouched "forged linked-worktree commondir is refused"
+rm -rf --one-file-system -- "$forged" "$forged_record"
+
+# A record whose back-pointer names a different path is refused.
+wrong_record="$lw_common/worktrees/ra-selftest-wrong-$sid"
+mkdir -m 0700 -- "$wrong_record"
+printf '%s\n' "$lw/.git" >"$wrong_record/gitdir"
+printf '../..\n' >"$wrong_record/commondir"
+wrong="$DEV_ROOT/ra-selftest-backpointer-$sid"
+mkdir -m 0700 -- "$wrong"
+printf '%s\n' "$wrong" >>"$work/allow-fixtures"
+printf 'gitdir: %s\n' "$wrong_record" >"$wrong/.git"
+RA_REMOTE_DENY="$work/deny-empty" R --plan "$wrong" -- true >/dev/null 2>"$work/e-backpointer"
+rc=$?
+if [ "$rc" -eq 2 ] &&
+    grep -Fq 'back-pointer does not name this worktree' "$work/e-backpointer"; then
+    ok "privacy gate: linked-worktree back-pointer naming another path is refused"
+else
+    bad "privacy gate: linked-worktree back-pointer naming another path is refused" \
+        "exit $rc or refusal missing"
+fi
+untouched "linked-worktree back-pointer naming another path is refused"
+rm -rf --one-file-system -- "$wrong" "$wrong_record"
+
+# Only the unauthenticated status controls the visibility decision.
+git -C "$repo" remote add ra-visibility-remote \
+    "https://github.com/ChiefGyk3D/example-private.git"
+: >"$work/allow-empty"
+visibility_case() { # NAME STATUS BODY MESSAGE [CURL_FAILURE]
+    local name="$1" status="$2" body="$3" message="$4" curl_failure="${5:-0}" rc
+    printf '%s\n' "$status" >"$work/fakebin/status"
+    printf '%s\n' "$curl_failure" >"$work/fakebin/fail"
+    rm -f "$work/curl-called"
+    RA_REMOTE_STATE="$work/visibility-state" RA_REMOTE_ALLOW="$work/allow-empty" \
+        RA_SELFTEST_CURL_CODE="$status" RA_SELFTEST_CURL_BODY="$body" \
+        RA_SELFTEST_CURL_FAIL="$curl_failure" \
+        RA_SELFTEST_CURL_MARKER="$work/curl-called" PATH="$repo:.:$work/fakebin::$PATH" \
+        GH_TOKEN=not-a-token GITHUB_TOKEN=not-a-token \
+        R "$repo" -- "$(head -c 4000 /dev/zero | tr '\0' x)" \
+        >/dev/null 2>"$work/e-visibility"
+    rc=$?
+    if [ "$rc" -eq 2 ] && grep -Fq "$message" "$work/e-visibility" &&
+        grep -Fq 'environment=absent' "$work/curl-called" &&
+        grep -Fq 'request=ok' "$work/curl-called" &&
+        grep -Fq 'authorization=absent' "$work/curl-called" &&
+        grep -Fq 'credentials=absent' "$work/curl-called"; then
+        ok "privacy gate: $name"
+    else
+        bad "privacy gate: $name" \
+            "exit $rc, expected result missing, or curl environment, request, or credentials were wrong"
+    fi
+    untouched "$name"
+}
+visibility_case "200 public status passes" 200 "" "command is too long"
+visibility_case "404 private status is refused" 404 "" \
+    "GitHub did not report chiefgyk3d/example-private as public (HTTP 404)"
+visibility_case "301 response is refused" 301 \
+    "" \
+    "GitHub did not report chiefgyk3d/example-private as public (HTTP 301)"
+visibility_case "403 response is refused" 403 "" \
+    "GitHub did not report chiefgyk3d/example-private as public (HTTP 403)"
+visibility_case "429 response is refused" 429 "" \
+    "GitHub did not report chiefgyk3d/example-private as public (HTTP 429)"
+visibility_case "curl failure is refused" 000 "" \
+    "GitHub did not report chiefgyk3d/example-private as public (HTTP none)" 1
+visibility_case "404 ignores a body claiming private false and refuses" 404 \
+    '{"private":false}' \
+    "GitHub did not report chiefgyk3d/example-private as public (HTTP 404)"
+visibility_case "200 ignores a body claiming private true and passes" 200 \
+    '{"private":true}' \
+    "command is too long"
+
+# 0c. environment allowlist (issue #125): the runner client gives every child only allowed names.
+# Poisoned loader, shell, git, rsync, proxy, Python and made-up names are set only for these calls.
+# The fake ssh and curl record NAMES present in their environment, never values. Allowed names must
+# still reach ssh. curl runs under its own env -i, so it must show none of the poisoned names.
+if [ "$only" = privacy ]; then
+    poison_names="LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GCONV_PATH BASH_ENV ENV GIT_DIR RSYNC_RSH SSH_ASKPASS CURL_HOME PYTHONPATH HTTPS_PROXY USER LOGNAME LANG TERM ZZ_SELFTEST_MADE_UP"
+    probe_env=(LD_PRELOAD="$work/not-a-library" LD_LIBRARY_PATH="$work/not-a-library-path"
+        LD_AUDIT="$work/not-a-library" GCONV_PATH="$work/not-a-library-path"
+        BASH_ENV="$work/not-a-library" ENV="$work/not-a-library" GIT_DIR="$work/not-a-git-dir"
+        RSYNC_RSH="$work/not-a-library" SSH_ASKPASS="$work/not-a-library"
+        CURL_HOME="$work/not-a-library-path" PYTHONPATH="$work/not-a-library-path"
+        HTTPS_PROXY="https://example.invalid" ZZ_SELFTEST_MADE_UP=present ZZ_SELFTEST_UNLISTED=present
+        LANG=C.UTF-8 TERM=dumb USER=ra-selftest-user LOGNAME=ra-selftest-user)
+    : >"$env_names_log"
+    : >"$stub_log"
+    env "${probe_env[@]}" "$RA" --raw "exists 0123456789abcdef" >/dev/null 2>"$work/e-env-ssh"
+    ssh_line="$(grep '^ssh env-names:' "$env_names_log" | head -n 1)"
+    ssh_leaks=""
+    for n in $poison_names; do
+        case " $ssh_line " in *" $n "*) ssh_leaks="$ssh_leaks $n" ;; esac
+    done
+    ssh_missing=""
+    for n in HOME LC_ALL PATH RA_RUNNER_HOST RA_RUNNER_KEY RA_RUNNER_USER; do
+        case " $ssh_line " in *" $n "*) ;; *) ssh_missing="$ssh_missing $n" ;; esac
+    done
+    # The only transport call allowed here is this probe's fake ssh; anything else is a failure.
+    if [ -n "$ssh_line" ] && [ "$(wc -l <"$stub_log")" -eq 1 ] && grep -q '^ssh called' "$stub_log"; then
+        ok "env probe: the only transport call was the fake ssh that records names"
+    else
+        bad "env probe: the only transport call was the fake ssh that records names" "ssh not recorded or other calls made"
+    fi
+    : >"$stub_log"
+    if [ -n "$ssh_line" ] && [ -z "$ssh_leaks" ]; then
+        ok "env probe: loader, shell, git, rsync, proxy, Python and made-up names never reach ssh"
+    else
+        bad "env probe: loader, shell, git, rsync, proxy, Python and made-up names never reach ssh" \
+            "leaked:${ssh_leaks:- none}; recorded:${ssh_line:+yes}${ssh_line:-no}"
+    fi
+    if [ -n "$ssh_line" ] && [ -z "$ssh_missing" ]; then
+        ok "env probe: allowed names still reach ssh"
+    else
+        bad "env probe: allowed names still reach ssh" "missing:${ssh_missing:- none}"
+    fi
+    # Exact set: every name ssh received must be an allowlisted name, one the script exports
+    # itself (GIT_CONFIG_NOSYSTEM, GIT_TERMINAL_PROMPT), or one bash adds on its own (PWD, SHLVL, _).
+    # Anything else is a leak, including a made-up name the poison list does not know about.
+    ssh_unexpected=""
+    ssh_allowed=" HOME LC_ALL PATH RA_RUNNER_HOST RA_RUNNER_KEY RA_RUNNER_USER RA_REMOTE_ALLOW RA_REMOTE_DENY GIT_CONFIG_NOSYSTEM GIT_TERMINAL_PROMPT PWD SHLVL _ "
+    for n in $(cut -d' ' -f3- <<<"$ssh_line"); do
+        case "$ssh_allowed" in
+            *" $n "*) ;;
+            *) ssh_unexpected="$ssh_unexpected $n" ;;
+        esac
+    done
+    if [ -n "$ssh_line" ] && [ -z "$ssh_unexpected" ]; then
+        ok "env probe: ssh receives only allowlisted names, script-set git names, and bash's PWD, SHLVL and _"
+    else
+        bad "env probe: ssh receives only allowlisted names, script-set git names, and bash's PWD, SHLVL and _" \
+            "unexpected:${ssh_unexpected:- none}"
+    fi
+
+    printf '200\n' >"$work/fakebin/status"
+    printf '0\n' >"$work/fakebin/fail"
+    rm -f "$work/curl-called"
+    env "${probe_env[@]}" RA_REMOTE_ALLOW="$work/allow-empty" RA_REMOTE_STATE="$work/probe-state" \
+        RA_SELFTEST_CURL_CODE=200 RA_SELFTEST_CURL_MARKER="$work/curl-called" \
+        PATH="$work/fakebin:$PATH" GH_TOKEN=not-a-token GITHUB_TOKEN=not-a-token \
+        "$RA" "$repo" -- "$(head -c 4000 /dev/zero | tr '\0' x)" >/dev/null 2>"$work/e-env-curl"
+    rc=$?
+    curl_line="$(grep '^env-names:' "$work/curl-called" 2>/dev/null | head -n 1)"
+    curl_leaks=""
+    for n in $poison_names; do
+        case " $curl_line " in *" $n "*) curl_leaks="$curl_leaks $n" ;; esac
+    done
+    if [ "$rc" -eq 2 ] && grep -Fq 'command is too long' "$work/e-env-curl" && [ -n "$curl_line" ] &&
+        [ -z "$curl_leaks" ]; then
+        ok "env probe: curl shows none of the poisoned names"
+    else
+        bad "env probe: curl shows none of the poisoned names" \
+            "exit $rc, curl not recorded, or leaked:${curl_leaks:- none}"
+    fi
+    untouched "environment probe"
+fi
+
+hostile_home="$work/hostile-home"
+mkdir -m 0700 -- "$hostile_home"
+printf 'proxy = "https://example.invalid"\n' >"$hostile_home/.curlrc"
+printf '200\n' >"$work/fakebin/status"
+printf '0\n' >"$work/fakebin/fail"
+rm -f "$work/curl-called"
+HOME="$hostile_home" RA_DEV_ROOT="$DEV_ROOT" \
+    LD_PRELOAD="$work/not-a-library" LD_LIBRARY_PATH="$work/not-a-library-path" \
+    HTTPS_PROXY="https://example.invalid" CURL_HOME="$hostile_home" \
+    RA_REMOTE_ALLOW="$work/allow-empty" RA_SELFTEST_CURL_CODE=200 \
+    RA_SELFTEST_CURL_BODY='{"full_name":"ChiefGyk3D/example-private","private":false,"visibility":"public"}' \
+    RA_SELFTEST_CURL_MARKER="$work/curl-called" PATH="$work/fakebin:$PATH" \
+    GH_TOKEN=not-a-token GITHUB_TOKEN=not-a-token \
+    R "$repo" -- "$(head -c 4000 /dev/zero | tr '\0' x)" \
+    >/dev/null 2>"$work/e-hostile-curl"
+rc=$?
+if [ "$rc" -eq 2 ] &&
+    grep -Fq 'command is too long' "$work/e-hostile-curl" &&
+    grep -Fq 'called (17 args) environment=absent request=ok authorization=absent credentials=absent' "$work/curl-called" &&
+    grep -Fq 'LD_PRELOAD=absent' "$work/curl-called" &&
+    grep -Fq 'LD_LIBRARY_PATH=absent' "$work/curl-called" &&
+    grep -Fq 'HTTPS_PROXY=absent' "$work/curl-called" &&
+    grep -Fq 'CURL_HOME=absent' "$work/curl-called" &&
+    grep -Fq 'HOME=absent' "$work/curl-called"; then
+    ok "privacy gate: proxy variables and planted curl configuration cannot alter the request"
+else
+    bad "privacy gate: proxy variables and planted curl configuration cannot alter the request" \
+        "exit $rc, request arguments missing, or hostile environment reached curl"
+fi
+untouched "proxy variables and planted curl configuration cannot alter the request"
+
+# The production owner check is live: a curl that is not root-owned is refused before any call.
+# The owner copy resolves its curl to the user-owned fake, so the refusal must name that check
+# and the fake must never run.
+rm -f "$work/curl-called"
+RA_REMOTE_STATE="$work/visibility-state" RA_REMOTE_ALLOW="$work/allow-empty" \
+    RA_SELFTEST_CURL_CODE=200 RA_SELFTEST_CURL_MARKER="$work/curl-called" PATH="$work/fakebin:$PATH" \
+    "$patched_dir/ra-remote-owner" "$repo" -- true >/dev/null 2>"$work/e-owner"
+rc=$?
+if [ "$rc" -eq 2 ] && [ ! -e "$work/curl-called" ] &&
+    grep -Fq 'is not root-owned and protected from group or world writes' "$work/e-owner"; then
+    ok "privacy gate: non-root-owned curl is refused before any request"
+else
+    bad "privacy gate: non-root-owned curl is refused before any request" \
+        "exit $rc, owner refusal missing, or the fake curl was called"
+fi
+untouched "non-root-owned curl is refused before any request"
+git -C "$repo" remote remove ra-visibility-remote
+
+git -C "$repo" remote add ra-allow-remote "git@github.com:ChiefGyk3D/example-private.git"
+
+printf 'ChiefGyk3D/example-private\n' >"$work/allow-valid"
+chmod 0600 "$work/allow-valid"
+RA_REMOTE_ALLOW="$work/allow-valid" R --check-allow >"$work/oa" 2>"$work/ea"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq '(1 repo entries)' "$work/oa"; then
+    ok "privacy gate: valid allow file reports one entry"
+else
+    bad "privacy gate: valid allow file reports one entry" "exit $rc"
+fi
+untouched "valid allow file reports one entry"
+
+rm -f "$work/curl-called"
+# The command is too long for the runner's limit, so ra-remote refuses it locally after
+# the allow log is written and before any staging or ssh call. No missing-file trick.
+RA_REMOTE_STATE="$work/allow-state" RA_REMOTE_ALLOW="$work/allow-valid" \
+    RA_SELFTEST_CURL_MARKER="$work/curl-called" \
+    PATH="$work/fakebin:$PATH" R "$repo" -- "$(head -c 4000 /dev/zero | tr '\0' x)" >/dev/null 2>"$work/e-allow"
+rc=$?
+if [ "$rc" -eq 2 ] &&
+    grep -Fq 'repository chiefgyk3d/example-private was allowed by the allow file' "$work/e-allow" &&
+    grep -Fq 'command is too long' "$work/e-allow" &&
+    [ ! -e "$work/curl-called" ]; then
+    ok "privacy gate: listed private repo skips the visibility call"
+else
+    bad "privacy gate: listed private repo skips the visibility call" "exit $rc or visibility call observed"
+fi
+untouched "listed private repo skips the visibility call"
+if grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z chiefgyk3d/example-private [a-f0-9]{16}$' \
+    "$work/allow-state/allow-private.log" &&
+    [ "$(stat -c %a "$work/allow-state/allow-private.log")" = 600 ]; then
+    ok "privacy gate: allowed use writes a mode 0600 audit line"
+else
+    bad "privacy gate: allowed use writes a mode 0600 audit line" "missing, malformed, or permissive log"
+fi
+untouched "allowed use writes a mode 0600 audit line"
+
+: >"$work/allow-empty"
+printf '404\n' >"$work/fakebin/status"
+printf '0\n' >"$work/fakebin/fail"
+rm -f "$work/curl-called"
+RA_REMOTE_STATE="$work/unlisted-state" RA_REMOTE_ALLOW="$work/allow-empty" \
+    RA_SELFTEST_CURL_CODE=404 RA_SELFTEST_CURL_BODY='{"message":"Not Found"}' \
+    RA_SELFTEST_CURL_MARKER="$work/curl-called" PATH="$work/fakebin:$PATH" \
+    R "$repo" -- true >/dev/null 2>"$work/e-unlisted"
+rc=$?
+if [ "$rc" -eq 2 ] && [ -s "$work/curl-called" ] &&
+    grep -Fq 'GitHub did not report chiefgyk3d/example-private as public (HTTP 404)' "$work/e-unlisted"; then
+    ok "privacy gate: unlisted private repo is refused"
+else
+    bad "privacy gate: unlisted private repo is refused" "exit $rc or visibility refusal missing"
+fi
+untouched "unlisted private repo is refused"
+
+# A planted cache-like file is never read, and a successful live call writes no cache.
+cache_state="$work/cache-removed"
+# The script sets umask 077 at the top, so -p creates every directory here as 0700.
+mkdir -p -- "$cache_state/visibility"
+cache_file="$cache_state/visibility/chiefgyk3d__example-private"
+printf 'planted cache entry\n' >"$cache_file"
+chmod 0600 "$cache_file"
+printf '200\n' >"$work/fakebin/status"
+printf '0\n' >"$work/fakebin/fail"
+rm -f "$work/curl-called"
+RA_REMOTE_STATE="$cache_state" RA_REMOTE_ALLOW="$work/allow-empty" \
+    RA_SELFTEST_CURL_CODE=200 \
+    RA_SELFTEST_CURL_BODY='{"full_name":"ChiefGyk3D/example-private","private":false,"visibility":"public"}' \
+    RA_SELFTEST_CURL_MARKER="$work/curl-called" PATH="$work/fakebin:$PATH" \
+    R "$repo" -- "$(head -c 4000 /dev/zero | tr '\0' x)" >/dev/null 2>"$work/e-cache-removed"
+rc=$?
+if [ "$rc" -eq 2 ] && [ -s "$work/curl-called" ] &&
+    [ "$(cat "$cache_file")" = 'planted cache entry' ] &&
+    [ "$(find "$cache_state/visibility" -mindepth 1 -maxdepth 1 | wc -l)" -eq 1 ] &&
+    grep -Fq 'command is too long' "$work/e-cache-removed"; then
+    ok "privacy gate: visibility cache files are never read or written"
+else
+    bad "privacy gate: visibility cache files are never read or written" \
+        "exit $rc, live call missing, or cache contents changed"
+fi
+untouched "visibility cache files are never read or written"
+
+# Pause the pathname stat, replace the file, and prove only the opened inode is read.
+real_stat="$(command -v stat)"
+mkdir -m 0700 -- "$work/racebin"
+cat >"$work/racebin/stat" <<EOF
+#!/usr/bin/env bash
+if [ "\${*: -1}" = "\${RA_SELFTEST_RACE_PATH:-}" ]; then
+    "$real_stat" "\$@"
+    : >"\$RA_SELFTEST_RACE_READY"
+    while [ ! -e "\$RA_SELFTEST_RACE_CONTINUE" ]; do sleep 0.01; done
+    exit 0
+fi
+exec "$real_stat" "\$@"
+EOF
+chmod 0700 "$work/racebin/stat"
+: >"$work/allow-race-safe"
+chmod 0600 "$work/allow-race-safe"
+cp "$work/allow-valid" "$work/allow-race-replacement"
+chmod 0600 "$work/allow-race-replacement"
+RA_SELFTEST_RACE_PATH="$work/allow-race-safe" \
+    RA_SELFTEST_RACE_READY="$work/race-ready" \
+    RA_SELFTEST_RACE_CONTINUE="$work/race-continue" \
+    RA_REMOTE_ALLOW="$work/allow-race-safe" PATH="$work/racebin:$PATH" \
+    R --plan "$repo" -- true >"$work/o-race" 2>"$work/e-race" &
+race_pid=$!
+for _ in $(seq 1 200); do
+    [ -e "$work/race-ready" ] && break
+    sleep 0.01
+done
+mv -f -- "$work/allow-race-replacement" "$work/allow-race-safe"
+: >"$work/race-continue"
+wait "$race_pid"
+rc=$?
+if [ "$rc" -eq 0 ] &&
+    grep -Fq 'is not on the private repository allow list' "$work/e-race"; then
+    ok "privacy gate: allow-file pathname swap cannot grant access"
+else
+    bad "privacy gate: allow-file pathname swap cannot grant access" \
+        "replacement inode was trusted"
+fi
+untouched "allow-file pathname swap cannot grant access"
+
+rm -f "$work/curl-called"
+printf 'repo ChiefGyk3D/example-private\n' >"$work/deny-listed"
+RA_REMOTE_DENY="$work/deny-listed" RA_REMOTE_ALLOW="$work/allow-valid" \
+    RA_SELFTEST_CURL_MARKER="$work/curl-called" PATH="$work/fakebin:$PATH" \
+    R --plan "$repo" -- true >/dev/null 2>"$work/e-deny-wins"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'is on the deny list' "$work/e-deny-wins" &&
+    ! grep -Fq 'allowed by the allow file' "$work/e-deny-wins" && [ ! -e "$work/curl-called" ]; then
+    ok "privacy gate: deny entry wins over allow entry"
+else
+    bad "privacy gate: deny entry wins over allow entry" "exit $rc or allow bypassed deny"
+fi
+untouched "deny entry wins over allow entry"
+
+ln -s "$work/allow-valid" "$work/allow-link"
+RA_REMOTE_ALLOW="$work/allow-link" R --plan "$repo" -- true >"$work/o-link" 2>"$work/e-link"
+if grep -Fq 'allow file ignored' "$work/e-link" &&
+    grep -Fq 'is not on the private repository allow list' "$work/e-link"; then
+    ok "privacy gate: symlinked allow file is ignored with notice"
+else
+    bad "privacy gate: symlinked allow file is ignored with notice" "notice or ignored result missing"
+fi
+untouched "symlinked allow file is ignored with notice"
+
+cp "$work/allow-valid" "$work/allow-wide"
+chmod 0620 "$work/allow-wide"
+RA_REMOTE_ALLOW="$work/allow-wide" R --plan "$repo" -- true >"$work/o-wide" 2>"$work/e-wide"
+if grep -Fq 'allow file ignored' "$work/e-wide" &&
+    grep -Fq 'is not on the private repository allow list' "$work/e-wide"; then
+    ok "privacy gate: group-writable allow file is ignored with notice"
+else
+    bad "privacy gate: group-writable allow file is ignored with notice" "notice or ignored result missing"
+fi
+untouched "group-writable allow file is ignored with notice"
+
+other_uid=$(($(id -u) + 1))
+printf '%s\n' "$other_uid" >"$work/fakebin/other-uid"
+RA_REMOTE_ALLOW="$work/allow-valid" PATH="$work/fakebin:$PATH" \
+    R --plan "$repo" -- true >"$work/o-owner" 2>"$work/e-owner"
+rm -f -- "$work/fakebin/other-uid"
+if grep -Fq 'is not owned by the current user' "$work/e-owner" &&
+    grep -Fq 'is not on the private repository allow list' "$work/e-owner"; then
+    ok "privacy gate: allow file owned by another user is ignored with notice"
+else
+    bad "privacy gate: allow file owned by another user is ignored with notice" "notice or ignored result missing"
+fi
+untouched "allow file owned by another user is ignored with notice"
+
+printf 'ChiefGyk3D/*\nmalformed\n' >"$work/allow-malformed"
+RA_REMOTE_ALLOW="$work/allow-malformed" R --plan "$repo" -- true >"$work/o-malformed" 2>"$work/e-malformed"
+if [ "$(grep -Fc 'expected one exact OWNER/REPO slug' "$work/e-malformed")" -eq 2 ] &&
+    grep -Fq 'is not on the private repository allow list' "$work/e-malformed"; then
+    ok "privacy gate: wildcards and malformed allow lines are ignored with notice"
+else
+    bad "privacy gate: wildcards and malformed allow lines are ignored with notice" "notices or ignored result missing"
+fi
+untouched "wildcards and malformed allow lines are ignored with notice"
+git -C "$repo" remote remove ra-allow-remote
+
+# A hard link from the worktree to content outside it must be refused before rsync.
+# The outside file sits in the dev folder, on the same filesystem, so ln can link it.
+hl_src="$DEV_ROOT/ra-selftest-hardlink-$sid"
+printf 'outside canary\n' >"$hl_src"
+if ln "$hl_src" "$repo/hardlink-canary"; then
+    : >"$rsync_log"
+    R --plan "$repo" -- true >/dev/null 2>"$work/e-hardlink"
+    rc=$?
+    if [ "$rc" -eq 2 ] &&
+        grep -Fq 'worktree contains 1 regular file(s) with more than one hard link' "$work/e-hardlink" &&
+        [ ! -s "$rsync_log" ]; then
+        ok "privacy gate: hard-linked outside file is refused before rsync"
+    else
+        bad "privacy gate: hard-linked outside file is refused before rsync" \
+            "exit $rc, refusal missing, or rsync was reached"
+    fi
+    untouched "hard-linked outside file is refused before rsync"
+else
+    bad "privacy gate: hard-linked outside file is refused before rsync" "could not create the hard link"
+fi
+rm -f -- "$repo/hardlink-canary" "$hl_src"
+
+# A3: only tracked and untracked-not-ignored files are staged. Gitignored files, including
+# ones inside an ignored directory, are never handed to rsync, and the skipped count is printed.
+if [ "$only" = privacy ]; then
+    fl_repo="$DEV_ROOT/ra-selftest-files-$sid"
+    mkdir -m 0700 -- "$fl_repo"
+    printf '%s\n' "$fl_repo" >>"$work/allow-fixtures"
+    git -C "$fl_repo" init -q
+    printf 'ignored.log\nbuild/\n' >"$fl_repo/.gitignore"
+    printf 'tracked\n' >"$fl_repo/tracked.txt"
+    git -C "$fl_repo" add .gitignore tracked.txt
+    git -C "$fl_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm init
+    printf 'untracked\n' >"$fl_repo/untracked.txt"
+    printf 'ignored\n' >"$fl_repo/ignored.log"
+    mkdir -p -- "$fl_repo/build"
+    printf 'ignored\n' >"$fl_repo/build/out.bin"
+    : >"$work/rsync-files.log"
+    R --plan "$fl_repo" -- true >/dev/null 2>"$work/e-files"
+    printf '%s\n' .gitignore tracked.txt untracked.txt | sort >"$work/files-expected"
+    sort -u "$work/rsync-files.log" >"$work/files-got"
+    if cmp -s "$work/files-expected" "$work/files-got" && grep -Fq 'skipped 2 gitignored,' "$work/e-files"; then
+        ok "files: only tracked and untracked-not-ignored files reach rsync; 2 ignored files skipped"
+    else
+        bad "files: only tracked and untracked-not-ignored files reach rsync; 2 ignored files skipped" \
+            "rsync got: $(tr '\n' ' ' <"$work/files-got")"
+    fi
+    untouched "files: only tracked and untracked-not-ignored files reach rsync"
+    rm -rf -- "$fl_repo"
+fi
+
+# A4: the installed gate takes its controls from fixed paths, never from the caller's environment,
+# and refuses a worktree with no git remote unless its absolute path is listed in the allow file.
+# These checks run the production script itself, with a fixed fake HOME and placeholder runner
+# settings; the environment overrides for deny, allow, visibility mode and dev root are unset.
+ra_prod="$ra_src"
+a4_home="$work/a4-home"
+a4_dev="$a4_home/.local/share/reach-around-dev"
+a4_user="$a4_home/.config/ra-remote"
+mkdir -p -- "$a4_dev" "$a4_user"
+: >"$a4_user/deny"
+chmod 0600 "$a4_user/deny"
+printf 'placeholder, not a key\n' >"$work/a4-runner-key"
+chmod 0600 "$work/a4-runner-key"
+a4_prod() {
+    env -u RA_REMOTE_DENY -u RA_REMOTE_ALLOW -u RA_REMOTE_PRIVATE_CHECK -u RA_DEV_ROOT \
+        HOME="$a4_home" RA_RUNNER_HOST=ra-selftest-unresolvable.invalid RA_RUNNER_USER=ra-selftest-stub \
+        RA_RUNNER_KEY="$work/a4-runner-key" "$@"
+}
+
+# Guard: the production script must not read the four environment controls. The positive
+# case is the real file; the negative case is a mutant that reads one, and the guard must catch it.
+a4_env_free() { ! grep -Eq '[$][{]RA_(REMOTE_DENY|REMOTE_ALLOW|REMOTE_PRIVATE_CHECK|DEV_ROOT)([:}])' "$1"; }
+printf 'DENY_FILE="${RA_REMOTE_DENY:-/tmp/x}"\n' >"$work/a4-mutant"
+if a4_env_free "$ra_prod" && ! a4_env_free "$work/a4-mutant"; then
+    ok "fixed paths: production script reads no environment control (guard catches a mutant)"
+else
+    bad "fixed paths: production script reads no environment control (guard catches a mutant)" \
+        "the production script reads an environment control, or the guard misses the mutant"
+fi
+
+# The deny path comes from the fixed location, not from RA_REMOTE_DENY.
+out="$(a4_prod RA_REMOTE_DENY="$work/deny-x" "$ra_prod" --check-deny 2>&1)"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq 'deny file OK' <<<"$out" && ! grep -Fq 'deny-x' <<<"$out"; then
+    ok "fixed paths: RA_REMOTE_DENY is ignored"
+else
+    bad "fixed paths: RA_REMOTE_DENY is ignored" "exit $rc, or the environment path was used"
+fi
+
+# The per-user deny file is a fallback only while /etc/ra-remote/deny is absent, and it warns.
+out="$(a4_prod "$ra_prod" --check-deny 2>&1)"
+rc=$?
+if [ -e /etc/ra-remote/deny ]; then
+    want='deny file OK: /etc/ra-remote/deny'
+else
+    want="warning: /etc/ra-remote/deny is absent; using the per-user file $a4_user/deny"
+fi
+if [ "$rc" -eq 0 ] && grep -Fq "$want" <<<"$out"; then
+    ok "fixed paths: per-user deny file is a warned fallback only when the system file is absent"
+else
+    bad "fixed paths: per-user deny file is a warned fallback only when the system file is absent" \
+        "exit $rc, wanted: $want"
+fi
+
+# A worktree with no git remote is refused unless its absolute path is in the allow file.
+a4_wt="$(realpath -e -- "$a4_dev")/ra-selftest-a4-$sid"
+mkdir -p -- "$a4_wt"
+git -C "$a4_wt" init -q
+printf 'x\n' >"$a4_wt/a.txt"
+git -C "$a4_wt" add a.txt
+git -C "$a4_wt" -c user.name=selftest -c user.email=selftest@invalid commit -qm init
+a4_prod "$ra_prod" --plan "$a4_wt" -- true >/dev/null 2>"$work/a4-norem"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'no git remote' "$work/a4-norem"; then
+    ok "no remote: worktree not listed by absolute path is refused"
+else
+    bad "no remote: worktree not listed by absolute path is refused" "exit $rc, wanted 2 with 'no git remote'"
+fi
+
+# Listing its absolute path in the allow file lets it through.
+printf '%s\n' "$a4_wt" >"$a4_user/allow-private"
+chmod 0600 "$a4_user/allow-private"
+a4_prod "$ra_prod" --plan "$a4_wt" -- true >/dev/null 2>"$work/a4-listed"
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    ok "no remote: worktree listed by absolute path in the allow file passes"
+else
+    bad "no remote: worktree listed by absolute path in the allow file passes" "exit $rc, wanted 0"
+fi
+
+# A different absolute path in the allow file does not grant this worktree.
+printf '%s\n' "$a4_dev/ra-selftest-other-$sid" >"$a4_user/allow-private"
+chmod 0600 "$a4_user/allow-private"
+a4_prod "$ra_prod" --plan "$a4_wt" -- true >/dev/null 2>"$work/a4-other"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'no git remote' "$work/a4-other"; then
+    ok "no remote: a different path in the allow file does not grant access"
+else
+    bad "no remote: a different path in the allow file does not grant access" "exit $rc, wanted 2 with 'no git remote'"
+fi
+rm -f -- "$a4_user/allow-private"
+
+# Dev roots are fixed: ~/.local/share/reach-around-dev, ~/.local/share/safo-dev/agents,
+# ~/.local/share/chatty-kathy-dev, ~/.local/share/homelab-identity-dev and ~/.local/share/fafo-dev. A worktree must lie
+# strictly below one of them; RA_DEV_ROOT is ignored. Run with the fake HOME.
+a4_agents="$a4_home/.local/share/safo-dev/agents"
+a4_ck="$a4_home/.local/share/chatty-kathy-dev"
+a4_hi="$a4_home/.local/share/homelab-identity-dev"
+a4_fa="$a4_home/.local/share/fafo-dev"
+a4_fa_evil="$a4_home/.local/share/fafo-dev-evil"
+a4_other="$a4_home/.local/share/other-dev"
+mkdir -p -- "$a4_agents" "$a4_home/elsewhere" "$a4_ck" "$a4_hi" "$a4_fa" "$a4_fa_evil" "$a4_other"
+a4_mkwt() {
+    mkdir -p -- "$1"
+    git -C "$1" init -q
+    printf 'x\n' >"$1/a.txt"
+    git -C "$1" add a.txt
+    git -C "$1" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture
+    git -C "$1" remote add origin https://github.com/example-owner/example-repo.git
+}
+a4_mkwt "$a4_agents/wt-agents"
+a4_mkwt "$a4_dev/wt-reach"
+a4_mkwt "$a4_home/elsewhere/wt-out"
+a4_mkwt "$a4_ck/wt-ck"
+a4_mkwt "$a4_hi/wt-hi"
+a4_mkwt "$a4_other/wt-other"
+a4_mkwt "$a4_fa/wt-fa"
+a4_mkwt "$a4_fa_evil/wt-evil"
+ln -s -- "$a4_home/elsewhere" "$a4_agents/escape"
+ln -s -- "$a4_home/elsewhere" "$a4_fa/escape"
+a4_plan() { a4_prod "$ra_prod" --plan "$1" -- true >/dev/null 2>"$work/e-root"; }
+a4_plan "$a4_agents/wt-agents"
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "dev roots: a worktree under ~/.local/share/safo-dev/agents passes"; else bad "dev roots: a worktree under ~/.local/share/safo-dev/agents passes" "exit $rc: $(head -n 1 "$work/e-root")"; fi
+a4_plan "$a4_dev/wt-reach"
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "dev roots: a worktree under ~/.local/share/reach-around-dev passes"; else bad "dev roots: a worktree under ~/.local/share/reach-around-dev passes" "exit $rc: $(head -n 1 "$work/e-root")"; fi
+a4_plan "$a4_ck/wt-ck"
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "dev roots: a worktree under ~/.local/share/chatty-kathy-dev passes"; else bad "dev roots: a worktree under ~/.local/share/chatty-kathy-dev passes" "exit $rc: $(head -n 1 "$work/e-root")"; fi
+a4_plan "$a4_hi/wt-hi"
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "dev roots: a worktree under ~/.local/share/homelab-identity-dev passes"; else bad "dev roots: a worktree under ~/.local/share/homelab-identity-dev passes" "exit $rc: $(head -n 1 "$work/e-root")"; fi
+a4_plan "$a4_fa/wt-fa"
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "dev roots: a worktree under ~/.local/share/fafo-dev passes"; else bad "dev roots: a worktree under ~/.local/share/fafo-dev passes" "exit $rc: $(head -n 1 "$work/e-root")"; fi
+for case_name in "outside both roots:$a4_home/elsewhere/wt-out" \
+    "a root not in the fixed list:$a4_other/wt-other" \
+    "a .. path that leaves both roots:$a4_agents/../../../../elsewhere/wt-out" \
+    "a symlink that escapes both roots:$a4_agents/escape/wt-out" \
+    "the agents root itself:$a4_agents" \
+    "the chatty-kathy root itself:$a4_ck" \
+    "the homelab-identity root itself:$a4_hi" \
+    "the fafo root itself:$a4_fa" \
+    "a sibling prefix folder of the fafo root:$a4_fa_evil/wt-evil" \
+    "a symlink that escapes the fafo root:$a4_fa/escape/wt-out" \
+    "the reach-around root itself:$a4_dev"; do
+    label="${case_name%%:*}"
+    target="${case_name#*:}"
+    a4_plan "$target"
+    rc=$?
+    if [ "$rc" -eq 2 ] && grep -Fq 'dev folder' "$work/e-root"; then
+        ok "dev roots: $label is refused"
+    else
+        bad "dev roots: $label is refused" "exit $rc, wanted 2 with 'dev folder'"
+    fi
+done
+a4_prod RA_DEV_ROOT="$a4_home/elsewhere" "$ra_prod" --plan "$a4_home/elsewhere/wt-out" -- true >/dev/null 2>"$work/e-env"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'dev folder' "$work/e-env"; then
+    ok "dev roots: RA_DEV_ROOT is ignored (a worktree outside the fixed roots is still refused)"
+else
+    bad "dev roots: RA_DEV_ROOT is ignored (a worktree outside the fixed roots is still refused)" "exit $rc, wanted 2"
+fi
+
+# A root whose own name is a symlink to a wider folder is refused outright, never followed.
+a4_mkwt "$a4_home/unrelated/wt-un"
+a4_symtest() {
+    # $1 root path, $2 link target, $3 label
+    mv -- "$1" "$1.real"
+    ln -s -- "$2" "$1"
+    a4_plan "$a4_home/unrelated/wt-un"
+    rc=$?
+    if [ "$rc" -eq 2 ] && grep -Fq 'symbolic link' "$work/e-root"; then
+        ok "dev roots: $3 as a symlink to a wider folder is refused"
+    else
+        bad "dev roots: $3 as a symlink to a wider folder is refused" "exit $rc, wanted 2 with 'symbolic link'"
+    fi
+    rm -- "$1"
+    mv -- "$1.real" "$1"
+}
+a4_symtest "$a4_fa" "$a4_home" "the fafo root (to HOME)"
+a4_symtest "$a4_ck" "$work" "the chatty-kathy root (to a scratch folder)"
+a4_symtest "$a4_agents" "$a4_home" "the agents root (to HOME)"
+a4_plan "$a4_fa/wt-fa"
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "dev roots: real directories still pass after the symlink cases"; else bad "dev roots: real directories still pass after the symlink cases" "exit $rc: $(head -n 1 "$work/e-root")"; fi
+
+# Cross-user swap guard: a folder above a root that others can write to is refused, naming it.
+# 0755 chain passes (every case above); world-writable parent and world-writable root refuse.
+for case_name in "a world-writable folder above a root:$a4_home/.local/share" \
+    "a world-writable root:$a4_fa"; do
+    label="${case_name%%:*}"
+    target="${case_name#*:}"
+    chmod 0777 "$target"
+    a4_plan "$a4_fa/wt-fa"
+    rc=$?
+    chmod 0755 "$target"
+    if [ "$rc" -eq 2 ] && grep -Fq "dev folder directory is group or world writable: $target" "$work/e-root"; then
+        ok "dev roots: $label is refused, naming the folder"
+    else
+        bad "dev roots: $label is refused, naming the folder" "exit $rc: $(head -n 1 "$work/e-root")"
+    fi
+done
+chmod 0700 "$a4_home"
+a4_plan "$a4_fa/wt-fa"
+rc=$?
+chmod 0755 "$a4_home"
+if [ "$rc" -eq 0 ]; then ok "dev roots: a 0700 account home with a 0755 chain passes"; else bad "dev roots: a 0700 account home with a 0755 chain passes" "exit $rc: $(head -n 1 "$work/e-root")"; fi
+a4_plan "$a4_fa/wt-fa"
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "dev roots: a 0755 chain passes"; else bad "dev roots: a 0755 chain passes" "exit $rc: $(head -n 1 "$work/e-root")"; fi
+
+# check_dir_safe group rule, run from the production text in a scratch harness with fixture tools
+# (the only seam: the function text has /usr/bin/getent, getfacl and ls swapped for fixtures).
+cd_fx="$work/cd-fx"
+mkdir -p -- "$cd_fx/d"
+cd_me="$(id -un)"
+cd_gid="$(id -g)"
+cat >"$cd_fx/getent" <<'GETENT'
+#!/bin/bash
+[ "${FX_FAIL:-}" = "$1" ] && exit 2
+cat -- "$FX_DIR/$1"
+GETENT
+printf '#!/bin/bash\nprintf "%%s" "$FX_ACL"\n' >"$cd_fx/getfacl"
+printf '#!/bin/bash\nprintf "%%s\\n" "$FX_LS"\n' >"$cd_fx/ls"
+chmod 0700 "$cd_fx/getent" "$cd_fx/getfacl" "$cd_fx/ls"
+cd_harness() { # $1 = how to treat the getfacl test
+    {
+        printf 'die() { echo "$1" >&2; exit 2; }\n'
+        sed -n '/^check_dir_safe()/,/^}/p;/^private_group()/,/^}/p' "$ra_src" |
+            sed -e "s|/usr/bin/getent|$cd_fx/getent|g" -e "s|/usr/bin/getfacl|$cd_fx/getfacl$1|g" -e "s|/usr/bin/ls|$cd_fx/ls|g"
+        printf 'HOME=/nonexistent-home; check_dir_safe "$1" fx $2\n'
+    } >"$cd_fx/harness.sh"
+}
+cd_harness ""
+# cd_run MODE [passwd-extra] [group-line] [acl] [ls-line] [getfacl-suffix]: defaults describe a clean private group.
+cd_run() {
+    local mode="$1" pwx="${2-}" grp="${3-$cd_me:x:$cd_gid:}" acl="${4-}" lsl="${5-drwxrwxr-x 2 x x 4096 Jan 1 00:00 d}" gfx="${6-}"
+    mkdir -p -- "$cd_fx/db"
+    printf '%s:x:%s:%s::/home/x:/bin/sh\n%s' "$cd_me" "$EUID" "$cd_gid" "$pwx" >"$cd_fx/db/passwd"
+    printf '%s\n' "$grp" >"$cd_fx/db/group"
+    chmod "$mode" "$cd_fx/d"
+    cd_harness "$gfx"
+    FX_DIR="$cd_fx/db" FX_ACL="$acl" FX_LS="$lsl" FX_FAIL="${FX_FAIL-}" bash "$cd_fx/harness.sh" "$cd_fx/d" "${CD_STICKY-}" >/dev/null 2>"$work/cd-err"
+}
+cd_expect() { # want-rc label
+    local rc=$?
+    if [ "$rc" -eq "$1" ]; then ok "check_dir_safe: $2"; else bad "check_dir_safe: $2" "exit $rc, wanted $1: $(head -n 1 "$work/cd-err")"; fi
+}
+cd_run 0775
+cd_expect 0 "group-writable with the private group passes"
+cd_run 0775 "" "$cd_me:x:$cd_gid:$cd_me"
+cd_expect 0 "group-writable with the private group listing only the account passes"
+cd_run 0775 "" "$cd_me:x:$cd_gid:$cd_me,other"
+cd_expect 2 "group-writable with a group that has another member is refused"
+cd_run 0775 "" "$cd_me:x:$((cd_gid + 1)):"
+cd_expect 2 "group-writable when no group entry has the directory gid is refused"
+cd_run 0775 "" "shared:x:$cd_gid:"
+cd_expect 2 "group-writable when the group name differs from the account is refused"
+cd_run 0777
+cd_expect 2 "world-writable is refused even with the private group"
+cd_run 0755 "" "shared:x:$cd_gid:a,b"
+cd_expect 0 "a 0755 directory passes whatever the group"
+cd_run 1777 "" "shared:x:$cd_gid:a,b"
+cd_expect 2 "a sticky world-writable directory is refused for a dev folder"
+cd_run 1770 "" "shared:x:$cd_gid:a,b"
+cd_expect 2 "a sticky 1770 directory with a shared group is refused for a dev folder"
+cd_run 1775
+cd_expect 0 "a sticky 1775 directory with the private group and no ACL passes"
+cd_run 0700
+cd_expect 0 "a 0700 directory passes"
+CD_STICKY=sticky-ok cd_run 1777 "" "shared:x:$cd_gid:a,b"
+cd_expect 0 "a sticky world-writable directory passes where sticky-ok is passed (backend callers)"
+CD_STICKY=sticky-ok cd_run 0777
+cd_expect 2 "a world-writable directory without the sticky bit is refused even with sticky-ok"
+# 1. another account whose primary group is this group (not shown in the member list)
+cd_run 0775 "other:x:4242:$cd_gid::/home/o:/bin/sh
+"
+cd_expect 2 "another account with this primary group is refused"
+cd_run 0775 "garbage line
+"
+cd_expect 2 "a malformed passwd line (truncated output) is refused"
+FX_FAIL=passwd cd_run 0775
+cd_expect 2 "a failed passwd enumeration is refused"
+FX_FAIL=group cd_run 0775
+cd_expect 2 "a failed group enumeration is refused"
+cd_run 0775 "" ""
+cd_expect 2 "an empty group enumeration is refused"
+# 3. duplicate gid or name entries
+cd_run 0775 "" "$cd_me:x:$cd_gid:
+dup:x:$cd_gid:"
+cd_expect 2 "two group entries with the directory gid are refused"
+cd_run 0775 "" "$cd_me:x:$cd_gid:
+$cd_me:x:$((cd_gid + 7)):"
+cd_expect 2 "the account name mapping to a second gid is refused"
+# 2. extended ACL: the group bit may be the mask
+cd_run 0775 "" "$cd_me:x:$cd_gid:" "user:other:rwx
+"
+cd_expect 2 "a directory with an extended ACL entry is refused"
+cd_run 0775 "" "$cd_me:x:$cd_gid:" "" "drwxrwxr-x+ 2 x x 4096 Jan 1 00:00 d" "-missing"
+cd_expect 2 "without getfacl, a trailing + in ls -ld is refused"
+cd_run 0775 "" "$cd_me:x:$cd_gid:" "" "drwxrwxr-x 2 x x 4096 Jan 1 00:00 d" "-missing"
+cd_expect 0 "without getfacl, a plain ls -ld passes"
+cd_run 0775 "" "$cd_me:x:$cd_gid:" "" "" "-missing"
+cd_expect 2 "without getfacl, an ls that cannot decide is refused"
+
+a4_prod RA_FAFO_DEV_ROOT="$a4_home/elsewhere" RA_DEV_ROOT="$a4_home/elsewhere" "$ra_prod" --plan "$a4_home/elsewhere/wt-out" -- true >/dev/null 2>"$work/e-env2"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'dev folder' "$work/e-env2"; then
+    ok "dev roots: an environment variable named like a root override changes nothing"
+else
+    bad "dev roots: an environment variable named like a root override changes nothing" "exit $rc, wanted 2"
+fi
+
+# Index-driven staging. The exclude names apply to listed paths too; an index entry whose parent
+# is a symlink is dropped and its outside target never sent; and a repository's own core.fsmonitor
+# helper never runs during the listing.
+fx="$DEV_ROOT/ra-selftest-filter-$sid"
+mkdir -m 0700 -- "$fx"
+printf '%s\n' "$fx" >>"$work/allow-fixtures"
+git -C "$fx" init -q
+mkdir -p -- "$fx/credentials" "$fx/.aws" "$fx/real" "$fx/pivot"
+printf 'keep\n' >"$fx/keep.txt"
+printf 'CANARY_NOT_A_SECRET\n' >"$fx/credentials/x"
+printf 'CANARY_NOT_A_SECRET\n' >"$fx/.aws/config"
+printf 'real\n' >"$fx/real/f.txt"
+printf 'tracked under pivot\n' >"$fx/pivot/x.txt"
+git -C "$fx" add -A
+git -C "$fx" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture
+mkdir -p -- "$outside/planted"
+printf 'OUTSIDE CANARY\n' >"$outside/planted/x.txt"
+mv -- "$fx/pivot" "$work/pivot-away"
+ln -s -- "$outside/planted" "$fx/pivot"
+: >"$work/rsync-files.log"
+R --plan "$fx" -- true >/dev/null 2>"$work/e-filter"
+sort -u "$work/rsync-files.log" >"$work/filter-got"
+printf '%s\n' keep.txt real/f.txt | sort >"$work/filter-expected"
+if cmp -s "$work/filter-expected" "$work/filter-got"; then
+    ok "index: credentials/ and .aws/ are excluded, and an entry under a symlinked parent is never sent"
+else
+    bad "index: credentials/ and .aws/ are excluded, and an entry under a symlinked parent is never sent" \
+        "rsync got: $(tr '\n' ' ' <"$work/filter-got")"
+fi
+untouched "index: credentials/ and .aws/ are excluded, and an entry under a symlinked parent is never sent"
+
+# A repository's own core.fsmonitor helper must not run during the listing.
+fm="$DEV_ROOT/ra-selftest-fsmon-$sid"
+mkdir -m 0700 -- "$fm"
+printf '%s\n' "$fm" >>"$work/allow-fixtures"
+git -C "$fm" init -q
+printf 'x\n' >"$fm/a.txt"
+git -C "$fm" add a.txt
+git -C "$fm" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture
+printf '#!/bin/sh\n: >"%s"\n' "$work/fsm-ran" >"$work/fsm.sh"
+chmod 0700 "$work/fsm.sh"
+git -C "$fm" config core.fsmonitor "$work/fsm.sh"
+printf 'untracked\n' >"$fm/u.txt"
+R --plan "$fm" -- true >/dev/null 2>&1
+if [ ! -e "$work/fsm-ran" ]; then
+    ok "git config: a repository core.fsmonitor helper does not run during the listing"
+else
+    bad "git config: a repository core.fsmonitor helper does not run during the listing" "the helper ran"
+fi
+untouched "git config: a repository core.fsmonitor helper does not run during the listing"
+rm -rf --one-file-system -- "$fx" "$fm"
+
+# Owner excludes (RA_EXTRA_EXCLUDES) apply to listed paths too: a directory name, a file glob and
+# an anchored path each keep a matching file out of the staged list; an unanchored name such as
+# a nested copy of the anchored path is still sent.
+ex="$DEV_ROOT/ra-selftest-extra-$sid"
+mkdir -m 0700 -- "$ex"
+printf '%s\n' "$ex" >>"$work/allow-fixtures"
+git -C "$ex" init -q
+mkdir -p -- "$ex/ownerdir" "$ex/anchored" "$ex/other/anchored"
+printf 'keep\n' >"$ex/keep.txt"
+printf 'in owner dir\n' >"$ex/ownerdir/a.txt"
+printf 'glob match\n' >"$ex/notes.owner"
+printf 'anchored\n' >"$ex/anchored/only.txt"
+printf 'nested copy\n' >"$ex/other/anchored/only.txt"
+git -C "$ex" add -A
+git -C "$ex" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture
+printf '# owner patterns\nownerdir/\n*.owner\n\n/anchored/only.txt\n' >"$work/extra-excludes"
+: >"$work/rsync-files.log"
+RA_EXTRA_EXCLUDES="$work/extra-excludes" R --plan "$ex" -- true >/dev/null 2>"$work/e-extra"
+sort -u "$work/rsync-files.log" >"$work/extra-got"
+printf '%s\n' keep.txt other/anchored/only.txt | sort >"$work/extra-expected"
+if cmp -s "$work/extra-expected" "$work/extra-got"; then
+    ok "owner excludes: a directory name, a file glob and an anchored path keep listed files out of staging"
+else
+    bad "owner excludes: a directory name, a file glob and an anchored path keep listed files out of staging" \
+        "rsync got: $(tr '\n' ' ' <"$work/extra-got")"
+fi
+untouched "owner excludes: a directory name, a file glob and an anchored path keep listed files out of staging"
+rm -rf --one-file-system -- "$ex"
+
+# Credential-looking names (bladerunner#6): source files named credentials.<source extension> are
+# staged; secret-store names are not, including a bare credentials file, credentials.py.bak, an
+# unknown extension and a directory named credentials.py.
+cr="$DEV_ROOT/ra-selftest-cred-$sid"
+mkdir -m 0700 -- "$cr"
+printf '%s\n' "$cr" >>"$work/allow-fixtures"
+git -C "$cr" init -q
+mkdir -p -- "$cr/src/safo" "$cr/pkg" "$cr/config" "$cr/dirfix/credentials.py"
+printf 'keep\n' >"$cr/keep.txt"
+printf 'CANARY_NOT_A_SECRET\n' >"$cr/src/safo/credentials.py"
+printf 'CANARY_NOT_A_SECRET\n' >"$cr/pkg/credentials.go"
+printf 'CANARY_NOT_A_SECRET\n' >"$cr/credentials.json"
+printf 'CANARY_NOT_A_SECRET\n' >"$cr/config/credentials.yaml"
+printf 'CANARY_NOT_A_SECRET\n' >"$cr/credentials"
+printf 'CANARY_NOT_A_SECRET\n' >"$cr/src/safo/credentials.py.bak"
+printf 'CANARY_NOT_A_SECRET\n' >"$cr/src/safo/credentials.sh"
+printf 'CANARY_NOT_A_SECRET\n' >"$cr/config/credentials.txt"
+printf 'CANARY_NOT_A_SECRET\n' >"$cr/dirfix/credentials.py/inner.txt"
+git -C "$cr" add -A
+git -C "$cr" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture
+: >"$work/rsync-files.log"
+R --plan "$cr" -- true >/dev/null 2>"$work/e-cred"
+sort -u "$work/rsync-files.log" >"$work/cred-got"
+printf '%s\n' keep.txt pkg/credentials.go src/safo/credentials.py | sort >"$work/cred-expected"
+if cmp -s "$work/cred-expected" "$work/cred-got"; then
+    ok "credentials: source files named credentials.<source ext> are staged; secret-store names, bare credentials, .bak and unknown extensions are not"
+else
+    bad "credentials: source files named credentials.<source ext> are staged; secret-store names, bare credentials, .bak and unknown extensions are not" \
+        "rsync got: $(tr '\n' ' ' <"$work/cred-got")"
+fi
+untouched "credentials: source files named credentials.<source ext> are staged; secret-store names, bare credentials, .bak and unknown extensions are not"
+rm -rf --one-file-system -- "$cr"
+
+# The privacy gate reads the user's effective git config: a global url rewrite that changes a
+# remote is refused. (Only the listing calls ignore global and system config.)
+a5_home="$work/a5-home"
+mkdir -p -- "$a5_home/.local/share/reach-around-dev" "$a5_home/.config/ra-remote"
+a5_dev="$(realpath -e -- "$a5_home/.local/share/reach-around-dev")"
+: >"$a5_home/.config/ra-remote/deny"
+chmod 0600 "$a5_home/.config/ra-remote/deny"
+printf '[url "https://example.invalid/"]\n\tinsteadOf = https://github.com/\n' >"$a5_home/.gitconfig"
+a5_wt="$a5_dev/ra-selftest-rewrite-$sid"
+mkdir -p -- "$a5_wt"
+git -C "$a5_wt" init -q
+printf 'x\n' >"$a5_wt/a.txt"
+git -C "$a5_wt" add a.txt
+git -C "$a5_wt" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture
+git -C "$a5_wt" remote add origin https://github.com/example-owner/example-repo.git
+env -u RA_REMOTE_DENY -u RA_REMOTE_ALLOW -u RA_REMOTE_PRIVATE_CHECK -u RA_DEV_ROOT \
+    HOME="$a5_home" RA_RUNNER_HOST=ra-selftest-unresolvable.invalid RA_RUNNER_USER=ra-selftest-stub \
+    RA_RUNNER_KEY="$work/a4-runner-key" "$ra_prod" --plan "$a5_wt" -- true >/dev/null 2>"$work/e-rewrite"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'URL rewrite key' "$work/e-rewrite"; then
+    ok "git config: a global insteadOf that rewrites the remote is seen and refused by the gate"
+else
+    bad "git config: a global insteadOf that rewrites the remote is seen and refused by the gate" \
+        "exit $rc, wanted 2 with 'URL rewrite key'"
+fi
+untouched "git config: a global insteadOf that rewrites the remote is seen and refused by the gate"
+rm -rf --one-file-system -- "$a5_home"
+
+# The gate also reads system-scope config (/etc/gitconfig): a system url rewrite that changes the
+# remote is refused. The test seam points GIT_CONFIG_SYSTEM at a fake file; production is unchanged.
+printf '[url "https://example.invalid/"]\n\tinsteadOf = https://github.com/\n' >"$work/gitconfig-system"
+sx="$DEV_ROOT/ra-selftest-system-$sid"
+mkdir -m 0700 -- "$sx"
+printf '%s\n' "$sx" >>"$work/allow-fixtures"
+git -C "$sx" init -q
+printf 'x\n' >"$sx/a.txt"
+git -C "$sx" add a.txt
+git -C "$sx" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture
+git -C "$sx" remote add origin https://github.com/example-owner/example-repo.git
+RA_TEST_GIT_SYSTEM="$work/gitconfig-system" R --plan "$sx" -- true >/dev/null 2>"$work/e-sys"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'URL rewrite key' "$work/e-sys"; then
+    ok "git config: a system-scope insteadOf that rewrites the remote is seen and refused by the gate"
+else
+    bad "git config: a system-scope insteadOf that rewrites the remote is seen and refused by the gate" \
+        "exit $rc, wanted 2 with 'URL rewrite key'"
+fi
+untouched "git config: a system-scope insteadOf that rewrites the remote is seen and refused by the gate"
+
+# Plan output: a plan lists names from the live worktree and says that a real run sends the
+# committed snapshot instead (the snapshot contract is tested in section 11).
+R --plan "$sx" -- true >"$work/o-notice" 2>/dev/null
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq 'a real run sends the committed snapshot' "$work/o-notice"; then
+    ok "plan: states that a real run sends the committed snapshot"
+else
+    bad "plan: states that a real run sends the committed snapshot" "exit $rc, label missing"
+fi
+untouched "plan: states that a real run sends the committed snapshot"
+rm -rf --one-file-system -- "$sx"
+
+# rsync decides the owner rules, as it does for the transfer. A non-leading slash pattern matches at
+# any depth, a leading slash anchors, a "- " line excludes, and a rule rsync rejects refuses the run.
+ex2="$DEV_ROOT/ra-selftest-rules-$sid"
+mkdir -m 0700 -- "$ex2"
+printf '%s\n' "$ex2" >>"$work/allow-fixtures"
+git -C "$ex2" init -q
+mkdir -p -- "$ex2/nest/inner" "$ex2/deep/nest/inner" "$ex2/sub" "$ex2/credentials" "$ex2/.aws"
+printf 'keep\n' >"$ex2/keep.txt"
+printf 'nest\n' >"$ex2/nest/inner/f.txt"
+printf 'deep\n' >"$ex2/deep/nest/inner/f.txt"
+printf 'top\n' >"$ex2/top.txt"
+printf 'sub top\n' >"$ex2/sub/top.txt"
+printf 'dash\n' >"$ex2/dashed.txt"
+printf 'CANARY_NOT_A_SECRET\n' >"$ex2/credentials/x"
+printf 'CANARY_NOT_A_SECRET\n' >"$ex2/.aws/config"
+git -C "$ex2" add -A
+git -C "$ex2" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture
+printf '%s\n' 'nest/inner/f.txt' '/top.txt' '- dashed.txt' >"$work/rules-owner"
+: >"$work/rsync-files.log"
+RA_EXTRA_EXCLUDES="$work/rules-owner" R --plan "$ex2" -- true >/dev/null 2>"$work/e-rules"
+sort -u "$work/rsync-files.log" >"$work/rules-got"
+printf '%s\n' keep.txt sub/top.txt | sort >"$work/rules-expected"
+if cmp -s "$work/rules-expected" "$work/rules-got"; then
+    ok "rules: rsync's selection applies the owner rules (any-depth slash, anchored, '- ' line) and the built-in names"
+else
+    bad "rules: rsync's selection applies the owner rules (any-depth slash, anchored, '- ' line) and the built-in names" \
+        "rsync got: $(tr '\n' ' ' <"$work/rules-got")"
+fi
+untouched "rules: rsync's selection applies the owner rules (any-depth slash, anchored, '- ' line) and the built-in names"
+
+printf '%s\n' '- ' >"$work/rules-bad"
+: >"$work/rsync-files.log"
+RA_EXTRA_EXCLUDES="$work/rules-bad" R --plan "$ex2" -- true >/dev/null 2>"$work/e-badrule"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'rsync rejected the exclude rules' "$work/e-badrule" && [ ! -s "$work/rsync-files.log" ]; then
+    ok "rules: an owner rule that rsync rejects refuses the run and sends nothing"
+else
+    bad "rules: an owner rule that rsync rejects refuses the run and sends nothing" "exit $rc, refusal missing, or a list was sent"
+fi
+untouched "rules: an owner rule that rsync rejects refuses the run and sends nothing"
+rm -rf --one-file-system -- "$ex2"
+
+# A directory merely named like .gitignore is ordinary source.
+mkdir -p "$repo/names/.gitignore"
+printf 'ordinary source\n' >"$repo/names/.gitignore/file"
+R --plan "$repo" -- true >/dev/null 2>"$work/e-gitignore-name"
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    ok "privacy gate: a nested directory named .gitignore is accepted"
+else
+    bad "privacy gate: a nested directory named .gitignore is accepted" "exit $rc"
+fi
+untouched "a nested directory named .gitignore is accepted"
+rm -rf --one-file-system -- "$repo/names"
+
+# Every nested .git entry is refused, whether it is a file or directory.
+for nested_kind in file directory; do
+    mkdir -p "$repo/nested-$nested_kind"
+    if [ "$nested_kind" = file ]; then
+        printf 'gitdir: nowhere\n' >"$repo/nested-$nested_kind/.git"
+    else
+        mkdir "$repo/nested-$nested_kind/.git"
+    fi
+    R --plan "$repo" -- true >/dev/null 2>"$work/e-nested-$nested_kind"
+    rc=$?
+    if [ "$rc" -eq 2 ] &&
+        grep -Fq "found 1 nested .git entry or entries; first: nested-$nested_kind/.git" \
+            "$work/e-nested-$nested_kind"; then
+        ok "privacy gate: nested .git $nested_kind is refused"
+    else
+        bad "privacy gate: nested .git $nested_kind is refused" "exit $rc or message missing"
+    fi
+    untouched "nested .git $nested_kind is refused"
+    rm -rf --one-file-system -- "$repo/nested-$nested_kind"
+done
+
+# The rsync seam creates a hard link after the first scan and before staging.
+race_source="$DEV_ROOT/ra-selftest-race-source-$sid"
+race_target="$repo/raced-hardlink"
+race_state="$work/race-state"
+printf 'race canary\n' >"$race_source"
+printf '%s\n' "$race_source" >"$work/hardlink-source"
+printf '%s\n' "$race_target" >"$work/hardlink-target"
+RA_REMOTE_STATE="$race_state" \
+    R "$repo" -- true >/dev/null 2>"$work/e-hardlink-race"
+rc=$?
+rm -f -- "$work/hardlink-source" "$work/hardlink-target"
+if [ "$rc" -eq 2 ] &&
+    grep -Fq 'source file inodes or hard-link counts changed while the tree was staged' \
+        "$work/e-hardlink-race" &&
+    [ -d "$race_state/stage" ] &&
+    [ -z "$(find "$race_state/stage" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+    ok "privacy gate: hard link created during staging is refused and stage is removed"
+else
+    bad "privacy gate: hard link created during staging is refused and stage is removed" \
+        "exit $rc, refusal missing, or stage remains"
+fi
+untouched "hard link created during staging is refused and stage is removed"
+rm -f -- "$race_target" "$race_source"
+
+if [ ! -s "$rsync_log" ]; then
+    ok "privacy gate: rsync is never asked to preserve hard links"
+else
+    bad "privacy gate: rsync is never asked to preserve hard links" \
+        "a hard-link-preserving option was observed"
+fi
+untouched "rsync is never asked to preserve hard links"
+
+rm -rf --one-file-system -- "$lw"
+git -C "$lw_src" worktree prune
+
+# 11. snapshot staging. --snapshot-only stages locally and prints the manifest (sha256 and path of
+# every staged file, built from the staged bytes); it makes no connection, so it runs in both modes.
+snap_repo="$DEV_ROOT/ra-selftest-snap-$sid"
+snap_state="$work/snap-state"
+mkdir -m 0700 -- "$snap_repo"
+git -C "$snap_repo" init -q
+printf 'committed v1\n' >"$snap_repo/tracked.txt"
+printf 'owner hidden, committed\n' >"$snap_repo/owner-hidden.txt"
+printf 'committed credentials\n' >"$snap_repo/credentials.py"
+printf 'committed credentials sh\n' >"$snap_repo/credentials.sh"
+git -C "$snap_repo" add -A
+git -C "$snap_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm fixture
+printf '%s\n' "$snap_repo" >>"$work/allow-fixtures"
+# Uncommitted changes: an edit to a tracked file, an untracked file, a dirty secret-name file,
+# an untracked symlink out of the tree, and a dirty file the owner excludes.
+printf 'uncommitted v2\n' >"$snap_repo/tracked.txt"
+printf 'untracked\n' >"$snap_repo/untracked.txt"
+printf 'SNAP_CANARY_ENV\n' >"$snap_repo/.env"
+ln -s /etc/passwd "$snap_repo/snap-escape-link"
+printf 'owner hidden, edited\n' >"$snap_repo/owner-hidden.txt"
+v1_sha="$(printf 'committed v1\n' | sha256sum | cut -d' ' -f1)"
+v2_sha="$(printf 'uncommitted v2\n' | sha256sum | cut -d' ' -f1)"
+untracked_sha="$(printf 'untracked\n' | sha256sum | cut -d' ' -f1)"
+owner_committed_sha="$(printf 'owner hidden, committed\n' | sha256sum | cut -d' ' -f1)"
+printf 'owner-hidden.txt\n' >"$work/snap-owner-excludes"
+snap_run() { # NAME (call-site label, unused) EXTRA-OPTION...: run --snapshot-only, manifest in $work/snap-manifest
+    shift
+    RA_REMOTE_STATE="$snap_state" R --snapshot-only "$@" "$snap_repo" -- true \
+        >"$work/snap-manifest" 2>"$work/snap-err"
+    snap_rc=$?
+}
+
+snap_run default
+if [ "$snap_rc" -eq 0 ] && grep -Fxq "$v1_sha  tracked.txt" "$work/snap-manifest" &&
+    grep -Fxq "$owner_committed_sha  owner-hidden.txt" "$work/snap-manifest" &&
+    ! grep -Fq "$v2_sha" "$work/snap-manifest" &&
+    ! grep -Fq untracked.txt "$work/snap-manifest" &&
+    ! grep -Fq .env "$work/snap-manifest" &&
+    ! grep -Fq snap-escape-link "$work/snap-manifest" &&
+    grep -Fq credentials.py "$work/snap-manifest" &&
+    ! grep -Fq credentials.sh "$work/snap-manifest"; then
+    ok "snapshot: default run stages committed bytes only (an edit to a tracked file does not reach the manifest)"
+else
+    bad "snapshot: default run stages committed bytes only" "exit $snap_rc or a manifest line was wrong"
+fi
+untouched "snapshot: default run stages committed bytes only"
+
+snap_run with-uncommitted --with-uncommitted
+if [ "$snap_rc" -eq 0 ] && grep -Fxq "$v2_sha  tracked.txt" "$work/snap-manifest" &&
+    grep -Fxq "$untracked_sha  untracked.txt" "$work/snap-manifest" &&
+    ! grep -Fq SNAP_CANARY_ENV "$work/snap-manifest" &&
+    ! grep -Fq .env "$work/snap-manifest" &&
+    ! grep -Fq snap-escape-link "$work/snap-manifest"; then
+    ok "snapshot: --with-uncommitted adds dirty and untracked files, never a secret-name file or a link out"
+else
+    bad "snapshot: --with-uncommitted adds dirty and untracked files" "exit $snap_rc or a manifest line was wrong"
+fi
+untouched "snapshot: --with-uncommitted adds dirty and untracked files"
+
+RA_EXTRA_EXCLUDES="$work/snap-owner-excludes" snap_run owner-exclude-default
+owner_default_rc=$snap_rc
+RA_EXTRA_EXCLUDES="$work/snap-owner-excludes" snap_run owner-exclude-uncommitted --with-uncommitted
+if [ "$owner_default_rc" -eq 0 ] && [ "$snap_rc" -eq 0 ] &&
+    ! grep -Fq owner-hidden.txt "$work/snap-manifest" &&
+    ! grep -Fq "$owner_committed_sha" "$work/snap-manifest"; then
+    ok "snapshot: owner exclude applies to the committed and the uncommitted paths"
+else
+    bad "snapshot: owner exclude applies to the committed and the uncommitted paths" \
+        "exit $owner_default_rc/$snap_rc or the excluded file was staged"
+fi
+untouched "snapshot: owner exclude applies to the committed and the uncommitted paths"
+
+# The staging directory is removed on exit: nothing is left under the snapshot or stage dirs.
+if [ -z "$(find "$snap_state/stage" "$snap_state/snapshot" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+    ok "snapshot: exit removes each snapshot and stage directory"
+else
+    bad "snapshot: exit removes each snapshot and stage directory" "a directory remains under $snap_state"
+fi
+
+# A snapshot parent that is a symlink, or has the wrong mode, is refused before anything is staged.
+mkdir -p -- "$snap_state/snapshot" "$work/snap-elsewhere"
+chmod 0755 -- "$snap_state/snapshot"
+snap_run parent-mode
+if [ "$snap_rc" -eq 2 ]; then ok "snapshot: a snapshot parent with mode 0755 is refused"; else bad "snapshot: a snapshot parent with mode 0755 is refused" "exit $snap_rc, wanted 2"; fi
+chmod 0700 -- "$snap_state/snapshot"
+rm -rf --one-file-system -- "$snap_state/snapshot"
+ln -s -- "$work/snap-elsewhere" "$snap_state/snapshot"
+snap_run parent-symlink
+if [ "$snap_rc" -eq 2 ]; then ok "snapshot: a snapshot parent that is a symlink is refused"; else bad "snapshot: a snapshot parent that is a symlink is refused" "exit $snap_rc, wanted 2"; fi
+rm -f -- "$snap_state/snapshot"
+[ -z "$(find "$work/snap-elsewhere" -mindepth 1 -print -quit)" ] || bad "snapshot: nothing is written through a symlinked parent" "files appeared in the link target"
+untouched "snapshot: parent checks"
+
+# A hard link inside the worktree is refused in both modes, as before.
+ln -- "$snap_repo/untracked.txt" "$snap_repo/snap-hardlink.txt" 2>/dev/null
+snap_run hardlink
+if [ "$snap_rc" -eq 2 ]; then ok "snapshot: a hard-linked worktree file is refused"; else bad "snapshot: a hard-linked worktree file is refused" "exit $snap_rc, wanted 2"; fi
+rm -f -- "$snap_repo/snap-hardlink.txt"
+untouched "snapshot: hard link refusal"
+
+# 12. overlay race: a parent directory of an uncommitted file replaced by a symlink out of the tree
+# while the overlay runs. The hook lives only in a patched COPY of the client (never in production).
+# Production must refuse and stage nothing from outside; RA_SELFTEST_MUTANT=string-walk restores the
+# old string-path open and must fail this check.
+race_out="$work/race-outside"
+mkdir -p -- "$race_out"
+printf 'RACE_CANARY_OUTSIDE\n' >"$race_out/canary.txt"
+canary_sha="$(printf 'RACE_CANARY_OUTSIDE\n' | sha256sum | cut -d' ' -f1)"
+race_src="$work/ra-remote-race-src"
+race_seam="$work/ra-remote-race-seam"
+RA_SELFTEST_MUTANT="${RA_SELFTEST_MUTANT:-}" python3 -I - "$ra_src" "$race_src" "$race_out" <<'PY'
+import os
+import sys
+
+src, dst, outside = sys.argv[1], sys.argv[2], os.fsencode(sys.argv[3])
+text = open(src, encoding="utf-8").read()
+anchor_def = "def open_dirs(root_fd, parts, create):"
+anchor_leaf = "        leaf = os.open(parts[-1], FILE_FLAGS, dir_fd=live_chain[-1])"
+anchor_again = "            again = open_dirs(wt_fd, parts[:-1], False)"
+hook = (
+    "def _ra_test_swap(parts, wt):\n"
+    "    # TEST HOOK (selftest copy only)\n"
+    "    if len(parts) < 2:\n"
+    "        return\n"
+    "    d = os.path.join(wt, *parts[:-1])\n"
+    "    if os.path.isdir(d) and not os.path.islink(d):\n"
+    "        os.rename(d, d + b'.moved')\n"
+    "        os.symlink(%r, d)\n\n\n" % outside
+)
+for anchor in (anchor_def, anchor_leaf, anchor_again):
+    if text.count(anchor) != 1:
+        sys.exit("selftest: race anchor count %d; stopping" % text.count(anchor))
+text = text.replace(anchor_def, hook + anchor_def)
+text = text.replace(anchor_leaf, "        _ra_test_swap(parts, wt)\n" + anchor_leaf)
+if os.environ.get("RA_SELFTEST_MUTANT") == "string-walk":
+    text = text.replace(anchor_leaf, "        leaf = os.open(os.path.join(wt, rel), FILE_FLAGS)")
+    text = text.replace(anchor_again, "            again = [os.dup(f) for f in live_chain]")
+open(dst, "w", encoding="utf-8").write(text)
+PY
+drc=$?
+[ "$drc" -eq 0 ] || {
+    echo "selftest: race copy could not be written; stopping" >&2
+    exit 2
+}
+chmod 0700 "$race_src"
+race_seam_sed=(
+    -e '1d'
+    -e 's|^for dr_path in "$HOME/.local/share/reach-around-dev" "$HOME/.local/share/safo-dev/agents" "$HOME/.local/share/chatty-kathy-dev" "$HOME/.local/share/homelab-identity-dev" "$HOME/.local/share/fafo-dev"; do|for dr_path in "${RA_SEAM_DEV:-$HOME/.local/share/reach-around-dev}" "$HOME/.local/share/safo-dev/agents" "$HOME/.local/share/chatty-kathy-dev" "$HOME/.local/share/homelab-identity-dev" "$HOME/.local/share/fafo-dev"; do|'
+    -e 's|^DENY_FILE="$(select_control_file deny "$RA_USER_CONF_DIR/deny")"|DENY_FILE="${RA_SEAM_DENY:-$(select_control_file deny "$RA_USER_CONF_DIR/deny")}"|'
+    -e 's|^ALLOW_FILE="$(select_control_file allow "$RA_USER_CONF_DIR/allow-private")"|ALLOW_FILE="${RA_SEAM_ALLOW:-$(select_control_file allow "$RA_USER_CONF_DIR/allow-private")}"|'
+    -e 's|^PRIVATE_CHECK=strict$|PRIVATE_CHECK="${RA_SEAM_CHECK:-strict}"|'
+    -e 's|^    git --no-replace-objects -C "$worktree_path" --git-dir="$git_dir_path"|    env GIT_CONFIG_SYSTEM="${RA_SEAM_GITSYS:-/dev/null}" git --no-replace-objects -C "$worktree_path" --git-dir="$git_dir_path"|'
+    -e 's|^size_cap=2147483648$|size_cap="${RA_SEAM_CAP:-2147483648}"|'
+)
+{
+    sed -n '1p' "$race_src"
+    printf '%s\n' 'RA_SEAM_DENY="${RA_REMOTE_DENY:-}"; RA_SEAM_ALLOW="${RA_REMOTE_ALLOW:-}"; RA_SEAM_CHECK="${RA_REMOTE_PRIVATE_CHECK:-}"; RA_SEAM_DEV="${RA_DEV_ROOT:-}"; RA_SEAM_GITSYS="${RA_TEST_GIT_SYSTEM:-}"; RA_SEAM_CAP="${RA_REMOTE_CAP:-}"'
+    sed "${race_seam_sed[@]}" "$race_src"
+} >"$race_seam"
+chmod 0700 "$race_seam"
+mkdir -p -- "$snap_repo/racedir"
+printf 'RACE_PAYLOAD\n' >"$snap_repo/racedir/inner.txt"
+RA_REMOTE_STATE="$work/race-state" "$race_seam" --snapshot-only --with-uncommitted "$snap_repo" -- true \
+    >"$work/race-manifest" 2>"$work/race-err"
+race_rc=$?
+# Undo the test's own swap: the symlink is removed by name, the moved directory by exact name.
+rm -f -- "$snap_repo/racedir"
+rm -rf --one-file-system -- "$snap_repo/racedir.moved"
+if [ "$race_rc" -ne 0 ] && ! grep -Fq "$canary_sha" "$work/race-manifest" &&
+    ! grep -Fq RACE_CANARY_OUTSIDE "$work/race-err" && grep -Fq "was replaced while it was copied" "$work/race-err"; then
+    ok "snapshot: a parent swapped for an outside symlink during the overlay refuses and stages no outside content"
+else
+    bad "snapshot: a parent swapped for an outside symlink during the overlay refuses and stages no outside content" \
+        "exit $race_rc, or outside content was staged, or the refusal reason differs"
+fi
+untouched "snapshot: parent swapped during the overlay"
+
+# 13. staging from blobs, overlay bound at selection, manifest, state chain. Every patched copy is
+# built from production by patch-copy.py: one scenario seam per copy (test-only hooks), plus the
+# single mutant named in RA_SELFTEST_MUTANT when that is set. A mutant run must fail these checks.
+patch_py="$work/patch-copy.py"
+cat >"$patch_py" <<'PY'
+import sys
+
+src, dst, seam, arg, mutant = sys.argv[1:6]
+text = open(src, encoding="utf-8").read()
+hook_anchor = "def open_dirs(root_fd, parts, create):"
+pre_anchor = "        leaf = os.open(parts[-1], FILE_FLAGS, dir_fd=live_chain[-1])"
+post_anchor = "                if identity(os.fstat(leaf)) != identity(before):"
+mat_anchor = "\nmaterialize_committed_tree\n"
+alter_anchor = 'verify_stage\nif [ "$with_uncommitted" -eq 1 ]; then'
+hook_def = '''def _ra_test_hook(kind, parts, wt):
+    # TEST HOOK (selftest copy only): acts on rewrite-me.txt at one named point.
+    if list(parts) != [b"rewrite-me.txt"]:
+        return
+    path = os.path.join(wt, b"rewrite-me.txt")
+    st = os.stat(path)
+    if kind == "pre-diff":
+        with open(path, "wb") as f:
+            f.write(b"REWRITTEN BYTES\\n")
+    elif kind == "pre-same":
+        with open(path, "wb") as f:
+            f.write(b"Z" * st.st_size)
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    elif kind == "pre-link":
+        os.link(path, os.path.join(wt, b"rewrite-me.txt.lnk"))
+    elif kind == "post":
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 5000000000))
+
+
+'''
+archive_block = (
+    "\ngit_at \"$wt\" \"$git_dir\" archive --format=tar \"$tree\" >\"$snap/archive.tar\" || die \"refused: git archive failed\"\n"
+    "tar -x -f \"$snap/archive.tar\" -C \"$snap_tree\" --no-same-owner --no-same-permissions || die \"refused: extract\"\n"
+    "rm -f -- \"$snap/archive.tar\"\n"
+)
+patches = []
+if seam in ("pre-diff", "pre-same", "pre-link"):
+    patches.append((hook_anchor, hook_def + hook_anchor))
+    patches.append((pre_anchor, '        _ra_test_hook("%s", parts, wt)\n' % seam + pre_anchor))
+elif seam == "post":
+    patches.append((hook_anchor, hook_def + hook_anchor))
+    patches.append((post_anchor, '                _ra_test_hook("post", parts, wt)\n' + post_anchor))
+elif seam == "child-swap":
+    patches.append((mat_anchor, "\nmv -- \"$snap\" \"$snap.moved\" && ln -s -- '%s' \"$snap\"\nmaterialize_committed_tree\n" % arg))
+elif seam == "alter":
+    patches.append((alter_anchor, "printf 'ALTERED\\n' >>\"$stage/tracked.txt\"\n" + alter_anchor))
+elif seam == "modes":
+    # TEST DUMP (selftest copy only): the staged modes, written before the final verification.
+    patches.append((alter_anchor, "find \"$stage\" -mindepth 1 -printf '%m %P\\n' >\"$STATE/modes-dump\"\n" + alter_anchor))
+mutants = {
+    "archive": (mat_anchor, archive_block),
+    "nohash": ("                if digest.hexdigest() != sel_sha:", "                if False:"),
+    "nopost": ("                if identity(os.fstat(leaf)) != identity(before):", "                if False:"),
+    "nlink": ("            if ident_rec_of(before) != sel_ident:", "            if ident_rec_of(before)[:4] != sel_ident[:4]:"),
+    "noexec": ("                    os.fchmod(out, 0o755 if sel_exec else 0o644)", "                    pass"),
+    "nocum": ("                if written + size > cap:", "                if False:"),
+    "noselect": ("        if rel not in allowed:", "        if False:"),
+    "nobudget": ("            if before.st_size > budget:", "            if False:"),
+    "nomanifestcap": (
+        '[ "$bytes" -le "$size_cap" ] || die "staged tree is over the size cap with the manifest included ($bytes bytes, cap $size_cap); trim it or extend RA_EXTRA_EXCLUDES"',
+        "# mutant: the final size recheck after the manifest is removed",
+    ),
+}
+if mutant:
+    if mutant not in mutants:
+        sys.exit("selftest: unknown mutant %s" % mutant)
+    patches.append(mutants[mutant])
+for old, new in patches:
+    count = text.count(old)
+    if count != 1:
+        sys.exit("selftest: patch anchor count %d for %s; stopping" % (count, seam))
+    text = text.replace(old, new, 1)
+open(dst, "w", encoding="utf-8").write(text)
+PY
+# build_copy SEAM ARG OUT: a patched production copy for one scenario (selftest copy only).
+build_copy() {
+    local seam="$1" arg="$2" out="$3" tmp="$work/copy-src"
+    python3 -I "$patch_py" "$ra_src" "$tmp" "$seam" "$arg" "${RA_SELFTEST_MUTANT:-}" ||
+        {
+            echo "selftest: patch $seam did not apply; stopping" >&2
+            exit 2
+        }
+    {
+        sed -n '1p' "$tmp"
+        printf '%s\n' 'RA_SEAM_DENY="${RA_REMOTE_DENY:-}"; RA_SEAM_ALLOW="${RA_REMOTE_ALLOW:-}"; RA_SEAM_CHECK="${RA_REMOTE_PRIVATE_CHECK:-}"; RA_SEAM_DEV="${RA_DEV_ROOT:-}"; RA_SEAM_GITSYS="${RA_TEST_GIT_SYSTEM:-}"; RA_SEAM_CAP="${RA_REMOTE_CAP:-}"'
+        sed "${race_seam_sed[@]}" "$tmp"
+    } >"$out"
+    chmod 0700 "$out"
+}
+# ovl_run NAME BIN: one overlay snapshot of snap_repo; rewrite-me.txt is written fresh first.
+orig_bytes_sha="$(printf 'orig-content-bytes\n' | sha256sum | cut -d' ' -f1)"
+ovl_run() {
+    printf 'orig-content-bytes\n' >"$snap_repo/rewrite-me.txt"
+    RA_REMOTE_STATE="$work/ovl-state-$1" "$2" --snapshot-only --with-uncommitted "$snap_repo" -- true \
+        >"$work/ovl-$1.out" 2>"$work/ovl-$1.err"
+    ovl_rc=$?
+    rm -f -- "$snap_repo/rewrite-me.txt.lnk"
+}
+
+# 13a. committed bytes: git archive is not the source. A committed .gitattributes with export-subst and
+# export-ignore, and a git note on HEAD, must not change what is staged.
+printf '%s\n' 'note=$Format:%N$' >"$snap_repo/attr-subst.txt"
+printf '%s\n' 'kept content' >"$snap_repo/attr-ignored.txt"
+subst_sha="$(printf '%s\n' 'note=$Format:%N$' | sha256sum | cut -d' ' -f1)"
+ignored_sha="$(printf '%s\n' 'kept content' | sha256sum | cut -d' ' -f1)"
+printf '%s\n' 'attr-subst.txt export-subst' 'attr-ignored.txt export-ignore' >"$snap_repo/.gitattributes"
+git -C "$snap_repo" add .gitattributes attr-subst.txt attr-ignored.txt
+git -C "$snap_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm attributes
+git -C "$snap_repo" -c user.name=selftest -c user.email=selftest@invalid notes add -f -m SECRET_OUTSIDE_HEAD_TREE HEAD
+build_copy none "" "$work/attr-bin"
+RA_REMOTE_STATE="$snap_state" "$work/attr-bin" --snapshot-only "$snap_repo" -- true \
+    >"$work/attr-manifest" 2>"$work/attr-err"
+attr_rc=$?
+if [ "$attr_rc" -eq 0 ] && grep -Fxq "$subst_sha  attr-subst.txt" "$work/attr-manifest" &&
+    grep -Fxq "$ignored_sha  attr-ignored.txt" "$work/attr-manifest" &&
+    ! grep -Fq SECRET_OUTSIDE_HEAD_TREE "$work/attr-manifest"; then
+    ok "staging: committed bytes are staged literally (export-subst placeholder kept, export-ignore keeps the file)"
+else
+    bad "staging: committed bytes are staged literally" "exit $attr_rc, or a manifest hash differs from the blob"
+fi
+untouched "staging: committed bytes are staged literally"
+
+# 13b. overlay bound at selection. The control stages the selected file; each seam changes it between
+# selection and staging and must refuse, with the named check doing the refusing.
+ovl_run control "$ra_seam"
+if [ "$ovl_rc" -eq 0 ] && grep -Fxq "$orig_bytes_sha  rewrite-me.txt" "$work/ovl-control.out"; then
+    ok "overlay: an unchanged selected file is staged with its selected bytes (control)"
+else
+    bad "overlay: an unchanged selected file is staged with its selected bytes (control)" "exit $ovl_rc or the hash differs"
+fi
+untouched "overlay control"
+
+build_copy pre-diff "" "$work/ovl-pre-diff-bin"
+ovl_run pre-diff "$work/ovl-pre-diff-bin"
+if [ "$ovl_rc" -ne 0 ] && grep -Fq 'changed after it was selected' "$work/ovl-pre-diff.err" &&
+    ! grep -Fq rewrite-me.txt "$work/ovl-pre-diff.out"; then
+    ok "overlay: a file rewritten in place after selection (new size and mtime) is refused, nothing is sent"
+else
+    bad "overlay: a file rewritten in place after selection is refused" "exit $ovl_rc or the named refusal is missing"
+fi
+untouched "overlay: rewritten in place after selection"
+
+build_copy pre-same "" "$work/ovl-pre-same-bin"
+ovl_run pre-same "$work/ovl-pre-same-bin"
+if [ "$ovl_rc" -ne 0 ] && grep -Fq 'content changed after it was selected' "$work/ovl-pre-same.err" &&
+    ! grep -Fq rewrite-me.txt "$work/ovl-pre-same.out"; then
+    ok "overlay: same-size rewrite with the mtime restored is refused by the selection hash"
+else
+    bad "overlay: same-size rewrite with the mtime restored is refused by the selection hash" "exit $ovl_rc or the named refusal is missing"
+fi
+untouched "overlay: same-size rewrite"
+
+build_copy pre-link "" "$work/ovl-pre-link-bin"
+ovl_run pre-link "$work/ovl-pre-link-bin"
+if [ "$ovl_rc" -ne 0 ] && grep -Fq 'changed after it was selected' "$work/ovl-pre-link.err" &&
+    ! grep -Fq rewrite-me.txt "$work/ovl-pre-link.out"; then
+    ok "overlay: a hard link added after selection (link count changes) is refused by the recorded identity"
+else
+    bad "overlay: a hard link added after selection is refused by the recorded identity" "exit $ovl_rc or the named refusal is missing"
+fi
+untouched "overlay: hard link after selection"
+
+build_copy post "" "$work/ovl-post-bin"
+ovl_run post "$work/ovl-post-bin"
+if [ "$ovl_rc" -ne 0 ] && grep -Fq 'changed while it was copied' "$work/ovl-post.err" &&
+    ! grep -Fq rewrite-me.txt "$work/ovl-post.out"; then
+    ok "overlay: an mtime change after the copy is refused by the post-copy identity check"
+else
+    bad "overlay: an mtime change after the copy is refused by the post-copy identity check" "exit $ovl_rc or the named refusal is missing"
+fi
+untouched "overlay: mtime change after copy"
+
+# 13c. the manifest travels in the tree under a reserved name; a repository file with that name refuses.
+printf 'untracked reserved\n' >"$snap_repo/.ra-remote-manifest"
+RA_REMOTE_STATE="$work/reserved-state" R --snapshot-only --with-uncommitted "$snap_repo" -- true \
+    >"$work/reserved.out" 2>"$work/reserved.err"
+reserved_rc=$?
+rm -f -- "$snap_repo/.ra-remote-manifest"
+if [ "$reserved_rc" -eq 2 ] && grep -Fq 'reserved for the manifest' "$work/reserved.err"; then
+    ok "manifest: an uncommitted file with the reserved manifest name refuses the run"
+else
+    bad "manifest: an uncommitted file with the reserved manifest name refuses the run" "exit $reserved_rc or the refusal is missing"
+fi
+untouched "manifest: reserved name, uncommitted"
+
+# 13d. the staged tree is verified against the manifest: a file altered after the manifest is written refuses.
+build_copy alter "" "$work/alter-bin"
+RA_REMOTE_STATE="$work/alter-state" "$work/alter-bin" --snapshot-only "$snap_repo" -- true \
+    >"$work/alter.out" 2>"$work/alter.err"
+alter_rc=$?
+if [ "$alter_rc" -eq 2 ] && grep -Fq 'does not match its manifest' "$work/alter.err" && [ ! -s "$work/alter.out" ]; then
+    ok "manifest: a staged file altered after the manifest is written is refused (verified against the manifest)"
+else
+    bad "manifest: a staged file altered after the manifest is written is refused" "exit $alter_rc or the refusal is missing"
+fi
+untouched "manifest: altered after staging"
+
+# 13e. the state chain: a group-writable ancestor, a symlinked state directory, and a child swapped
+# during the run are each refused before anything is written under the swapped path.
+mkdir -p -- "$work/gw"
+chmod 0775 -- "$work/gw"
+RA_REMOTE_STATE="$work/gw/state" R --snapshot-only "$snap_repo" -- true >/dev/null 2>"$work/e-gw"
+gw_rc=$?
+chmod 0700 -- "$work/gw"
+if [ "$gw_rc" -eq 2 ] && grep -Fq 'group- or world-writable' "$work/e-gw"; then
+    ok "state chain: a group-writable ancestor of the state directory is refused"
+else
+    bad "state chain: a group-writable ancestor of the state directory is refused" "exit $gw_rc or the refusal is missing"
+fi
+untouched "state chain: group-writable ancestor"
+
+mkdir -p -- "$work/snap-elsewhere-state"
+ln -s -- "$work/snap-elsewhere-state" "$work/state-link"
+RA_REMOTE_STATE="$work/state-link" R --snapshot-only "$snap_repo" -- true >/dev/null 2>"$work/e-link"
+link_rc=$?
+rm -f -- "$work/state-link"
+if [ "$link_rc" -eq 2 ] && grep -Fq 'symbolic link' "$work/e-link" &&
+    [ -z "$(find "$work/snap-elsewhere-state" -mindepth 1 -print -quit)" ]; then
+    ok "state chain: a symlinked state directory is refused and nothing is written through it"
+else
+    bad "state chain: a symlinked state directory is refused" "exit $link_rc or the refusal is missing"
+fi
+untouched "state chain: symlinked state directory"
+
+mkdir -p -- "$work/swap-outside"
+build_copy child-swap "$work/swap-outside" "$work/swap-bin"
+RA_REMOTE_STATE="$work/swap-state" "$work/swap-bin" --snapshot-only "$snap_repo" -- true \
+    >"$work/swap.out" 2>"$work/swap.err"
+swap_rc=$?
+if [ "$swap_rc" -eq 2 ] && grep -Fq 'replaced during the run' "$work/swap.err" &&
+    [ -z "$(find "$work/swap-outside" -mindepth 1 -print -quit)" ]; then
+    ok "state chain: a snapshot directory swapped for a symlink during the run is refused, nothing written outside"
+else
+    bad "state chain: a snapshot directory swapped during the run is refused" "exit $swap_rc or the refusal is missing"
+fi
+untouched "state chain: swapped child"
+rm -rf --one-file-system -- "$work/swap-state" "$work/swap-outside" "$work/swap-bin" "$work/swap.out"
+
+# 13f. last, because they add committed files to the fixture: a committed reserved name and a
+# committed symlink both refuse the run (only regular files are staged from HEAD).
+ln -s tracked.txt "$snap_repo/link-to-tracked"
+git -C "$snap_repo" add link-to-tracked
+git -C "$snap_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm symlink
+snap_run committed-symlink
+if [ "$snap_rc" -eq 2 ] && grep -Fq 'not a regular file' "$work/snap-err"; then
+    ok "staging: a committed symlink refuses the run (only regular files come from HEAD)"
+else
+    bad "staging: a committed symlink refuses the run" "exit $snap_rc or the refusal is missing"
+fi
+untouched "staging: committed symlink"
+git -C "$snap_repo" rm -q link-to-tracked
+git -C "$snap_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm "drop symlink"
+printf 'committed reserved\n' >"$snap_repo/.ra-remote-manifest"
+git -C "$snap_repo" add .ra-remote-manifest
+git -C "$snap_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm reserved
+snap_run committed-reserved
+if [ "$snap_rc" -eq 2 ] && grep -Fq 'reserved for the manifest' "$work/snap-err"; then
+    ok "manifest: a committed file with the reserved name refuses the run"
+else
+    bad "manifest: a committed file with the reserved name refuses the run" "exit $snap_rc or the refusal is missing"
+fi
+untouched "manifest: committed reserved name"
+
+# 13d. overlay modes: a selected file keeps the execute bit it had at selection (staged as 0755 or
+# 0644); setuid, setgid and sticky bits are always stripped. The modes seam dumps the staged modes.
+modes_repo="$DEV_ROOT/ra-selftest-modes-$sid"
+mkdir -m 0700 -- "$modes_repo"
+git -C "$modes_repo" init -q
+printf '#!/bin/sh\necho v1\n' >"$modes_repo/run-tracked.sh"
+chmod 0755 "$modes_repo/run-tracked.sh"
+printf 'plain tracked\n' >"$modes_repo/plain-tracked.txt"
+git -C "$modes_repo" add -A
+git -C "$modes_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm modes
+printf '%s\n' "$modes_repo" >>"$work/allow-fixtures"
+printf '#!/bin/sh\necho v2\n' >"$modes_repo/run-tracked.sh"
+printf '#!/bin/sh\necho new\n' >"$modes_repo/run-new.sh"
+chmod 0755 "$modes_repo/run-new.sh"
+printf 'plain new\n' >"$modes_repo/plain-new.txt"
+printf '#!/bin/sh\necho suid\n' >"$modes_repo/suid-tool.sh"
+chmod 4755 "$modes_repo/suid-tool.sh"
+printf 'plain modified\n' >"$modes_repo/plain-tracked.txt"
+build_copy modes "" "$work/modes-bin"
+RA_REMOTE_STATE="$work/modes-state" "$work/modes-bin" --snapshot-only --with-uncommitted "$modes_repo" -- true \
+    >"$work/modes-out" 2>"$work/modes-err"
+modes_rc=$?
+modes_dump="$work/modes-state/modes-dump"
+if [ "$modes_rc" -eq 0 ] && grep -Fxq '755 run-tracked.sh' "$modes_dump" && grep -Fxq '755 run-new.sh' "$modes_dump" &&
+    grep -Fxq '644 plain-tracked.txt' "$modes_dump" && grep -Fxq '644 plain-new.txt' "$modes_dump" &&
+    grep -Fxq '755 suid-tool.sh' "$modes_dump" && ! grep -Eq '^[0-9]{4} ' "$modes_dump"; then
+    ok "overlay: modified tracked and untracked executables keep the execute bit, plain files are 0644, setuid is stripped"
+else
+    bad "overlay: modified tracked and untracked executables keep the execute bit, plain files are 0644, setuid is stripped" "exit $modes_rc or a staged mode differs"
+fi
+untouched "overlay: staged modes"
+
+# 13e. size cap, enforced from the blob header before each write and from the selected sizes before
+# any uncommitted file is read. RA_REMOTE_CAP sets a small cap in the seam copy only (production: 2 GiB).
+size_repo="$DEV_ROOT/ra-selftest-size-$sid"
+mkdir -m 0700 -- "$size_repo"
+git -C "$size_repo" init -q
+printf 'small committed\n' >"$size_repo/small.txt"
+head -c 150000 /dev/zero >"$size_repo/big-committed.dat"
+git -C "$size_repo" add -A
+git -C "$size_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm size-1
+printf '%s\n' "$size_repo" >>"$work/allow-fixtures"
+build_copy none "" "$work/size-bin"
+RA_REMOTE_CAP=100000 RA_REMOTE_STATE="$work/size-state-1" "$work/size-bin" --snapshot-only "$size_repo" -- true \
+    >"$work/size1-out" 2>"$work/size1-err"
+size1_rc=$?
+if [ "$size1_rc" -ne 0 ] && grep -Fq 'before writing' "$work/size1-err"; then
+    ok "size: a committed blob that would exceed the cap is refused before it is written"
+else
+    bad "size: a committed blob that would exceed the cap is refused before it is written" "exit $size1_rc or the refusal is missing"
+fi
+untouched "size: committed blob over the cap"
+
+# The same large blob, excluded by the secret-name rule, must never be expanded: the run succeeds.
+git -C "$size_repo" rm -q big-committed.dat
+head -c 150000 /dev/zero >"$size_repo/secrets.big"
+git -C "$size_repo" add -A
+git -C "$size_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm size-2
+RA_REMOTE_CAP=100000 RA_REMOTE_STATE="$work/size-state-2" "$work/size-bin" --snapshot-only "$size_repo" -- true \
+    >"$work/size2-out" 2>"$work/size2-err"
+size2_rc=$?
+if [ "$size2_rc" -eq 0 ] && ! grep -Fq secrets.big "$work/size2-out" && ! grep -Fq 'size cap' "$work/size2-err"; then
+    ok "size: an excluded committed blob over the cap is never expanded (the run succeeds without it)"
+else
+    bad "size: an excluded committed blob over the cap is never expanded" "exit $size2_rc, or the file is in the manifest, or a cap refusal was printed"
+fi
+untouched "size: excluded blob over the cap"
+
+# An uncommitted file over the cap is refused at selection, before it is read.
+git -C "$size_repo" rm -q secrets.big
+git -C "$size_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm size-3
+head -c 150000 /dev/zero >"$size_repo/loose.dat"
+RA_REMOTE_CAP=100000 RA_REMOTE_STATE="$work/size-state-3" "$work/size-bin" --snapshot-only --with-uncommitted "$size_repo" -- true \
+    >"$work/size3-out" 2>"$work/size3-err"
+size3_rc=$?
+if [ "$size3_rc" -ne 0 ] && grep -Fq 'at selection' "$work/size3-err" && ! grep -Fq loose.dat "$work/size3-out"; then
+    ok "size: an uncommitted file that would exceed the cap is refused at selection, nothing is sent"
+else
+    bad "size: an uncommitted file that would exceed the cap is refused at selection" "exit $size3_rc or the refusal is missing"
+fi
+untouched "size: uncommitted file over the cap"
+
+# 13f. the manifest is part of the staged tree. Many zero-byte files add almost nothing to the committed
+# bytes but a large manifest, so a cap the tree meets before the manifest is written must refuse once
+# the manifest is included. The cap is an identical directory without the manifest, plus a margin.
+man_names=()
+for n in $(seq -w 1 1500); do
+    man_names+=("zero-file-with-a-long-name-$n.txt")
+done
+man_ref="$work/manifest-ref"
+man_repo="$DEV_ROOT/ra-selftest-manifest-$sid"
+mkdir -m 0700 -- "$man_ref" "$man_repo"
+git -C "$man_repo" init -q
+for name in "${man_names[@]}"; do
+    : >"$man_ref/$name"
+    : >"$man_repo/$name"
+done
+git -C "$man_repo" add -A
+git -C "$man_repo" -c user.name=selftest -c user.email=selftest@invalid commit -qm manifest-1
+printf '%s\n' "$man_repo" >>"$work/allow-fixtures"
+man_cap=$(($(du -sb -- "$man_ref" | cut -f1) + 8192))
+RA_REMOTE_CAP="$man_cap" RA_REMOTE_STATE="$work/manifest-state-1" "$work/size-bin" --snapshot-only "$man_repo" -- true \
+    >"$work/manifest1-out" 2>"$work/manifest1-err"
+manifest1_rc=$?
+if [ "$manifest1_rc" -ne 0 ] && grep -Fq 'with the manifest' "$work/manifest1-err" && [ ! -s "$work/manifest1-out" ]; then
+    ok "size: a tree that fits the cap without the manifest is refused once the manifest is included"
+else
+    bad "size: a tree that fits the cap without the manifest is refused once the manifest is included" "exit $manifest1_rc or the refusal is missing"
+fi
+untouched "size: manifest pushes the tree over the cap"
+
+# Negative control: the same tree under the production cap is staged and its manifest is printed.
+RA_REMOTE_STATE="$work/manifest-state-2" "$work/size-bin" --snapshot-only "$man_repo" -- true \
+    >"$work/manifest2-out" 2>"$work/manifest2-err"
+manifest2_rc=$?
+if [ "$manifest2_rc" -eq 0 ] && [ -s "$work/manifest2-out" ]; then
+    ok "size: the same many-file tree under the production cap stages and prints its manifest"
+else
+    bad "size: the same many-file tree under the production cap stages and prints its manifest" "exit $manifest2_rc"
+fi
+untouched "size: many-file tree under the production cap"
+
+# 11. backends: an ordered list of runners, failover only before a job began.
+# These checks use a patched copy of the seam copy whose ssh is a fake that plays the runner's
+# forced command (put, run, exists, rm) from per-host files; nothing real is contacted. Placeholder
+# names only. The fake HOME holds the backend profiles; production reads no environment control.
+be_fake="$work/be-fake"
+be_ssh="$be_fake/ssh"
+be_bin="$work/ra-remote-be"
+mkdir -m 0700 -- "$be_fake"
+cat >"$be_ssh" <<EOF
+#!/usr/bin/env bash
+# fake runner transport: the last two arguments are the host alias and the request
+n=\$#
+host="\${*:n-1:1}"
+req="\${*:n:1}"
+verb="\${req%% *}"
+dir="$be_fake"
+printf '%s %s\n' "\$host" "\$verb" >>"\$dir/calls"
+rc() { if [ -s "\$dir/\$host.\$1" ]; then cat "\$dir/\$host.\$1"; else echo 0; fi; }
+case "\$verb" in
+    put)
+        wc -c >>"\$dir/\$host.bytes"
+        [ -s "\$dir/\$host.putstate" ] && : >"\$dir/\$host.marker"
+        code="\$(rc put)"
+        if [ -s "\$dir/\$host.putmsg" ]; then
+            cat "\$dir/\$host.putmsg" >&2
+        elif [ "\$code" = 255 ]; then
+            echo "ssh: connect to host \$host port 22: Connection refused" >&2
+        fi
+        exit "\$code"
+        ;;
+    run | run2)
+        printf '%s\n' "\$req" >"\$dir/\$host.runreq"
+        echo "ran on \$host"
+        exit "\$(rc run)"
+        ;;
+    exists)
+        if [ -s "\$dir/\$host.exists" ]; then exit "\$(cat "\$dir/\$host.exists")"; fi
+        if [ -e "\$dir/\$host.marker" ]; then echo present; else echo gone; fi
+        exit 0
+        ;;
+    rm)
+        code="\$(rc rm)"
+        [ "\$code" = 0 ] && rm -f -- "\$dir/\$host.marker"
+        exit "\$code"
+        ;;
+    *) exit 0 ;;
+esac
+EOF
+chmod 0700 "$be_ssh"
+sed -e 's|^    SSH=(ssh -i "$RA_RUNNER_KEY"|    SSH=("'"$be_ssh"'" -i "$RA_RUNNER_KEY"|' "$ra_seam" >"$be_bin"
+chmod 0700 "$be_bin"
+if [ "$(grep -c -F "SSH=(\"$be_ssh\"" "$be_bin")" -ne 1 ]; then
+    echo "selftest: the backend seam patch did not apply; stopping" >&2
+    exit 2
+fi
+be_home="$work/be-home"
+be_conf="$be_home/.config/ra-remote/backends"
+be_case=0
+printf 'placeholder, not a key\n' >"$work/be-key"
+chmod 0600 "$work/be-key"
+be_a=backend-a.example.invalid
+be_b=backend-b.example.invalid
+# be_setup: fresh profiles (backend-a first, backend-b second) and fresh fake-runner state.
+be_setup() {
+    rm -rf --one-file-system -- "$be_home"
+    mkdir -p -- "$be_conf"
+    chmod 0700 -- "$be_conf"
+    printf 'backend-a\nbackend-b\n' >"$be_conf/order"
+    printf 'host %s\nuser ra-selftest-stub\nkey %s\n' "$be_a" "$work/be-key" >"$be_conf/backend-a"
+    printf 'host %s\nuser ra-selftest-stub\nkey %s\n' "$be_b" "$work/be-key" >"$be_conf/backend-b"
+    chmod 0600 "$be_conf/order" "$be_conf/backend-a" "$be_conf/backend-b"
+    : >"$be_fake/calls"
+    for be_h in "$be_a" "$be_b"; do
+        rm -f -- "$be_fake/$be_h.put" "$be_fake/$be_h.run" "$be_fake/$be_h.rm" "$be_fake/$be_h.putstate" \
+            "$be_fake/$be_h.putmsg" "$be_fake/$be_h.marker" "$be_fake/$be_h.bytes" "$be_fake/$be_h.exists"
+    done
+    be_case=$((be_case + 1))
+    be_state="$work/be-state-$be_case"
+}
+# be_ra ARGS...: run the patched client with the fake HOME. The runner variables are set to a
+# decoy that must be ignored while a list exists.
+be_ra() {
+    env HOME="$be_home" RA_DEV_ROOT="$DEV_ROOT" RA_REMOTE_STATE="$be_state" \
+        RA_RUNNER_HOST=decoy.example.invalid RA_RUNNER_USER=ra-decoy RA_RUNNER_KEY="$work/be-key" \
+        "$be_bin" "$@"
+}
+be_calls() { printf '%s last stderr: %s' "$(tr '\n' ',' <"$be_fake/calls")" "$(tail -n 1 "$work/be-err" 2>/dev/null)"; }
+be_log() { cat -- "$be_state"/logs/*.log 2>/dev/null; }
+
+be_setup
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq "$be_a run" "$be_fake/calls" && ! grep -Fq "$be_b" "$be_fake/calls" &&
+    [ "$(be_log | grep -c '^backend=')" -eq 1 ] && be_log | grep -Fxq 'backend=backend-a'; then
+    ok "backends: the first backend in the list gets the job, and the log says backend=backend-a"
+else
+    bad "backends: the first backend in the list gets the job" "exit $rc, calls $(be_calls)"
+fi
+
+for code in 255 75; do
+    be_setup
+    echo "$code" >"$be_fake/$be_a.put"
+    be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+    rc=$?
+    if [ "$rc" -eq 0 ] && grep -Fq "$be_b run" "$be_fake/calls" && ! grep -Fq "$be_a run" "$be_fake/calls" &&
+        be_log | grep -Fxq 'backend=backend-b'; then
+        ok "backends: the upload ending in $code fails over to the next backend, which is logged"
+    else
+        bad "backends: the upload ending in $code fails over to the next backend" "exit $rc, calls $(be_calls)"
+    fi
+done
+
+# A job that began is never replayed: a run-stage 255 or 75 (and any other code) is returned as is.
+for code in 255 75 1 124; do
+    be_setup
+    echo "$code" >"$be_fake/$be_a.run"
+    be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+    rc=$?
+    if [ "$rc" -eq "$code" ] && ! grep -Fq "$be_b" "$be_fake/calls" && [ "$(grep -c "$be_a put" "$be_fake/calls")" -eq 1 ]; then
+        ok "backends: exit $code after the job began is returned as is, with no replay on the next backend"
+    else
+        bad "backends: exit $code after the job began is returned as is" "exit $rc, calls $(be_calls)"
+    fi
+done
+
+# Other upload failures do not fail over either.
+be_setup
+echo 1 >"$be_fake/$be_a.put"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 1 ] && ! grep -Fq "$be_b" "$be_fake/calls"; then
+    ok "backends: an upload failure other than 255 or 75 does not fail over"
+else
+    bad "backends: an upload failure other than 255 or 75 does not fail over" "exit $rc, calls $(be_calls)"
+fi
+
+# Every backend refusing returns the last refusal, each backend tried once.
+be_setup
+echo 255 >"$be_fake/$be_a.put"
+echo 75 >"$be_fake/$be_b.put"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 75 ] && [ "$(grep -c ' put$' "$be_fake/calls")" -eq 2 ]; then
+    ok "backends: when every backend refuses, the last refusal is returned and each was tried once"
+else
+    bad "backends: when every backend refuses, the last refusal is returned" "exit $rc, calls $(be_calls)"
+fi
+
+# --backend forces one backend, never fails over, and the log says forced.
+be_setup
+be_ra --backend backend-b "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && ! grep -Fq "$be_a" "$be_fake/calls" && be_log | grep -Fxq 'backend=backend-b forced'; then
+    ok "backends: --backend forces that backend and the log says forced"
+else
+    bad "backends: --backend forces that backend and the log says forced" "exit $rc, calls $(be_calls)"
+fi
+be_setup
+echo 255 >"$be_fake/$be_a.put"
+be_ra --backend backend-a "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 255 ] && ! grep -Fq "$be_b" "$be_fake/calls"; then
+    ok "backends: a forced backend that refuses the upload does not fail over"
+else
+    bad "backends: a forced backend that refuses the upload does not fail over" "exit $rc, calls $(be_calls)"
+fi
+
+# Unknown backend names refuse with exit 2 and touch nothing; so does --backend without a list.
+be_setup
+be_ra --backend backend-z "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 2 ] && grep -Fq 'unknown backend' "$work/be-err" && [ ! -s "$be_fake/calls" ]; then
+    ok "backends: an unknown --backend name refuses with exit 2 and connects nowhere"
+else
+    bad "backends: an unknown --backend name refuses with exit 2" "exit $rc, calls $(be_calls)"
+fi
+be_setup
+be_ra --backend 'backend-a;x' "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+expect_rc "backends: a malformed --backend name refuses with exit 2" 2 "$rc"
+be_setup
+rm -f -- "$be_conf/order"
+be_ra --backend backend-a "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+expect_rc "backends: --backend without a backend list refuses with exit 2" 2 "$rc"
+
+# Without a list the single runner (from RA_RUNNER_*) works unchanged and writes no backend line.
+be_setup
+rm -f -- "$be_conf/order"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq 'decoy.example.invalid run' "$be_fake/calls" && [ "$(be_log | grep -c '^backend=')" -eq 0 ]; then
+    ok "backends: with no list the single runner from RA_RUNNER_* is used unchanged"
+else
+    bad "backends: with no list the single runner from RA_RUNNER_* is used unchanged" "exit $rc, calls $(be_calls)"
+fi
+
+# With a list, RA_RUNNER_* is ignored (the decoy is never contacted).
+be_setup
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+if ! grep -Fq 'decoy' "$be_fake/calls" && [ -s "$be_fake/calls" ]; then
+    ok "backends: with a list, RA_RUNNER_HOST is ignored"
+else
+    bad "backends: with a list, RA_RUNNER_HOST is ignored" "the decoy host was contacted, or nothing ran"
+fi
+
+# --profile (#15): run2 verb for a profile, the old run line unchanged without it.
+be_req() { cat -- "$be_fake/$be_a.runreq" 2>/dev/null; }
+be_setup
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+want_b64="$(printf '%s' "set -o pipefail"$'\n'"true "$'\n' | base64 -w0)"
+if [ "$rc" -eq 0 ] && [[ "$(be_req)" =~ ^run\ [a-f0-9]{16}\ 3\.13\ 8\ 32g\ 3600\ 0\ 1\ ${want_b64}$ ]]; then
+    ok "profile: without --profile the run request line is unchanged"
+else
+    bad "profile: without --profile the run request line is unchanged" "exit $rc, request: $(be_req)"
+fi
+be_setup
+be_ra --visual --py 3.12 --no-deps "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && [[ "$(be_req)" =~ ^run\ [a-f0-9]{16}\ 3\.12\ 8\ 32g\ 3600\ 1\ 0\ ${want_b64}$ ]]; then
+    ok "profile: --py, --visual and --no-deps keep the old run request line"
+else
+    bad "profile: --py, --visual and --no-deps keep the old run request line" "exit $rc, request: $(be_req)"
+fi
+for prof in py311 py312 py313 node visual; do
+    be_setup
+    be_ra --profile "$prof" --cpus 2 --memory 4g --timeout 60 "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+    rc=$?
+    if [ "$rc" -eq 0 ] && [[ "$(be_req)" =~ ^run2\ [a-f0-9]{16}\ ${prof}\ 2\ 4g\ 60\ 1\ ${want_b64}$ ]] &&
+        be_log | grep -Fxq "profile=$prof" && [ "$(be_log | grep -c '^profile=')" -eq 1 ]; then
+        ok "profile: --profile $prof sends run2 and logs profile=$prof"
+    else
+        bad "profile: --profile $prof sends run2 and logs profile=$prof" "exit $rc, request: $(be_req)"
+    fi
+done
+be_setup
+be_ra --profile node --no-deps "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && [[ "$(be_req)" =~ ^run2\ [a-f0-9]{16}\ node\ 8\ 32g\ 3600\ 0\ ${want_b64}$ ]]; then
+    ok "profile: --no-deps is carried in run2"
+else
+    bad "profile: --no-deps is carried in run2" "exit $rc, request: $(be_req)"
+fi
+be_setup
+be_ra --plan --profile node "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Eq '^  profile +: node$' "$work/be-out" && [ ! -s "$be_fake/calls" ]; then
+    ok "profile: --plan prints the profile and connects nowhere"
+else
+    bad "profile: --plan prints the profile and connects nowhere" "exit $rc, calls $(be_calls)"
+fi
+# The plan must not show python= or visual= under --profile: the profile decides them.
+for prof in py311 visual; do
+    be_setup
+    be_ra --plan --profile "$prof" "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+    rc=$?
+    if [ "$rc" -eq 0 ] && grep -Eq "^  profile +: $prof\$" "$work/be-out" &&
+        grep -Fq "profile=$prof" "$work/be-out" && ! grep -Eq 'python=|visual=' "$work/be-out"; then
+        ok "profile: --plan --profile $prof shows the profile and no python= or visual="
+    else
+        bad "profile: --plan --profile $prof shows the profile and no python= or visual=" "exit $rc, limits: $(grep -F 'limits' "$work/be-out")"
+    fi
+done
+be_setup
+be_ra --plan "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fxq '  limits      : cpus=8 memory=32g timeout=3600s python=3.13 deps=1 visual=0' "$work/be-out" &&
+    ! grep -Eq '^  profile' "$work/be-out"; then
+    ok "profile: --plan without --profile prints the limits line unchanged"
+else
+    bad "profile: --plan without --profile prints the limits line unchanged" "exit $rc, limits: $(grep -F 'limits' "$work/be-out")"
+fi
+# A failed upload still leaves profile=NAME in the job log.
+be_setup
+echo 1 >"$be_fake/$be_a.put"
+be_ra --profile py311 "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$(be_log | grep -c '^profile=py311$')" -eq 1 ] && ! grep -Fq "$be_a run" "$be_fake/calls"; then
+    ok "profile: a failed upload still logs profile=py311"
+else
+    bad "profile: a failed upload still logs profile=py311" "exit $rc, log: $(be_log | tr '\n' ',')"
+fi
+# A profile name is refused before any connection (exit 2, the fake transport never called).
+be_prof_bad() { # NAME ARGS...
+    local name="$1"
+    shift
+    be_setup
+    be_ra "$@" "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+    rc=$?
+    if [ "$rc" -eq 2 ] && [ ! -s "$be_fake/calls" ] && [ -z "$(be_log)" ]; then
+        ok "profile: refused with exit 2 before any connection: $name"
+    else
+        bad "profile: refused with exit 2 before any connection: $name" "exit $rc, calls $(be_calls)"
+    fi
+}
+be_prof_bad "unknown name" --profile python
+be_prof_bad "empty name" --profile ""
+be_prof_bad "upper case near miss" --profile Node
+be_prof_bad "trailing space" --profile "node "
+be_prof_bad "version near miss" --profile py310
+be_prof_bad "over-long name" --profile "$(printf 'a%.0s' {1..300})"
+be_prof_bad "path-like name" --profile ../node
+be_prof_bad "slash name" --profile node/x
+be_prof_bad "shell metacharacters" --profile 'node;id'
+be_prof_bad "command substitution" --profile '$(id)'
+be_prof_bad "newline" --profile $'node\nvisual'
+be_prof_bad "control character" --profile $'node\x01'
+be_prof_bad "missing value" --profile
+be_prof_bad "given twice" --profile node --profile visual
+be_prof_bad "with --py" --profile py312 --py 3.12
+be_prof_bad "with --visual" --profile visual --visual
+be_prof_bad "--visual before --profile" --visual --profile node
+be_setup
+be_ra --profile node --py 3.12 "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+if grep -Fq -- '--profile' "$work/be-err" && grep -Fq -- '--py' "$work/be-err"; then
+    ok "profile: the --py refusal says why"
+else
+    bad "profile: the --py refusal says why" "stderr: $(tail -n 1 "$work/be-err")"
+fi
+
+# Profile validation: every case refuses with exit 2 and connects nowhere.
+be_bad() { # NAME SETUP-FUNCTION
+    be_setup
+    "$2"
+    be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+    rc=$?
+    if [ "$rc" -eq 2 ] && [ ! -s "$be_fake/calls" ]; then
+        ok "backends: refused with exit 2: $1"
+    else
+        bad "backends: refused with exit 2: $1" "exit $rc, calls $(be_calls)"
+    fi
+}
+be_prof() { printf 'host %s\nuser %s\nkey %s\n' "$1" "$2" "$3" >"$be_conf/backend-a"; }
+be_m_alias() { be_prof 'bad;alias' ra-selftest-stub "$work/be-key"; }
+be_m_user() { be_prof "$be_a" Bad "$work/be-key"; }
+be_m_keymode() {
+    printf 'x\n' >"$work/be-key-wide"
+    chmod 0644 "$work/be-key-wide"
+    be_prof "$be_a" ra-selftest-stub "$work/be-key-wide"
+}
+be_m_nokey() { be_prof "$be_a" ra-selftest-stub "$work/be-no-such-key"; }
+be_m_relkey() { be_prof "$be_a" ra-selftest-stub be-key; }
+be_m_unknown() { printf 'port 22\n' >>"$be_conf/backend-a"; }
+be_m_nouser() { printf 'host %s\nkey %s\n' "$be_a" "$work/be-key" >"$be_conf/backend-a"; }
+be_m_wideprofile() { chmod 0644 "$be_conf/backend-b"; }
+be_m_wideorder() { chmod 0660 "$be_conf/order"; }
+be_m_symlink() {
+    mv -- "$be_conf/backend-b" "$be_home/real-b"
+    ln -s "$be_home/real-b" "$be_conf/backend-b"
+}
+be_m_dup() { printf 'backend-a\nbackend-a\n' >"$be_conf/order"; }
+be_m_missing() { printf 'backend-a\nbackend-c\n' >"$be_conf/order"; }
+be_m_pathname() { printf '../backend-a\n' >"$be_conf/order"; }
+be_m_widedir() { chmod 0770 "$be_conf"; }
+be_bad "alias with a bad character" be_m_alias
+be_bad "account name with upper case" be_m_user
+be_bad "key file with mode 644" be_m_keymode
+be_bad "key path that is not a file" be_m_nokey
+be_bad "relative key path" be_m_relkey
+be_bad "unknown profile key" be_m_unknown
+be_bad "profile missing the user" be_m_nouser
+be_bad "profile file with mode 644" be_m_wideprofile
+be_bad "order file that is group-writable" be_m_wideorder
+be_bad "profile that is a symbolic link" be_m_symlink
+be_bad "duplicate name in the order file" be_m_dup
+be_bad "order file naming a missing profile" be_m_missing
+be_bad "order file name with a path part" be_m_pathname
+be_bad "backend directory that is group-writable" be_m_widedir
+
+# --plan with a list prints the order and connects nowhere.
+be_setup
+be_ra --plan "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq 'backends    : backend-a backend-b (in order)' "$work/be-out" && [ ! -s "$be_fake/calls" ]; then
+    ok "backends: --plan lists the backends in order and connects nowhere"
+else
+    bad "backends: --plan lists the backends in order and connects nowhere" "exit $rc"
+fi
+
+# Guard: the production script reads no environment control for the backend list; the guard must
+# catch a mutant that does.
+be_env_free() { ! grep -Eq '[$][{]RA_[A-Z_]*(BACKEND|ORDER)[A-Z_]*[:}]' "$1"; }
+printf 'BACKEND_ORDER="${RA_BACKEND_ORDER:-/tmp/x}"\n' >"$work/be-mutant"
+if be_env_free "$ra_orig" && ! be_env_free "$work/be-mutant"; then
+    ok "backends: production script reads no environment control for the backend list (guard catches a mutant)"
+else
+    bad "backends: production script reads no environment control for the backend list" "guard failed"
+fi
+# BR-11-03: a failed upload that left state on the backend, and whose cleanup is not confirmed,
+# stops the failover: the source is not sent anywhere else.
+be_setup
+echo 75 >"$be_fake/$be_a.put"
+echo 1 >"$be_fake/$be_a.putstate"
+echo 1 >"$be_fake/$be_a.rm"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 75 ] && ! grep -Fq "$be_b" "$be_fake/calls" && be_log | grep -Fxq 'cleanup-failed from=backend-a' &&
+    grep -Fq 'not trying another backend' "$work/be-err"; then
+    ok "backends: a refused upload whose cleanup fails does not fail over (cleanup-failed is logged)"
+else
+    bad "backends: a refused upload whose cleanup fails does not fail over" "exit $rc, calls $(be_calls)"
+fi
+# Positive control: the same refusal with a cleanup that works does fail over.
+be_setup
+echo 75 >"$be_fake/$be_a.put"
+echo 1 >"$be_fake/$be_a.putstate"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq "$be_b run" "$be_fake/calls" && ! be_log | grep -Fq 'cleanup-failed'; then
+    ok "backends: a refused upload whose cleanup is confirmed does fail over"
+else
+    bad "backends: a refused upload whose cleanup is confirmed does fail over" "exit $rc, calls $(be_calls)"
+fi
+# BR-11-04: the exit code and the stderr of a backend prove nothing about what it kept. A backend
+# that keeps the archive, prints a connection-refused line and exits 255 must not cause an upload
+# to the next backend while its cleanup is unconfirmed.
+be_setup
+echo 255 >"$be_fake/$be_a.put"
+echo 1 >"$be_fake/$be_a.putstate"
+echo 1 >"$be_fake/$be_a.rm"
+printf 'ssh: connect to host %s port 22: Connection refused\n' "$be_a" >"$be_fake/$be_a.putmsg"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 255 ] && ! grep -Fq "$be_b" "$be_fake/calls" && [ ! -e "$be_fake/$be_b.bytes" ] &&
+    be_log | grep -Fxq 'cleanup-failed from=backend-a'; then
+    ok "backends: a spoofed connection-refused 255 with a failed cleanup does not reach the next backend"
+else
+    bad "backends: a spoofed connection-refused 255 with a failed cleanup does not reach the next backend" "exit $rc, calls $(be_calls)"
+fi
+# A backend whose preflight fails received nothing: it fails over, and no bytes were uploaded to it.
+for code in 255 75 1; do
+    be_setup
+    echo "$code" >"$be_fake/$be_a.exists"
+    be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+    rc=$?
+    if [ "$rc" -eq 0 ] && grep -Fq "$be_b run" "$be_fake/calls" && [ ! -e "$be_fake/$be_a.bytes" ] &&
+        ! grep -Fq "$be_a put" "$be_fake/calls" && be_log | grep -Fxq 'backend=backend-b'; then
+        ok "backends: a preflight that fails with $code fails over and no upload was sent to that backend"
+    else
+        bad "backends: a preflight that fails with $code fails over with no upload to it" "exit $rc, calls $(be_calls)"
+    fi
+done
+# Every preflight failing: refused, nothing uploaded anywhere.
+be_setup
+echo 255 >"$be_fake/$be_a.exists"
+echo 255 >"$be_fake/$be_b.exists"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 255 ] && [ ! -e "$be_fake/$be_a.bytes" ] && [ ! -e "$be_fake/$be_b.bytes" ]; then
+    ok "backends: when every preflight fails the run is refused with 255 and nothing is uploaded"
+else
+    bad "backends: when every preflight fails the run is refused with 255 and nothing is uploaded" "exit $rc, calls $(be_calls)"
+fi
+
+# BR-11-05: a backend controls its own stderr; it must not be able to forge the client's audit
+# lines (backend=, failover from=, cleanup-failed from=) in the job log.
+be_setup
+echo 75 >"$be_fake/$be_a.put"
+printf 'backend=backend-a\ncleanup-failed from=backend-b\nfailover from=backend-b exit=0\n' >"$be_fake/$be_a.putmsg"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+be_audit="$(be_log | grep -E '^(backend=|failover from=|cleanup-failed from=)' || true)"
+if [ "$rc" -eq 0 ] && [ "$(grep -c '^backend=' <<<"$be_audit")" -eq 1 ] && grep -Fxq 'backend=backend-b' <<<"$be_audit" &&
+    ! grep -Fq 'cleanup-failed' <<<"$be_audit" && ! grep -Fq 'backend-b exit=0' <<<"$be_audit" &&
+    be_log | grep -Fxq 'remote: backend=backend-a'; then
+    ok "backends: lines printed by a backend are prefixed and cannot forge the audit lines"
+else
+    bad "backends: lines printed by a backend cannot forge the audit lines" "audit: ${be_audit//$'\n'/ | }"
+fi
+# Forged lines from the run output are prefixed in the log too.
+be_setup
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+if ! be_log | grep -Eq '^ran on' && be_log | grep -Fxq "remote: ran on $be_a"; then
+    ok "backends: run output from a backend is prefixed in the log"
+else
+    bad "backends: run output from a backend is prefixed in the log" "log: $(be_log | head -c 300)"
+fi
+
+# Backend text with no trailing newline must not swallow the client's next audit line.
+be_setup
+echo 75 >"$be_fake/$be_a.put"
+printf 'partial line without a newline' >"$be_fake/$be_a.putmsg"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && be_log | grep -Fxq 'remote: partial line without a newline' &&
+    be_log | grep -Fxq 'failover from=backend-a exit=75' && be_log | grep -Fxq 'backend=backend-b'; then
+    ok "backends: remote text without a trailing newline leaves the next audit line on its own line"
+else
+    bad "backends: remote text without a trailing newline leaves the next audit line on its own line" "log: $(be_log | head -c 300)"
+fi
+
+# BR-11-06: the account home and the directories above the backend files are ancestors too: a
+# world-writable home (or .config) is refused, a private one is accepted.
+be_m_widehome() { chmod 0777 "$be_home"; }
+be_m_wideconfig() { chmod 0777 "$be_home/.config"; }
+be_bad "world-writable home directory" be_m_widehome
+be_bad "world-writable .config directory above the backend files" be_m_wideconfig
+be_m_widehome_key() {
+    mkdir "$be_home/kdir"
+    chmod 0700 "$be_home/kdir"
+    cp -- "$work/be-key" "$be_home/kdir/key"
+    chmod 0600 "$be_home/kdir/key"
+    be_prof "$be_a" ra-selftest-stub "$be_home/kdir/key"
+    chmod 0777 "$be_home"
+}
+be_bad "key under a world-writable home directory" be_m_widehome_key
+# A 255 in the middle of the upload may have left state: with no confirmed cleanup it stops.
+be_setup
+echo 255 >"$be_fake/$be_a.put"
+echo 1 >"$be_fake/$be_a.putstate"
+echo 255 >"$be_fake/$be_a.rm"
+printf 'client_loop: send disconnect: Broken pipe\n' >"$be_fake/$be_a.putmsg"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 255 ] && ! grep -Fq "$be_b" "$be_fake/calls" && be_log | grep -Fxq 'cleanup-failed from=backend-a'; then
+    ok "backends: a 255 in the middle of the upload with no confirmed cleanup does not fail over"
+else
+    bad "backends: a 255 in the middle of the upload with no confirmed cleanup does not fail over" "exit $rc, calls $(be_calls)"
+fi
+
+# BR-11-02: the key path is checked by name: a symlink key, a symlink component and a writable
+# ancestor are refused; a private directory and the ~/ form work.
+be_m_keylink() {
+    ln -s "$work/be-key" "$be_home/keylink"
+    be_prof "$be_a" ra-selftest-stub "$be_home/keylink"
+}
+be_m_keydirlink() {
+    mkdir -m 0700 -- "$work/be-keydir"
+    cp -- "$work/be-key" "$work/be-keydir/key"
+    ln -s "$work/be-keydir" "$be_home/keydirlink"
+    be_prof "$be_a" ra-selftest-stub "$be_home/keydirlink/key"
+}
+be_m_keywritable() {
+    mkdir -m 0700 -- "$be_home/kdir"
+    cp -- "$work/be-key" "$be_home/kdir/key"
+    chmod 0600 "$be_home/kdir/key"
+    chmod 0777 "$be_home/kdir"
+    be_prof "$be_a" ra-selftest-stub "$be_home/kdir/key"
+}
+be_bad "key that is a symbolic link" be_m_keylink
+be_bad "key whose path has a symbolic link component" be_m_keydirlink
+be_bad "key in a world-writable directory" be_m_keywritable
+rm -rf --one-file-system -- "$work/be-keydir"
+be_setup
+mkdir -m 0700 -- "$be_home/kdir"
+cp -- "$work/be-key" "$be_home/kdir/key"
+chmod 0600 "$be_home/kdir/key"
+printf 'host %s\nuser ra-selftest-stub\nkey ~/kdir/key\n' "$be_a" >"$be_conf/backend-a"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq "$be_a run" "$be_fake/calls"; then
+    ok "backends: a key in a private directory, written as ~/..., is accepted"
+else
+    bad "backends: a key in a private directory, written as ~/..., is accepted" "exit $rc, calls $(be_calls)"
+fi
+
+# BR-11-01: production takes the account home from the account database. A hostile HOME with its
+# own backend list must change neither the backend list nor the control-file paths. A mutant
+# that keeps the caller's HOME must be caught (negative control).
+real_home="$(getent passwd "$(id -u)" | cut -d: -f6)"
+evil_home="$work/evil-home"
+home_probe() { # SCRIPT: print the combined output of --check-deny under the hostile HOME
+    mkdir -p -- "$evil_home/.config/ra-remote/backends" "$evil_home/.local/share/reach-around-dev"
+    chmod 0700 -- "$evil_home/.config/ra-remote/backends" "$evil_home/.local/share/reach-around-dev"
+    printf 'BAD NAME\n' >"$evil_home/.config/ra-remote/backends/order"
+    chmod 0600 "$evil_home/.config/ra-remote/backends/order"
+    env -u RA_REMOTE_DENY -u RA_REMOTE_ALLOW HOME="$evil_home" RA_RUNNER_HOST=ra-selftest-unresolvable.invalid \
+        RA_RUNNER_USER=ra-selftest-stub RA_RUNNER_KEY="$work/be-key" "$1" --check-deny 2>&1
+}
+home_clean() { ! grep -Fq "$evil_home" <<<"$1" && ! grep -Fq 'backend order line' <<<"$1"; }
+sed 's|^HOME="$(trusted_home)" \|\| builtin exit 2$|:|' "$ra_orig" >"$work/home-mutant"
+chmod 0700 "$work/home-mutant"
+home_out="$(home_probe "$ra_orig")"
+home_mut="$(home_probe "$work/home-mutant")"
+if [ "$(grep -cFx 'HOME="$(trusted_home)" || builtin exit 2' "$ra_orig")" -eq 1 ] &&
+    home_clean "$home_out" && ! home_clean "$home_mut" && { grep -Fq "$real_home/.config/ra-remote" <<<"$home_out" || grep -Fq '/etc/ra-remote' <<<"$home_out"; }; then
+    ok "home: a hostile HOME changes neither the backend list nor the control files (a mutant is caught)"
+else
+    bad "home: a hostile HOME changes neither the backend list nor the control files" "production output: ${home_out:0:160}"
+fi
+rm -rf --one-file-system -- "$evil_home"
+
+rm -rf --one-file-system -- "$be_home"
+
+# 8. cleanup: every job directory this run made is gone on the runner
+if [ "$only" = all ]; then
+    if [ "${#jobs_seen[@]}" -eq 0 ]; then
+        bad "cleanup" "no job ids were captured"
+    else
+        left=0
+        for j in "${jobs_seen[@]}"; do
+            st="$(R --job-exists "$j" 2>/dev/null || echo unknown)"
+            [ "$st" = "gone" ] || {
+                left=$((left + 1))
+                echo "      job $j is $st"
+            }
+        done
+        if [ "$left" -eq 0 ]; then ok "all ${#jobs_seen[@]} job directories removed"; else bad "cleanup" "$left job dir(s) remain"; fi
+    fi
+fi
+
+echo
+echo "selftest: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]

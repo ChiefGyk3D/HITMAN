@@ -1,0 +1,86 @@
+# Small passing fixture. Every rule test mutates one line of this file.
+[box]
+name = "agentbox-example"
+role_set = ["runner", "agent", "diag"]
+placement = "shared_vlan"
+
+[accounts]
+admin = "boxadmin"
+runner = "boxrunner"
+agent = "boxagent"
+diag = "boxdiag"
+mint = "boxmint"
+
+[network]
+connector_addresses = ["192.0.2.10", "192.0.2.0/28"]
+box_address = "198.51.100.20"
+dns_resolver = "198.51.100.1"
+vlan_subnet = "198.51.100.0/24"
+agent_allow_hosts = ["api.example.invalid", "git.example.invalid"]
+
+[[network.named_private_hosts]]
+host = "models.example.invalid"
+port = 11434
+why = "model endpoint for the optional local model"
+
+[ssh]
+admin_pubkey_file = "admin.pub"
+runner_pubkey_file = "runner.pub"
+diag_pubkey_file = "diag.pub"
+agent_pubkey_file = "agent.pub"
+
+[disk]
+encrypted = true
+unlock_method = "manual"
+
+[updates]
+unattended = "security"
+auto_reboot = false
+
+[runner]
+max_jobs = 2
+cpus = 4
+memory = "8G"
+timeout_s = 3600
+net_helper = "net-helper-example"
+
+[image.pins]
+uv_version = "1.2.3"
+base_image_digests = ["sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
+chromium_version = "100.0.0.1-example"
+
+[claude]
+login_mode = "setup_token"
+remote_control = false
+spawn_mode = "worktree"
+max_budget_usd = 5.0
+schedule_mode = "timers"
+
+[github]
+app_id = 123456
+installation_id = 7654321
+repos = ["example-owner/example-repo"]
+permissions = ["contents:write", "pull_requests:write", "issues:write", "metadata:read"]
+token_source = "doppler_mint"
+
+[doppler]
+project = "example-project"
+environment = "dev"
+config = "dev_agentbox"
+token_max_age = "24h"
+
+[safo]
+mode = "bundle"
+bundle_ref = "safo-bundle-example"
+
+[never_on_box]
+patterns = ["example-private-repo", "corpus-example/", "N0CALL-LIVE"]
+
+[box_deny]
+paths = ["private-example/", "secrets-example/"]
+
+[local_model]
+enabled = false
+
+[observability]
+alert_channel = "ops-alerts-example"

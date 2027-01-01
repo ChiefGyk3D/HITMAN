@@ -1,0 +1,18 @@
+name: Dependabot auto-merge
+on: pull_request
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  auto-merge:
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/dependabot-auto-merge.yml@9564b0f9c644483801be38fc774b64358a36245c # v1.46.0
+    permissions:
+      contents: write
+      pull-requests: write
+    with:
+      egress-policy: block
