@@ -4,11 +4,13 @@ Sanitized, profile-driven setup for a remote job runner laptop: an unprivileged 
 locked to one forced command (`ra-runner-entrypoint`) that runs jobs in a rootless podman container.
 Jobs are reusable: each `run` removes its host-only command file when the container finishes, so the
 same uploaded job ID can be run again.
-No site value lives here: addresses, account names, hostnames, key file names and image pins come from a
-profile env file (`docs/runner-profile-keys.md`, example in `examples/runner.env.example`).
+No site value lives here: addresses, account names, hostnames, key file names, and image pins come from a
+profile env file (`docs/deployment/runner-profile-keys.md`, example in `contracts/examples/runner.env.example`).
 
-Status: source only. Nothing in this folder has been run against a machine. Do not run `setup-all.sh --apply`
-until the open items below are decided.
+Status: production-active on a dedicated runner laptop (`laptop/` installers deployed and verified);
+the co-located AI-server apply installer (`server/`) is implemented and tested via sandboxed stubs
+(`tests/runner/server-apply.sh`, `tests/runner/inspect.sh`). Dry-run is the default; review the plan
+before running `setup-all.sh --apply`.
 
 ## Admission settings
 
@@ -96,7 +98,7 @@ installation.
 | `laptop/01-readonly-checks.sh` | read-only survey (no `--apply`) |
 | `laptop/02-user-and-key.sh` | runner account, restricted key, sshd Match block |
 | `laptop/03-packages.sh` | podman, uidmap, network helper |
-| `tools.toml`, `ra-tools` | the one manifest of every tool in the image, and its reader (docs/runner-tools.md) |
+| `tools.toml`, `ra-tools` | the one manifest of every tool in the image, and its reader (`docs/deployment/runner-tools.md`) |
 | `laptop/04-install-runner-tools.sh` | root-owned entrypoint and sweep, config, sweep timer, image pins |
 | `laptop/05-build-image.sh` | rootless build with base images and selected direct packages pinned |
 | `laptop/06-firewall.sh` | ssh from the connector only; stops on a session mismatch |
@@ -109,8 +111,8 @@ installation.
 | `ra-runner-entrypoint`, `ra-runner-sweep`, `Containerfile.runner` | the forced command, the sweeper, the image |
 | `profiles/Containerfile.*`, `laptop/11-install-profiles.sh` | the five `run2` profile images and the script that builds, installs and proves them |
 | `DESIGN.md` | threat model and failure modes |
-| `../docs/runner-install-phase.md` | implemented Option A interim and Option B target for dependency installation |
-| `../tests/runner/run.sh` | tests (plain bash; stubs `sudo`; changes nothing); it also runs `profiles.sh` and `install-profiles.sh` |
+| `../../docs/architecture/runner-install-phase.md` | implemented Option A interim and Option B target for dependency installation |
+| `../../tests/runner/run.sh` | tests (plain bash; stubs `sudo`; changes nothing); it also runs `profiles.sh` and `install-profiles.sh` |
 
 ## Image profiles: the `run2` verb (agent-47#60)
 
@@ -216,7 +218,7 @@ it is `bash -p` (or `--env-checked` says the caller scrubbed), aliases and shell
 `DOCKER*`, `PODMAN*`, `BUILDAH*`, `LD_*`, `XDG_*` and similar variables are unset, and PATH is fixed to
 `/usr/sbin:/usr/bin:/sbin:/bin` after every directory in it passed a root-owned, closed walk to `/`. podman is taken
 from those directories only, resolved, and must itself be a root-owned regular file closed to group and others.
-Invocation: `sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/bash -p runner/laptop/11-install-profiles.sh --user RUNNER --apply`.
+Invocation: `sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/bash -p bladerunner/runner/laptop/11-install-profiles.sh --user RUNNER --apply`.
 
 Why run2 does not give the runner a graph root of its own that cannot resolve the ID: rootless podman needs a
 writable graph root to create containers and layers, so a root-owned empty graph root is not usable for running
@@ -262,17 +264,17 @@ root-owned staging directory, verifies those copies, and installs or stages only
 bash tests/runner/run.sh
 ```
 
-Needs only bash and coreutils. `shellcheck` is not required; run it over `runner/` if you have it.
+Needs only bash and coreutils. `shellcheck` is not required; run it over `bladerunner/runner/` if you have it.
 
-## Fixes from the inspection (ai-hardening#13)
+## Fixes from the security inspection
 
 | Finding | State |
 | --- | --- |
-| 1 Critical: install phase has source and network | fixed interim: source read-only, command absent, npm scripts disabled, wheels only, project install moved to network-off phase; Option B tracked in `docs/runner-install-phase.md` |
+| 1 Critical: install phase has source and network | fixed interim: source read-only, command absent, npm scripts disabled, wheels only, project install moved to network-off phase; Option B tracked in `docs/architecture/runner-install-phase.md` |
 | 2 Critical: unpinned images, Python, Chromium | fixed: digests, uv version, Python patch versions, Chromium, curl and git versions; no defaults; build fails unpinned |
 | 3 High: `--ssh-port` never set sshd Port | fixed by removal (00 and 06): sshd stays on port 22 |
 | 4 High: password ssh open until 06 | fixed: 00 refuses without a verified admin key, writes the key-only drop-in before ssh is installed, enabled or allowed through ufw |
 | 5 High: 06 warned on a source mismatch | fixed: 06 stops (exit 3); broad ssh rules are deleted, other ssh rules refuse |
 | 6 High: resolver and connector all-ports exceptions | fixed: resolver port 53 only; connector only as established replies from tcp source port 22 |
 | minor: 99 deleted `20auto-upgrades` | fixed: never removed |
-| minor: Chromium `--no-sandbox` | decided: kept, constrained to a no-network container, documented in `docs/runner-install-phase.md` |
+| minor: Chromium `--no-sandbox` | decided: kept, constrained to a no-network container, documented in `docs/architecture/runner-install-phase.md` |

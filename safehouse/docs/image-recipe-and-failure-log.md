@@ -9,8 +9,7 @@ Placeholders only: `RUNNER_HOST`, `RUNNER_USER`. Date of the measurements:
 
 ## Corrected recipe (summary)
 
-The image is built from the project's `Containerfile.runner` plus these
-points, which the first build missed:
+The image is built from `bladerunner/runner/Containerfile.runner` (with tool pins in `bladerunner/runner/tools.toml` and `bladerunner/runner/ra-tools`), incorporating all nine points that the first build missed:
 
 - Python 3.11, 3.12 and 3.13 installed with uv at build time, each linked into
   `/usr/local/bin` as `python3.11`, `python3.12`, `python3.13`.
@@ -25,10 +24,7 @@ points, which the first build missed:
 
 ## Observed result on the author's runner
 
-These measurements were observed on the author's runner. They are not
-reproducible from this repository because `Containerfile.runner`, the launcher,
-and their tests are not present here. Those artifacts will land in this
-repository before these results are described as reproducible.
+These measurements were observed on the author's runner during initial bring-up (2026-11-25). The build recipe (`bladerunner/runner/Containerfile.runner`), launcher (`bladerunner/runner/ra-runner-entrypoint`), tool manifest (`bladerunner/runner/tools.toml`), and offline test suite (`tests/runner/run.sh`) are now committed in this repository; run `bladerunner/runner/laptop/05-build-image.sh` (or `11-install-profiles.sh`) and `tests/runner-real-image-smoke.sh` to reproduce and verify the image on your own host.
 
 - The probe passes: phase 1 and phase 2 exit 0 (Python 3.13.18, ruff 0.17.5,
   pytest 9.2.0; mypy passes on the repository).
@@ -93,9 +89,6 @@ repository before these results are described as reproducible.
    clone).
    **Fix:** use a real clone of the public GitHub repository.
 
-## Still to do at the source
+## Build-time verification
 
-These fixes first existed only on one runner. Move them into the build recipe,
-rebuild once through the official script, rerun the probe to prove the recipe
-reproduces the image, and add the probe to the build script so a regression
-fails loudly.
+All nine fixes above are now integrated into `bladerunner/runner/Containerfile.runner`, `bladerunner/runner/ra-runner-entrypoint`, `bladerunner/runner/ra-archive-extract`, and `bladerunner/runner/laptop/05-build-image.sh`. The image build runs `smoke_tools` automatically via `bladerunner/runner/laptop/lib.sh` so a missing binary, broken link, or version drift fails the build before promotion.

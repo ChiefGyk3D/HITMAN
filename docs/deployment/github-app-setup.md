@@ -19,7 +19,9 @@ Choose an App name and a public project URL. The examples below use
 
 Prepare a regular JSON file containing exactly one sink executable and no
 configured arguments. The only accepted path is
-`/usr/local/libexec/chatty-kathy/secret-sink`, with no symlink or alternate path.
+`/usr/local/libexec/hitman/secret-sink` (renamed from the legacy
+`/usr/local/libexec/chatty-kathy/secret-sink` path during HITMAN consolidation),
+with no symlink or alternate path.
 The operator must install that file as a purpose-built, root-owned binary. The
 binary and every directory above it must be root-owned and must not be group- or
 world-writable. The binary must take the secret name as its only argument, read
@@ -29,7 +31,7 @@ CLIs that load user configuration are not suitable.
 For example:
 
 ```json
-["/usr/local/libexec/chatty-kathy/secret-sink"]
+["/usr/local/libexec/hitman/secret-sink"]
 ```
 
 For each returned secret, the helper starts that command with one additional,
@@ -51,7 +53,7 @@ approved operator configuration.
 From the repository root, run:
 
 ```sh
-python -I tools/github_app_manifest.py \
+python3 -I handler/github_app_manifest.py \
   --name example-app \
   --url https://example.invalid/app \
   --sink-cmd /path/to/example-sink-command.json
@@ -81,7 +83,7 @@ pool App has no repository Contents or Pull requests write permission. Its
 installation must use **Only select repositories** and be limited to the
 selected private repositories that the pool serves. The agent box broker never
 uses this App, its credentials, or its installation tokens. The separate agent
-box App remains subject to the lower ceiling in `docs/broker-design.md`, which
+box App remains subject to the lower ceiling in `docs/architecture/broker-design.md`, which
 denies Administration.
 
 The webhook is inactive. **UNVERIFIED as of 2026-11-26:** GitHub may reject an

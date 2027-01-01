@@ -31,7 +31,7 @@ public repositories without trusting the job.
    privileges beyond the forced command.
 3. Install the launcher and archive extractor; set the extractor trailer limit
    to `21 * 512` bytes.
-4. Build the image from the corrected recipe (see the failure log).
+4. Build the image from `bladerunner/runner/Containerfile.runner` (or per-job `bladerunner/runner/profiles/Containerfile.*`) using `bladerunner/runner/laptop/05-build-image.sh` or `11-install-profiles.sh` (see the failure log for background).
 5. Run the image acceptance checklist below.
 6. Add the forced command to the account's `authorized_keys` with
    `restrict`, no pty, no forwarding.
@@ -54,13 +54,10 @@ Every item must pass before the image is used.
 
 ## Probe
 
-An automated `ra-remote` probe command is not yet available in this repository.
-Until it is implemented, use a throwaway checkout of a small public repository,
-complete every item in the image acceptance checklist, then run a real suite end
-to end through the normal sender path. Confirm these results:
+Use `bladerunner/client/ra-remote-selftest` and `bladerunner/client/ra-remote --raw ping` to verify the runner transport and admission checks, then run a real suite end to end through `bladerunner/client/ra-remote` on a throwaway checkout of a small public repository. Confirm these results:
 
-- `python3` reports 3.13.x, `ruff` and `pytest` report their pinned versions
-  (2026-11-25: 3.13.18, 0.17.5, 9.2.0).
+- `python3` reports 3.13.x, `ruff` and `pytest` report their pinned versions from `bladerunner/runner/tools.toml`
+  (2026-11-25 baseline: 3.13.18, 0.17.5, 9.2.0).
 - Phase 1 exit code 0.
 - Phase 2 exit code 0.
 

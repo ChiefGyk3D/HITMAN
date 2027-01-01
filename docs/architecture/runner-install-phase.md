@@ -1,11 +1,11 @@
 # Runner dependency-install phase
 
-Status: Option A is implemented as the interim control. Option B is the target tracked by
-ChiefGyk3D/Reach-Around#851. Source: the private inspection record ai-hardening#13, finding 1 (Critical).
+Status: Option A is implemented as the interim control. Option B is the target tracked on the
+HITMAN roadmap (`docs/roadmap.md`), originating from the initial security inspection (finding 1, Critical).
 
 ## Image pinning boundary
 
-Every tool in the runner image is listed in `runner/tools.toml` and pinned there: the three base images by
+Every tool in the runner image is listed in `bladerunner/runner/tools.toml` and pinned there: the three base images by
 digest, uv by version and image digest, the three Python release numbers, every apt package by exact Debian
 version, every download by sha256, and the Python tools by a hash-locked closure. This is not a fully
 reproducible build. The apt dependencies pulled in beside the pinned packages are transitive apt dependencies
