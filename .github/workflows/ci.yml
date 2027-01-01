@@ -36,6 +36,11 @@ jobs:
             docs/**/*.md
             safehouse/docs/**/*.md
             **/README.md
+          never-skip-patterns: |
+            docs/deployment/runner-tools.md
+            docs/deployment/runner-profile-keys.md
+            docs/architecture/runner-install-phase.md
+            safehouse/docs/ai-server-apply.md
 
   shell:
     needs: classify

@@ -1,12 +1,11 @@
 # Runner profile keys
 
 The runner scripts hold no site value. Every address, account name, file name and pin comes from a
-simple `KEY=VALUE` env file generated from the box profile (see `PROFILE.md` on the
-`phase1-profile-schema` branch). Give it to a script with `--profile FILE` or `RA_PROFILE_ENV=FILE`; a
+simple `KEY=VALUE` env file generated from the box profile (see `docs/deployment/PROFILE.md`). Give it to a script with `--profile FILE` or `RA_PROFILE_ENV=FILE`; a
 flag on the script overrides the file.
 
 This file is a contract, not a linter. The schema linter in the profile branch is the place that
-validates the profile itself; this repository does not import it. `runner/laptop/lib.sh` only reads the
+validates the profile itself; this repository does not import it. `bladerunner/runner/laptop/lib.sh` only reads the
 env file and applies its own strict reader (below). Generate the env file from the already linted profile,
 keep it private, and never commit it.
 
@@ -46,7 +45,7 @@ The right column gives the matching key in the schema branch where one exists. T
 | `RA_IMAGE_TAG` | local tag for the built image | 04 05 setup-all | `image.pins.image_tag` (not in the schema yet) |
 
 Tool pins are not profile keys. The base image digests, uv, the Pythons, Chromium, curl, git and every other
-tool are pinned in `runner/tools.toml` (see `docs/runner-tools.md`); an old profile that still carries the
+tool are pinned in `bladerunner/runner/tools.toml` (see `docs/deployment/runner-tools.md`); an old profile that still carries the
 RA_UV_*, digest, Python, Chromium, curl or git keys is refused as an unknown key.
 
 ## What the runner account sees
@@ -64,4 +63,4 @@ not identify a site.
 
 ## Example
 
-`examples/runner.env.example` is a placeholder file with documentation addresses only.
+`contracts/examples/runner.env.example` is a placeholder file with documentation addresses only.

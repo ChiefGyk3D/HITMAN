@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# Tests for homelab-identity#109: the runner tool manifest (runner/tools.toml), its reader (runner/ra-tools), the
+# Tests for the runner tool manifest (bladerunner/runner/tools.toml), its reader (bladerunner/runner/ra-tools), the
 # image build that installs FROM it (Containerfile.runner, 05-build-image.sh), and the smoke check that runs every
 # listed tool (lib.sh smoke_tools). Plain bash; nothing here builds an image, runs podman for real, installs a
 # package or touches the network (curl is a stub that copies local files).

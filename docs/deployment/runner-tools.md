@@ -1,11 +1,11 @@
 # Runner tools: one manifest
 
-`runner/tools.toml` is the only list of what the runner image contains (homelab-identity#109, epic #91).
+`bladerunner/runner/tools.toml` is the only list of what the runner image contains.
 Nothing else in this repository names a tool, a version or a checksum: not the Containerfile, not
 `05-build-image.sh`, not the profile. The image build installs from it, the smoke check runs every entry, and
 the Proxmox builder reads the same file unchanged.
 
-`runner/ra-tools` is the reader. It is bash and awk only, so it runs in the bare Debian base image, on the
+`bladerunner/runner/ra-tools` is the reader. It is bash and awk only, so it runs in the bare Debian base image, on the
 runner laptop and on a Proxmox build host. It parses a strict TOML subset (below), checks every value against a
 narrow character set, and then acts.
 
@@ -77,8 +77,8 @@ service tag does not move.
 
 ## The Proxmox builder
 
-The Proxmox golden-image builder consumes this same file unchanged: copy `runner/ra-tools` and
-`runner/tools.toml` next to its build, run `ra-tools validate`, then `build-args`, `install-apt`,
+The Proxmox golden-image builder consumes this same file unchanged: copy `bladerunner/runner/ra-tools` and
+`bladerunner/runner/tools.toml` next to its build, run `ra-tools validate`, then `build-args`, `install-apt`,
 `install-downloads` and `install-pip` (the venv interpreter is `/usr/local/bin/python3.13`, so run it after the
 `uv-python` step), and `smoke-list` for the post-build check. The `debian`, `node` and `uv` entries carry image references and digests; how a VM build turns those into a base system stays in the builder. It adds no list of its own. If it
 needs a tool the laptop image does not, that tool goes into `tools.toml`, where the laptop build and its smoke

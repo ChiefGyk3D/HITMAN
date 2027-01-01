@@ -1,7 +1,7 @@
-# Example --args-file for runner/server/apply-server.sh. PLACEHOLDERS ONLY: documentation addresses and
+# Example --args-file for bladerunner/runner/server/apply-server.sh. PLACEHOLDERS ONLY: documentation addresses and
 # made-up values. Copy it, replace every value with your measured ones, never commit the real file.
 # One "--flag value" per line (a # line is a comment). The file is data, never sourced. On the server it must be
-# owned by root and not writable by others (docs/runner/ai-server-apply.md installs it that way).
+# owned by root and not writable by others (safehouse/docs/ai-server-apply.md installs it that way).
 # --apply, --status, --removal, --ack-manual-connector-test, --ack-apt-service-hooks, --allow-global-ipv6 and --ack-package-plan stay on the command line.
 
 --expect-host example-host

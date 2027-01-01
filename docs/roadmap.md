@@ -36,6 +36,10 @@ An empty `agency/` directory is intentionally omitted in `v0.1.0`. The Agency wi
 
 - Dynamically size per-job container CPU and memory requests based on host capacity, active jobs in `admission.conf`, and load guard thresholds so single jobs can burst when the runner is idle and scale down cleanly under contention.
 
+### 7. Expanded CI Shell Lint and Runner Test Coverage
+
+- Expand the GYST `bash-ci` job in `.github/workflows/ci.yml` beyond `bladerunner/client` to cover `bladerunner/runner/` and run `tests/runner/run.sh` in CI once runner-script shellcheck directives and CI fixtures are aligned.
+
 ## v0.3+: Persistent Agent-47 Provisioning and Local Model Trials
 
 - **Persistent Agent-47 Host Provisioning:** Automated, dry-run-by-default host builders driven by validated `agentbox-profile` TOML files (including optional `kvm_host` isolation).

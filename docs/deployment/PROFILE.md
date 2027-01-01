@@ -2,7 +2,7 @@
 
 One TOML file holds every site value for a box. Scripts and images hold none.
 A real profile is private (addresses, names) and is never committed. Only
-`examples/box.profile.example.toml`, which is placeholders, lives in this repo.
+`contracts/examples/box.profile.example.toml`, which is placeholders, lives in this repo.
 
 ## Lint
 

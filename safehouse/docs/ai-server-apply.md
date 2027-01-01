@@ -2,7 +2,7 @@
 
 Installs the remote runner on a host that already serves a model server and must keep serving it.
 Placeholders: `ADMIN` (your admin account on the server) and `SERVER_ALIAS` (the server's ssh name).
-The script is `runner/server/apply-server.sh`. This page is the handoff (what to run, in order) and the
+The script is `bladerunner/runner/server/apply-server.sh`. This page is the handoff (what to run, in order) and the
 removal runbook (how to take every component out again).
 
 ## What it does and what it never does
@@ -84,15 +84,15 @@ the real connector login test, and any model-server change.
 
 ## Handoff: run these in order
 
-1. Read the files you are about to run as root: `runner/server/apply-server.sh`,
-   `runner/server/07-egress-filter-server.sh`, `runner/ra-runner-entrypoint`, `runner/ra-archive-extract`.
+1. Read the files you are about to run as root: `bladerunner/runner/server/apply-server.sh`,
+   `bladerunner/runner/server/07-egress-filter-server.sh`, `bladerunner/runner/ra-runner-entrypoint`, `bladerunner/runner/ra-archive-extract`.
 
 2. On your machine, copy the example parameters and replace every value with your measured ones
    (host name, connector address, resolver, model-server unit, reserves, CI ceilings, admission numbers).
    Put the runner public key next to it as `runner.pub` (one line).
 
 ```bash
-cp examples/server-apply.args.example server-apply.args
+cp contracts/examples/server-apply.args.example server-apply.args
 ```
 
 3. Copy the runner folder, the parameters and the key to your home on the server (a staging copy only, in a fresh
@@ -100,7 +100,7 @@ cp examples/server-apply.args.example server-apply.args
    script refuses a key or parameter file that is not root-owned, so these copies are never used).
 
 ```bash
-STG=$(ssh ADMIN@SERVER_ALIAS 'mktemp -d "$HOME/ra-server.XXXXXX"') && scp -r runner server-apply.args runner.pub "ADMIN@SERVER_ALIAS:$STG/"
+STG=$(ssh ADMIN@SERVER_ALIAS 'mktemp -d "$HOME/ra-server.XXXXXX"') && scp -r bladerunner/runner server-apply.args runner.pub "ADMIN@SERVER_ALIAS:$STG/"
 ```
 
 4. Install everything the script reads under one root-only directory, `/root/ra-server` (root, mode 0700). The
@@ -176,7 +176,7 @@ whenever packages are to be installed.
 Real-host verification before the apply, in this order:
 
 1. Review the planned packages by hand. This is the residual limit above, and no shim replaces it. The shipped script
-   `runner/server/inspect-packages.sh` does the downloading and unpacking and writes ONE report for you to read in full. Run it ON THE SERVER as
+   `bladerunner/runner/server/inspect-packages.sh` does the downloading and unpacking and writes ONE report for you to read in full. Run it ON THE SERVER as
    the unprivileged ADMIN (log in with `ssh -t ADMIN@SERVER_ALIAS`), never as root: the packages are untrusted input, and a hostile package must
    meet only an account with no privilege, a private directory under `~/ra-inspect`, file-size and CPU limits, a timeout, a free-space check and
    size caps that reject (never truncate) an oversized member, a link or a path that climbs out. The copy to run is the one in your
@@ -453,7 +453,7 @@ list="$(sudo comm -12 <(sudo sort /var/lib/ra-runner-setup/installed-packages) <
   && out="$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' -- $list)" && [ -n "$out" ] \
   && awk -v w="$list" 'BEGIN { n = split(w, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 } !($2 in want) || seen[$2]++ || substr($1, 2, 1) == "i" { bad = 1 } { got++ } END { exit (bad || got != n) }' <<<"$out" \
   && sudo rm -f -- /var/lib/ra-runner-setup/installed-packages /var/lib/ra-runner-setup/installed-packages.done && sudo rmdir -- /var/lib/ra-runner-setup \
-  || { echo 'STOPPED: nothing was removed, or a step failed, and the record is kept. Read the check of row R9 in docs/runner/ai-server-apply.md'; false; }
+  || { echo 'STOPPED: nothing was removed, or a step failed, and the record is kept. Read the check of row R9 in safehouse/docs/ai-server-apply.md'; false; }
 ```
 
 Verify:

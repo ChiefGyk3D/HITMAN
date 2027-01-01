@@ -25,7 +25,7 @@ flowchart LR
     SSH --> HOST
     HOST --> P1
     P1 --> P2
-    CTR -. "validates" .-> A47
+    A47 -. "validates" .-> CTR
     CTR -. "configures" .-> HOST
     HND -. "streams App secrets" .-> HOST
 ```
@@ -48,7 +48,7 @@ Every component status below reflects the code currently verified on disk in thi
 
 ### 1. Lint an Agent-47 Profile
 
-`agentbox-profile` uses only the Python standard library (Python 3.11+):
+`agentbox-profile` uses only the Python standard library (Python 3.12+):
 
 ```bash
 PYTHONPATH=agent-47/src python3 -I -m agentbox_profile.cli lint contracts/examples/box.profile.example.toml

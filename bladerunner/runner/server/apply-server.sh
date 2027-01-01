@@ -5,7 +5,7 @@
 # must keep serving it). Apply only, dry run by default. No journal, no undo, no rollback: it never stops, signals,
 # restarts or deletes anything (only its own temp directory). If a step fails it stops and prints which components
 # THIS run created, with the runbook row and exact removal command for each. Removal is a human job
-# (docs/runner/ai-server-apply.md). Components, in order: packages (podman uidmap passt; nftables must already be
+# (safehouse/docs/ai-server-apply.md). Components, in order: packages (podman uidmap passt; nftables must already be
 # there), account (fixed ra-runner), linger, tools (entrypoint, extractor, config), base (/srv/ra-runner), sshd-key,
 # sshd-dropin (Match User, forced command), limits (CI slice ceilings bounded by this host), egress (07 script),
 # then a live end-to-end check of the real path.
@@ -16,7 +16,7 @@
 #        apply-server.sh --removal ID|list                        print the removal commands (never runs them)
 # Run it as root, always in this form (bash -p, a cleared environment):
 #   sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/bash -p /abs/path/apply-server.sh ...
-# Required flags (no defaults for any site value or limit; see examples/server-apply.args.example):
+# Required flags (no defaults for any site value or limit; see contracts/examples/server-apply.args.example):
 #   --expect-host NAME  --key-file FILE  --from ADDR  --resolver ADDR  --image-tag TAG  --ai-unit UNIT (repeat)
 #   --ai-memory-reserve SIZE  --ai-cpu-reserve PCT   (the model server keeps these; each at least 10 percent of the host)
 #   --ci-cpu-weight N  --ci-memory-high X  --ci-memory-max X  --ci-tasks-max N  --ci-cpu-quota PCT
@@ -88,7 +88,7 @@ list="\$(sudo comm -12 <(sudo sort $PKGREC) <(sudo sort $PKGDONE))" && [ -n "\$l
   && out="\$(dpkg-query -W -f='\${db:Status-Abbrev} \${Package}\n' -- \$list)" && [ -n "\$out" ] \\
   && awk -v w="\$list" 'BEGIN { n = split(w, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 } !(\$2 in want) || seen[\$2]++ || substr(\$1, 2, 1) == "i" { bad = 1 } { got++ } END { exit (bad || got != n) }' <<<"\$out" \\
   && sudo rm -f -- $PKGREC $PKGDONE && sudo rmdir -- $PKGDIR \\
-  || { echo 'STOPPED: nothing was removed, or a step failed, and the record is kept. Read the check of row R9 in docs/runner/ai-server-apply.md'; false; }
+  || { echo 'STOPPED: nothing was removed, or a step failed, and the record is kept. Read the check of row R9 in safehouse/docs/ai-server-apply.md'; false; }
 EOF
         ;;
     *) return 1 ;;
@@ -645,13 +645,13 @@ report() { # what exists NOW, read from the host; this script rolls back and rem
             n=$((n + 1))
             state_of "$id" || COMP=unreadable
             if [ "$COMP" = absent ]; then say "  $id: nothing of it exists now (the attempt left nothing behind); nothing to remove"; continue; fi
-            say "  $id: exists now (state: $COMP$WHY), runbook row $(row "$id") in docs/runner/ai-server-apply.md. Remove it with:"
+            say "  $id: exists now (state: $COMP$WHY), runbook row $(row "$id") in safehouse/docs/ai-server-apply.md. Remove it with:"
             removal_cmds "$id" | sed 's/^/      /'
             [ "$id" != packages ] || [ -e "$(R "$PKGDONE")" ] || [ ! -e "$(R "$PKGREC")" ] || say "      (the record has no .done marker: it is a candidate list, not proof; the command above removes nothing until the runbook check R9 is done)"
         done
     done
     if [ "$BLOCKER_TOUCHED" -eq 1 ] && { [ -e "$(R "$PRC")" ] || [ -L "$(R "$PRC")" ]; }; then
-        n=$((n + 1)); say "  service-start blocker: $PRC exists now (made by this run; read it, then remove it: sudo rm -f -- $PRC; the check and the removal belong to the packages row R9 in docs/runner/ai-server-apply.md)"
+        n=$((n + 1)); say "  service-start blocker: $PRC exists now (made by this run; read it, then remove it: sudo rm -f -- $PRC; the check and the removal belong to the packages row R9 in safehouse/docs/ai-server-apply.md)"
     fi
     [ "$n" -gt 0 ] || say "  (nothing: the failure came before the first change)"
     [ ! -s "$WORK/shim.log" ] || say "Service actions the install shims refused: $(tr '\n' ';' <"$WORK/shim.log")"
@@ -943,4 +943,4 @@ APPLY_STARTED=0
 say ""
 say "Installed and verified on the host. STILL OPEN: the image build and the real connector login. From the connector machine, with the runner key:"
 say "  ssh -i /path/to/runner_key -o IdentitiesOnly=yes $NAME@SERVER_ALIAS ping     (expect: ra-runner ok)"
-say "To remove everything: docs/runner/ai-server-apply.md (removal runbook). Check the state any time with --status."
+say "To remove everything: safehouse/docs/ai-server-apply.md (removal runbook). Check the state any time with --status."

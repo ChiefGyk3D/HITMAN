@@ -2,15 +2,15 @@
 #
 # Runner tool manifest (chatty-kathy / Bladerunner). The ONE list of what the runner image contains.
 # The image build installs from this file, the smoke check runs every `check` below, and the Proxmox
-# builder reads the same file unchanged. See docs/runner-tools.md for the format and how to bump a pin.
+# builder reads the same file unchanged. See docs/deployment/runner-tools.md for the format and how to bump a pin.
 #
-# Strict TOML subset (runner/ra-tools refuses anything else): comments, `schema_version`, `[[tool]]` and
+# Strict TOML subset (bladerunner/runner/ra-tools refuses anything else): comments, `schema_version`, `[[tool]]` and
 # `[[pip_dep]]` tables, `key = "string"` and one-line `key = ["a", "b"]`. No other keys, no escapes.
 #
 # Pinned on 2026-11-25 with the 7-day hold (no release newer than 2026-11-18): uv 0.13.8 (0.13.10 is one
 # day old), gh 2.104.0 (2.105.0 is exactly seven days old). Debian package versions are the trixie and
 # trixie-security archive state on that date; the archive offers no release date, so the hold is not
-# provable for them (stated in docs/runner-tools.md).
+# provable for them (stated in docs/deployment/runner-tools.md).
 # openssh-client was added on 2026-11-29 (chatty-kathy#35), read from the Debian trixie archive state that day.
 # GYST CI parity additions on 2026-12-23 (agent-47#76): rsync (Debian trixie archive state 3.5.0+ds1-0+deb13u2),
 # gitleaks 8.30.1 (released 2026-03-21, matching GYST security.yml) and opa 1.22.0 (released 2026-10-29,

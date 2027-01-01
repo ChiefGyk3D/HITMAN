@@ -21,7 +21,7 @@ See [docs/deployment/PROFILE.md](../docs/deployment/PROFILE.md) for the complete
 
 ## Usage
 
-Run directly from a checkout using Python 3.11+ in isolated mode (`-I`):
+Run directly from a checkout using Python 3.12+ in isolated mode (`-I`):
 
 ```bash
 PYTHONPATH=agent-47/src python3 -I -m agentbox_profile.cli lint contracts/examples/box.profile.example.toml

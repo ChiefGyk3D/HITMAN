@@ -14,7 +14,7 @@ This document records the consolidation of `ChiefGyk3D/bladerunner` and `ChiefGy
 
 ## 2. Offline Backup Bundles
 
-Before any history operation began, complete untouched `.bundle` backups of all refs were created and verified with `git bundle verify` under `~/.local/share/hitman-dev/migration-backups/` (stored outside the tracked repository):
+Before any history operation began, complete untouched `.bundle` backups of all refs were created and verified with `git bundle verify` under `<backup-dir>/` (stored outside the tracked repository):
 
 | Bundle Filename | SHA-256 Checksum | Verification |
 | --- | --- | --- |
@@ -41,7 +41,7 @@ On an isolated migration clone of `agent-47` `main`, all six categories were rep
 Zero non-`main` branches from `agent-47` were imported into `HITMAN`:
 
 - Older working branches (such as `runner-sanitized`) contained deleted temporary test directories, stub `authorized_keys` fixtures, and deleted internal security-findings planning notes.
-- Host-specific draft branches (such as `feat/43-llm1-prep`) were explicitly excluded from public release.
+- Host-specific draft branches (host-specific AI-server preparation branches) were explicitly excluded from public release.
 - Unmerged pool orchestration drafts belong to the planned `v0.2` Agency milestone ([roadmap.md](roadmap.md)).
 - All untouched refs from both source repositories remain archived in the offline `.bundle` backups above.
 
@@ -133,13 +133,13 @@ Because both source repositories remain untouched and complete offline `.bundle`
 
 1. Verify bundle integrity:
    ```bash
-   sha256sum ~/.local/share/hitman-dev/migration-backups/*.bundle
-   git bundle verify ~/.local/share/hitman-dev/migration-backups/bladerunner-live-main.bundle
-   git bundle verify ~/.local/share/hitman-dev/migration-backups/agent-47-untouched.bundle
+   sha256sum <backup-dir>/*.bundle
+   git bundle verify <backup-dir>/bladerunner-live-main.bundle
+   git bundle verify <backup-dir>/agent-47-untouched.bundle
    ```
 2. Restore either source repository into a fresh directory from its bundle:
    ```bash
-   git clone ~/.local/share/hitman-dev/migration-backups/bladerunner-live-main.bundle /path/to/restore-bladerunner
-   git clone ~/.local/share/hitman-dev/migration-backups/agent-47-untouched.bundle /path/to/restore-agent-47
+   git clone <backup-dir>/bladerunner-live-main.bundle /path/to/restore-bladerunner
+   git clone <backup-dir>/agent-47-untouched.bundle /path/to/restore-agent-47
    ```
 3. If `feat/1-monorepo-consolidation` has not been merged into `HITMAN` `main`, simply close the PR and delete the branch. If already merged, revert the consolidation PR or reset `HITMAN` to its pre-release state and continue operating from the untouched source repositories.

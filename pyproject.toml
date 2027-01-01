@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Schema and linter for the agent box profile (standard library only)"
 license = {text = "Apache-2.0"}
 authors = [{name = "ChiefGyk3D"}]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = []
 
 [project.scripts]

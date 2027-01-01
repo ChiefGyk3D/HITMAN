@@ -1741,13 +1741,15 @@ check "docs: install-phase options document exists with three options and a reco
 # ======================= privacy scan of everything this task added ==========================================
 # Patterns are built from pieces so this file does not contain the strings it hunts for.
 P1="203.0.113"".250"; P2="203.0.113"".25"; P3="runner.example"".invalid"; P4="id_ed25519_runner_""example"; P5="id_ed25519_admin_""example"; P6="example-pin-""placeholder"
-scan_dirs=("$REPO/bladerunner" "$REPO/agent-47" "$REPO/contracts" "$REPO/handler" "$REPO/safehouse" "$REPO/docs" "$REPO/tests/runner")
+scan_dirs=("$REPO/bladerunner" "$REPO/agent-47" "$REPO/contracts" "$REPO/handler" "$REPO/safehouse" "$REPO/docs" "$REPO/tests/runner" "$REPO/.github")
+scan_root_files=("$REPO/README.md" "$REPO/CONTRIBUTING.md" "$REPO/SECURITY.md" "$REPO/CHANGELOG.md" "$REPO/NOTICE" "$REPO/pyproject.toml")
+scan_targets=("${scan_dirs[@]}" "${scan_root_files[@]}")
 hits=0
 for pat in "$P1" "$P2" "$P3" "$P4" "$P5" "$P6"; do
-    n="$(grep -rIF -- "$pat" "${scan_dirs[@]}" 2>/dev/null | wc -l)"
+    n="$(grep -rIF -- "$pat" "${scan_targets[@]}" 2>/dev/null | wc -l)"
     [ "$n" -eq 0 ] || { hits=$((hits + n)); printf '  forbidden string hit (%s matches)\n' "$n"; }
 done
-if [ "$hits" -eq 0 ]; then ok "privacy: no original default or site string in runner/, docs/, examples/, tests/"; else bad "privacy: forbidden strings found"; fi
+if [ "$hits" -eq 0 ]; then ok "privacy: no original default or site string in source dirs, docs, root files, .github/, or tests/"; else bad "privacy: forbidden strings found"; fi
 # IPv4 literals: allow only the three documentation ranges, the fixed range constants the egress filter
 # needs, and loopback (127.0.0.0/8: a local callback page or a loopback listener is not a site address).
 # The chromium_version "NNN.N.N.N-example" strings in the example profiles are version numbers, not
@@ -1759,7 +1761,7 @@ ipv4_unexpected() { # stdin: text; prints each IPv4 literal that is not allowed
         grep -vE '^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(/(8|32))?$' |
         grep -vxE '0\.0\.0\.0/(0|1|8|32)|10\.0\.0\.0/8|100\.64\.0\.0/10|128\.0\.0\.0/1|169\.254\.0\.0/16|172\.16\.0\.0/12|192\.0\.0\.0/24|192\.168\.0\.0/16|198\.18\.0\.0/15|224\.0\.0\.0/(3|4)|240\.0\.0\.0/4|255\.255\.255\.255/32|999\.1\.1\.1' || true
 }
-ipv4_hits="$(grep -rIh '' "${scan_dirs[@]}" 2>/dev/null | ipv4_unexpected)"
+ipv4_hits="$(grep -rIh '' "${scan_targets[@]}" 2>/dev/null | ipv4_unexpected)"
 # Negative case: the filter still catches a public address, a near-loopback one and a non-loopback /8.
 ng_a=8.8; ng_b=128.0; ng_c=12.0; ng_d=100.0 # built from halves so this file holds no literal address of its own
 NEG_HITS="$(printf '%s\n' 'ok 203.0.113.5 127.0.0.1 127.255.0.2/32' "bad $ng_a.8.8 $ng_b.0.1 $ng_c.0.1 $ng_d.0.1" "chromium_version = \"$ng_d.0.1-example\"" | ipv4_unexpected | tr '\n' ' ')"

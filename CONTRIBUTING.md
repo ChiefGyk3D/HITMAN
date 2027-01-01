@@ -13,7 +13,7 @@ Thank you for contributing to Project HITMAN. Every change must preserve the rep
 
 ### Python Unit Tests
 
-All Python components (`agent-47/`, `handler/`, and `bladerunner/runner/ra-build-requires`) use the Python standard library only (Python 3.11+) and must pass under isolated mode (`-I`):
+All Python components (`agent-47/`, `handler/`, and `bladerunner/runner/ra-build-requires`) use the Python standard library only (Python 3.12+) and must pass under isolated mode (`-I`):
 
 ```bash
 python3 -I -m unittest discover -s tests
