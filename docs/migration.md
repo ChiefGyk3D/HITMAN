@@ -133,13 +133,15 @@ Because both source repositories remain untouched and complete offline `.bundle`
 
 1. Verify bundle integrity:
    ```bash
-   sha256sum <backup-dir>/*.bundle
-   git bundle verify <backup-dir>/bladerunner-live-main.bundle
-   git bundle verify <backup-dir>/agent-47-untouched.bundle
+   BACKUP_DIR=/path/to/migration-backups
+   sha256sum "$BACKUP_DIR"/*.bundle
+   git bundle verify "$BACKUP_DIR/bladerunner-live-main.bundle"
+   git bundle verify "$BACKUP_DIR/agent-47-untouched.bundle"
    ```
 2. Restore either source repository into a fresh directory from its bundle:
    ```bash
-   git clone <backup-dir>/bladerunner-live-main.bundle /path/to/restore-bladerunner
-   git clone <backup-dir>/agent-47-untouched.bundle /path/to/restore-agent-47
+   BACKUP_DIR=/path/to/migration-backups
+   git clone "$BACKUP_DIR/bladerunner-live-main.bundle" /path/to/restore-bladerunner
+   git clone "$BACKUP_DIR/agent-47-untouched.bundle" /path/to/restore-agent-47
    ```
 3. If `feat/1-monorepo-consolidation` has not been merged into `HITMAN` `main`, simply close the PR and delete the branch. If already merged, revert the consolidation PR or reset `HITMAN` to its pre-release state and continue operating from the untouched source repositories.

@@ -1742,7 +1742,10 @@ check "docs: install-phase options document exists with three options and a reco
 # Patterns are built from pieces so this file does not contain the strings it hunts for.
 P1="203.0.113"".250"; P2="203.0.113"".25"; P3="runner.example"".invalid"; P4="id_ed25519_runner_""example"; P5="id_ed25519_admin_""example"; P6="example-pin-""placeholder"
 scan_dirs=("$REPO/bladerunner" "$REPO/agent-47" "$REPO/contracts" "$REPO/handler" "$REPO/safehouse" "$REPO/docs" "$REPO/tests/runner" "$REPO/.github")
-scan_root_files=("$REPO/README.md" "$REPO/CONTRIBUTING.md" "$REPO/SECURITY.md" "$REPO/CHANGELOG.md" "$REPO/NOTICE" "$REPO/pyproject.toml")
+scan_root_files=()
+while IFS= read -r -d '' f; do
+    scan_root_files+=("$f")
+done < <(find "$REPO" -maxdepth 1 -type f ! -name '.git' -print0)
 scan_targets=("${scan_dirs[@]}" "${scan_root_files[@]}")
 hits=0
 for pat in "$P1" "$P2" "$P3" "$P4" "$P5" "$P6"; do
