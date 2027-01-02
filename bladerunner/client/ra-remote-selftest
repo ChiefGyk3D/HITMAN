@@ -3893,7 +3893,7 @@ fi
 be_setup
 be_ra --no-editable --no-editable "$repo" -- true >"$work/be-out" 2>"$work/be-err"
 rc=$?
-if [ "$rc" -eq 2 ] && [ ! -s "$be_fake/calls" ] && grep -Fq '--no-editable given twice' "$work/be-err"; then
+if [ "$rc" -eq 2 ] && [ ! -s "$be_fake/calls" ] && grep -Fq -- '--no-editable given twice' "$work/be-err"; then
     ok "no-editable: duplicate --no-editable refuses with exit 2 before any connection"
 else
     bad "no-editable: duplicate --no-editable refuses with exit 2 before any connection" "exit $rc, calls $(be_calls), err: $(cat "$work/be-err")"
