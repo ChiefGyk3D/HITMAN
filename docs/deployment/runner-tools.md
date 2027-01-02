@@ -138,45 +138,67 @@ Added on 2026-12-23 to close the offline GYST parity gap:
   Chromium out of the Node image) so `ssh-keygen`, `jq`, and `rsync` are present during `safo-suite --check`
   and Node test helper steps.
 
-### Version alignment plan (`zizmor` and `ruff`)
+### GYST v1.47.0 reconciliation and `gyst-sec` profile (`HITMAN#2`)
 
-Two Python-installed (`kind = "pip"`) tools in `tools.toml` currently sit slightly ahead of or between GYST pins:
+Added on 2027-01-02 against GYST `v1.47.0` (`@e85dfdb8`, enforcing the 7-day release hold):
 
-- `zizmor`: `tools.toml` pins `1.32.0` (`2026-11-02`), while GYST workflows currently pin `1.30.1` via
-  `zizmor-action`. `tools.toml` intentionally keeps `1.32.0` rather than downgrading a security linter or
-  editing the `[[pip_dep]]` closure out of sync with the Python 3.11-3.13 wheel lock update (`agent-47#75`).
-  Reconcile by bumping GYST workflows to `1.32.0` (after verifying zero regressions) or regenerating the
-  hash-locked `[[pip_dep]]` closure with `uv pip compile --generate-hashes --exclude-newer <7-days-ago>`.
-- `ruff`: `tools.toml` pins `0.17.5` (`2026-11-12`), while GYST `python-ci.yml` defaults to `0.17.3` and
-  GYST's own `requirements-dev.txt` pins `0.17.6`. Reconcile in the next scheduled `uv pip compile` lock bump
-  once `python-ci.yml` and `tools.toml` target the same 7-day-held release.
+- `hadolint` (`kind = "download"`, `2.15.1`, released `2026-07-31`, raw static binary, sha256 matching GYST
+  `container-release.yml`): installed into `/usr/local/bin/hadolint` for offline Dockerfile linting under
+  `--network none`.
+- `gyst-sec` profile (`bladerunner/runner/profiles/Containerfile.gyst-sec`): dedicated offline security and lint
+  `run2` profile carrying Python 3.13, `ZIZMOR_OFFLINE=true`, and the full Tier 1 offline toolset (`gitleaks`,
+  `zizmor`, `actionlint`, `shellcheck`, `shfmt`, `hadolint`, `yamllint`, `ruff`, `mypy`, `opa`, `tofu`, `tflint`,
+  `jq`, `yq`, `openssh-client`, `rsync`, `uv`), without Node or Chromium. Consumed by `ra-remote --profile gyst-sec`
+  and SAFO `--preset sec-sweep`.
+
+### Version alignment plan (`zizmor`, `ruff`, and `pytest-xdist`)
+
+Three Python-installed (`kind = "pip"`) tools in `tools.toml` currently sit slightly ahead of or behind GYST v1.47.0 pins:
+
+- `zizmor`: `tools.toml` pins `1.32.0` (`2026-11-02`), while GYST v1.47.0 workflows pin `1.30.1` via
+  `zizmor-action`. `tools.toml` intentionally keeps `1.32.0` rather than downgrading a security linter.
+- `ruff`: `tools.toml` pins `0.17.5` (`2026-11-12`), while GYST v1.47.0 `python-ci.yml` still defaults to `0.17.3`
+  and GYST's `requirements-dev.txt` bumped to `0.17.8` on `2026-12-28` (inside the 7-day release hold relative to
+  `2027-01-02`; eligible on or after `2027-01-04`). Reconcile in a scheduled `uv pip compile` lock bump once
+  `python-ci.yml` and `tools.toml` target the same 7-day-held release.
+- `pytest-xdist`: `tools.toml` pins `3.8.0` (`2025-07-01`), while GYST v1.47.0 `.github/requirements/pytest-xdist.txt`
+  pins `3.9.0`. Reconcile in the same scheduled `uv pip compile` lock bump once its upstream PyPI release date is
+  verified against the 7-day hold.
 
 `tests/runner/gyst-parity.sh` checks that `tools.toml` carries every required offline GYST parity tool, verifies
-the exact GYST-matched download pins (`gitleaks`, `opa`, `shellcheck`, `shfmt`, `actionlint`, `tofu`, `tflint`),
-checks profile Containerfile coverage, and supports optional live comparison against a GYST checkout (`GYST_DIR`).
+the exact GYST-matched download pins (`gitleaks`, `opa`, `hadolint`, `shellcheck`, `shfmt`, `actionlint`, `tofu`,
+`tflint`), checks profile Containerfile coverage (including `Containerfile.gyst-sec`), and supports optional live
+comparison against a GYST checkout (`GYST_DIR`).
 
 ### Two-tier offline vs networked scanner boundary
 
 Phase 2 of every BladeRunner job runs strictly with `--network none`, `--read-only`, and `--cap-drop ALL`.
 To preserve that zero-egress guarantee, CI scanners are split into two tiers:
 
-- **Tier 1 (Offline Phase 2, baked into `tools.toml` and `py311`/`py312`/`py313`/`visual` profiles)**:
+- **Tier 1 (Offline Phase 2, baked into `tools.toml` and `gyst-sec`/`py311`/`py312`/`py313`/`visual` profiles)**:
   - **Offline local tools** that operate purely on the checked-out tree with no network access: `ruff`, `mypy`,
-    `pytest`, `pytest-xdist`, `shellcheck`, `shfmt`, `bats`, `yamllint`, `actionlint`, `zizmor --offline`,
-    `gitleaks`, `opa`, `tofu fmt`/`validate`, `tflint` offline rules, `jq`, `yq`, `openssh-client`, `rsync`,
-    and `uv` (operating on pre-installed or cached environments only).
+    `pytest`, `pytest-xdist`, `shellcheck`, `shfmt`, `hadolint`, `bats`, `yamllint`, `actionlint`,
+    `zizmor --offline` (`ZIZMOR_OFFLINE=true` in `gyst-sec`), `gitleaks`, `opa`, `tofu fmt`/`validate`, `tflint`
+    offline rules, `jq`, `yq`, `openssh-client`, `rsync`, and `uv` (operating on pre-installed or cached
+    environments only).
   - **Local CLI-only presence (`gh`)**: `gh` is installed solely for local CLI flag verification, `--help`
     checks, and stub/mock tests. It cannot perform live GitHub API calls in Phase 2: `--network none` refuses
     all network egress and zero GitHub credentials exist in the container.
-- **Tier 2 (Networked / DB-backed scanners, kept OUT of Phase 2 `--network none`)**:
-  - `trivy 0.76.1`: requires vulnerability databases and IaC check bundles fetched from `ghcr.io` / `check.trivy.dev`.
-  - `semgrep 1.183.0`: fetches rule packs from `semgrep.dev` and pulls a large transitive Python wheel closure.
-  - `pip-audit 2.10.1`: queries live advisory databases (`api.osv.dev`, `pypi.org`) for vulnerability resolution.
+- **Tier 2 (Networked / DB-backed scanners, kept OUT of Phase 2 `--network none` and `gyst-sec`)**:
+  - `trivy 0.76.1`: requires OCI vulnerability databases (`ghcr.io/aquasecurity/trivy-db:2`) and IaC check
+    bundles (`check.trivy.dev`). Image-baked DBs go stale within hours and have no reproducible upstream SHA-256
+    manifest pin without an out-of-band read-only DB refresh mount.
+  - `semgrep 1.190.0`: GYST `security.yml` fetches remote registry packs (`p/github-actions`, `p/secrets`,
+    `p/python`, `p/dockerfile`, `p/terraform`) live from `semgrep.dev:443` and pulls a 50+ package Python closure
+    with no hash-pinned offline community ruleset artifact in GYST v1.47.0.
+  - `pip-audit 2.10.1`: queries live advisory APIs (`api.osv.dev`, `pypi.org`) at scan time with no official
+    hash-pinnable standalone offline database bundle; fails immediately under `--network none`.
 
 GitHub Actions-only steps (`actions/checkout`, `actions/cache`, `step-security/harden-runner`) and Doppler secret
-fetches also stay out of the runner images because jobs never receive secrets here. Any future `gyst-sec`
-profile for Tier 2 scanners must refresh databases or rule bundles only at image build time or in a separate
-read-only mount outside Phase 2, never by enabling networking during Phase 2 job execution.
+fetches also stay out of the runner images because jobs never receive secrets here. Tier 2 scanners continue to
+run in GYST `security.yml`, `tofu-ci.yml`, `container-release.yml`, and `verify-published.yml` under
+`harden-runner` block mode; adding any Tier 2 scanner to `gyst-sec` later requires a hash-pinned offline bundle
+or a separate read-only refresh mount outside Phase 2, never enabling networking during Phase 2.
 
 ## The OpenSSH client (`openssh-client`, chatty-kathy#35)
 

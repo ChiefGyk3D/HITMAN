@@ -128,11 +128,11 @@ chmod +x "$EP"
 export XDG_RUNTIME_DIR="$T/runtime"
 NOCONFIG="$T/no-such-admission.conf"
 
-H311=0123456789abcdef H312=1123456789abcdef H313=2123456789abcdef HNODE=3123456789abcdef HVIS=4123456789abcdef
+H311=0123456789abcdef H312=1123456789abcdef H313=2123456789abcdef HNODE=3123456789abcdef HVIS=4123456789abcdef HSEC=5123456789abcdef
 # the image ID (64 hex) recorded by the installer beside each tag; run2 runs the image BY THIS ID
 id64() { printf '%s' "$1" | sha256sum | cut -c1-64; }
-I311="$(id64 a311)" I312="$(id64 a312)" I313="$(id64 a313)" INODE="$(id64 anode)" IVIS="$(id64 avis)"
-printf '%s\n' "$I311" "$I312" "$I313" "$INODE" "$IVIS" >"$T/ids.list"
+I311="$(id64 a311)" I312="$(id64 a312)" I313="$(id64 a313)" INODE="$(id64 anode)" IVIS="$(id64 avis)" ISEC="$(id64 agystsec)"
+printf '%s\n' "$I311" "$I312" "$I313" "$INODE" "$IVIS" "$ISEC" >"$T/ids.list"
 write_map() {
     cat >"$MAP" <<EOF
 py311=localhost/ra-runner-py311:$H311 $I311
@@ -140,6 +140,7 @@ py312=localhost/ra-runner-py312:$H312 $I312
 py313=localhost/ra-runner-py313:$H313 $I313
 node=localhost/ra-runner-node:$HNODE $INODE
 visual=localhost/ra-runner-visual:$HVIS $IVIS
+gyst-sec=localhost/ra-runner-gyst-sec:$HSEC $ISEC
 EOF
     chmod 0644 "$MAP"
 }
@@ -227,6 +228,28 @@ check "run2 node: npm lifecycle scripts stay off (npm_config_ignore_scripts=true
 profile_case visual "$IVIS"
 check "run2 visual: the Chromium wrapper variable is set, as the old visual flag did" log_has "RA_CHROMIUM=/usr/local/bin/ra-chromium"
 check "run2 visual: python 3.13 interpreter" log_has "RA_PY=/usr/local/bin/python3.13"
+profile_case gyst-sec "$ISEC"
+check "run2 gyst-sec: python 3.13 interpreter" log_has "RA_PY=/usr/local/bin/python3.13"
+check "run2 gyst-sec: no chromium variable" bash -c '! grep -q RA_CHROMIUM "$1"' _ "$T/podman.log"
+check "run2 gyst-sec: the phase 1 script installs Python dependencies with hashes" log_has "--require-hashes --only-binary :all:"
+check "run2 gyst-sec: the phase 1 script has no npm step" bash -c '! grep -q "npm ci" "$1"' _ "$T/podman.log"
+# deps=0 on gyst-sec: offline Phase 2 only (--network none)
+new_job
+: >"$T/podman.log"
+rc_is "run2 gyst-sec deps=0: exits 0" 0 ep "run2 $JOB_ID gyst-sec 1 1g 5 0 $B64"
+check "run2 gyst-sec deps=0: only the no-network phase ran with gyst-sec image ID" bash -c \
+    '[ "$(grep -c "^run " "$1")" -eq 1 ] && grep -q -- "--network none" "$1" && grep -q -- "$2 bash -c" "$1"' _ "$T/podman.log" "$ISEC"
+# deps=2 on gyst-sec: phase 1 installs requirements-dev.txt with hashes without ra-build-requires; phase 2 skips editable install
+new_job
+: >"$T/podman.log"
+rc_is "run2 gyst-sec deps=2: exits 0" 0 ep "run2 $JOB_ID gyst-sec 2 4g 60 2 $B64"
+check "run2 gyst-sec deps=2: both phases ran with the recorded gyst-sec image ID" bash -c \
+    '[ "$(grep -c -- "$1 /bin/bash -c\|$1 bash -c" "$2")" -eq 2 ]' _ "$ISEC" "$T/podman.log"
+check "run2 gyst-sec deps=2: phase 1 creates venv and installs requirements-dev.txt with hashes" bash -c \
+    'grep -Fq -- "uv venv --no-config" "$1" && grep -Fq -- "--require-hashes --only-binary :all:" "$1"' _ "$T/podman.log"
+check "run2 gyst-sec deps=2: no ra-build-requires, no build-requirements.txt, no editable install" bash -c \
+    '! grep -Eq "ra-build-requires|build-requirements\.txt| -e \." "$1"' _ "$T/podman.log"
+check "run2 gyst-sec deps=2: no npm step" bash -c '! grep -q "npm ci" "$1"' _ "$T/podman.log"
 # deps=0: no phase 1 at all
 new_job
 : >"$T/podman.log"
@@ -543,6 +566,10 @@ hostile "NODE" NODE
 hostile "node20" node20
 hostile "Visual" Visual
 hostile "visual2" visual2
+hostile "GYST-SEC upper case" GYST-SEC
+hostile "gyst_sec underscore" gyst_sec
+hostile "gyst-sec2 suffix" gyst-sec2
+hostile "gyst-sec/ slash" gyst-sec/
 hostile "image name" localhost/ra-runner:2
 hostile "image name with digest" "localhost/ra-runner-py311:0123456789abcdef"
 hostile "absolute path" /etc/passwd
@@ -640,12 +667,13 @@ map_case "profile line missing" < <(write_map; grep -v '^py311=' "$MAP")
 write_map
 map_case "duplicate profile" < <(cat "$MAP"; echo "py311=localhost/ra-runner-py311:$H311 $I311")
 write_map
-map_case "five lines, one profile twice and one missing" <<EOF
+map_case "six lines, one profile twice and one missing" <<EOF
 py311=localhost/ra-runner-py311:$H311 $I311
 py311=localhost/ra-runner-py311:$H312 $I312
 py313=localhost/ra-runner-py313:$H313 $I313
 node=localhost/ra-runner-node:$HNODE $INODE
 visual=localhost/ra-runner-visual:$HVIS $IVIS
+gyst-sec=localhost/ra-runner-gyst-sec:$HSEC $ISEC
 EOF
 write_map
 map_case "unknown profile line" < <(cat "$MAP"; echo "gpu=localhost/ra-runner-gpu:$H311 $I311")
@@ -656,6 +684,7 @@ py312=localhost/ra-runner-py312:$H312 $I312
 py313=localhost/ra-runner-py313:$H313 $I313
 node=localhost/ra-runner-node:$HNODE $INODE
 visual=localhost/ra-runner-visual:$HVIS $IVIS
+gyst-sec=localhost/ra-runner-gyst-sec:$HSEC $ISEC
 EOF
 map_case "registry name" <<EOF
 py311=docker.io/library/python:$H311
@@ -663,6 +692,7 @@ py312=localhost/ra-runner-py312:$H312 $I312
 py313=localhost/ra-runner-py313:$H313 $I313
 node=localhost/ra-runner-node:$HNODE $INODE
 visual=localhost/ra-runner-visual:$HVIS $IVIS
+gyst-sec=localhost/ra-runner-gyst-sec:$HSEC $ISEC
 EOF
 map_case "tag instead of a content hash" <<EOF
 py311=localhost/ra-runner-py311:latest
@@ -670,6 +700,7 @@ py312=localhost/ra-runner-py312:$H312 $I312
 py313=localhost/ra-runner-py313:$H313 $I313
 node=localhost/ra-runner-node:$HNODE $INODE
 visual=localhost/ra-runner-visual:$HVIS $IVIS
+gyst-sec=localhost/ra-runner-gyst-sec:$HSEC $ISEC
 EOF
 map_case "short hash" <<EOF
 py311=localhost/ra-runner-py311:0123
@@ -677,6 +708,7 @@ py312=localhost/ra-runner-py312:$H312 $I312
 py313=localhost/ra-runner-py313:$H313 $I313
 node=localhost/ra-runner-node:$HNODE $INODE
 visual=localhost/ra-runner-visual:$HVIS $IVIS
+gyst-sec=localhost/ra-runner-gyst-sec:$HSEC $ISEC
 EOF
 map_case "trailing option text" <<EOF
 py311=localhost/ra-runner-py311:$H311 $I311 --privileged
@@ -684,6 +716,7 @@ py312=localhost/ra-runner-py312:$H312 $I312
 py313=localhost/ra-runner-py313:$H313 $I313
 node=localhost/ra-runner-node:$HNODE $INODE
 visual=localhost/ra-runner-visual:$HVIS $IVIS
+gyst-sec=localhost/ra-runner-gyst-sec:$HSEC $ISEC
 EOF
 map_case "old format (tag only, no image ID)" <<EOF
 py311=localhost/ra-runner-py311:$H311
@@ -691,6 +724,7 @@ py312=localhost/ra-runner-py312:$H312 $I312
 py313=localhost/ra-runner-py313:$H313 $I313
 node=localhost/ra-runner-node:$HNODE $INODE
 visual=localhost/ra-runner-visual:$HVIS $IVIS
+gyst-sec=localhost/ra-runner-gyst-sec:$HSEC $ISEC
 EOF
 map_case "short image ID" <<EOF
 py311=localhost/ra-runner-py311:$H311 ${I311:0:63}
@@ -698,6 +732,7 @@ py312=localhost/ra-runner-py312:$H312 $I312
 py313=localhost/ra-runner-py313:$H313 $I313
 node=localhost/ra-runner-node:$HNODE $INODE
 visual=localhost/ra-runner-visual:$HVIS $IVIS
+gyst-sec=localhost/ra-runner-gyst-sec:$HSEC $ISEC
 EOF
 map_case "upper case image ID" <<EOF
 py311=localhost/ra-runner-py311:$H311 ${I311^^}
@@ -705,6 +740,7 @@ py312=localhost/ra-runner-py312:$H312 $I312
 py313=localhost/ra-runner-py313:$H313 $I313
 node=localhost/ra-runner-node:$HNODE $INODE
 visual=localhost/ra-runner-visual:$HVIS $IVIS
+gyst-sec=localhost/ra-runner-gyst-sec:$HSEC $ISEC
 EOF
 map_case "image ID with an option appended" <<EOF
 py311=localhost/ra-runner-py311:$H311 $I311 --privileged
@@ -712,6 +748,7 @@ py312=localhost/ra-runner-py312:$H312 $I312
 py313=localhost/ra-runner-py313:$H313 $I313
 node=localhost/ra-runner-node:$HNODE $INODE
 visual=localhost/ra-runner-visual:$HVIS $IVIS
+gyst-sec=localhost/ra-runner-gyst-sec:$HSEC $ISEC
 EOF
 map_case "blank line" < <(write_map; echo; cat "$MAP")
 write_map
@@ -721,7 +758,8 @@ py311=localhost/ra-runner-py311:$H311 $I311
 py312=localhost/ra-runner-py312:$H312 $I312
 py313=localhost/ra-runner-py313:$H313 $I313
 node=localhost/ra-runner-node:$HNODE $INODE
-visual=localhost/ra-runner-visual:XYZ
+visual=localhost/ra-runner-visual:$HVIS $IVIS
+gyst-sec=localhost/ra-runner-gyst-sec:XYZ
 EOF
 write_map
 # the old verb does not read the mapping: it still runs with the mapping broken
@@ -759,12 +797,12 @@ pin_gate_active() { # FILE
 }
 PDIR="$RUNNER_DIR/profiles"
 cfiles=("$PDIR"/Containerfile.*)
-check "containerfiles: five profile Containerfiles are collected" test "${#cfiles[@]}" -eq 5
+check "containerfiles: six profile Containerfiles are collected" test "${#cfiles[@]}" -eq 6
 names=""
 for f in "${cfiles[@]}"; do names="$names ${f##*Containerfile.}"; done
-check "containerfiles: exactly py311 py312 py313 node visual" test "$(printf '%s\n' $names | sort | tr '\n' ' ')" = "node py311 py312 py313 visual "
-check "entrypoint: the profile case lists exactly those five" bash -c \
-    'grep -q "py311 | py312 | py313 | node | visual)" "$1" || grep -q "py311|py312|py313|node|visual)" "$1"' _ "$EP_PROD"
+check "containerfiles: exactly gyst-sec node py311 py312 py313 visual" test "$(printf '%s\n' $names | sort | tr '\n' ' ')" = "gyst-sec node py311 py312 py313 visual "
+check "entrypoint: the profile case lists exactly those six" bash -c \
+    'grep -q "py311 | py312 | py313 | node | visual | gyst-sec)" "$1" || grep -q "py311|py312|py313|node|visual|gyst-sec)" "$1"' _ "$EP_PROD"
 for f in "${cfiles[@]}"; do
     n="${f##*/}"
     check "$n: every FROM names a build argument (no literal tag)" bash -c \
@@ -798,6 +836,8 @@ check_not "containerfiles: the sameness check bites (py311 against node differs)
 check "node Containerfile: no Python and no uv" bash -c '! grep -Eqi "uv python|python3\.1|UV_IMAGE" "$1"' _ "$PDIR/Containerfile.node"
 check "visual Containerfile: installs chromium and the ra-chromium wrapper" bash -c 'grep -q "chromium" "$1" && grep -q "ra-chromium" "$1"' _ "$PDIR/Containerfile.visual"
 check "py311 Containerfile: no chromium" bash -c '! grep -qi "ra-chromium" "$1"' _ "$PDIR/Containerfile.py311"
+check "gyst-sec Containerfile: no chromium and no node, sets ZIZMOR_OFFLINE=true" bash -c \
+    '! grep -Eqi "ra-chromium|NODE_IMAGE|chromium|fonts-" "$1" && grep -Fq "ZIZMOR_OFFLINE=true" "$1"' _ "$PDIR/Containerfile.gyst-sec"
 
 # ======================= 6. ra-tools install-apt with names ====================================================
 RT="$RUNNER_DIR/ra-tools"
@@ -812,7 +852,7 @@ rc_is "ra-tools: a pip tool name is refused as an apt name" 2 env RA_TOOLS_DRY=1
 rc_is "ra-tools: a name with a shell character is refused" 2 env RA_TOOLS_DRY=1 bash "$RT" install-apt "$MF" 'git;id'
 check "ra-tools: the Containerfile apt lists are all apt tools of the manifest" bash -c \
     'for f in "$1"/Containerfile.*; do l="$(sed -n "s|^RUN ra-tools install-apt /usr/share/ra-runner/tools.toml||p" "$f" | sed "s| *\\\\\$||")"; [ -z "$l" ] || RA_TOOLS_DRY=1 bash "$2" install-apt "$3" $l >/dev/null || exit 1; done' _ "$PDIR" "$RT" "$MF"
-check "py profiles: no chromium and no fonts in the apt list" bash -c '! grep -E "^RUN ra-tools install-apt" "$1"/Containerfile.py3* "$1"/Containerfile.node | grep -Eq "chromium|fonts"' _ "$PDIR"
+check "py and gyst-sec profiles: no chromium and no fonts in the apt list" bash -c '! grep -E "^RUN ra-tools install-apt" "$1"/Containerfile.py3* "$1"/Containerfile.node "$1"/Containerfile.gyst-sec | grep -Eq "chromium|fonts"' _ "$PDIR"
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

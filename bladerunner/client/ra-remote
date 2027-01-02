@@ -19,8 +19,8 @@
 #   --memory Ng      container memory limit, 1g..64g     (32g)
 #   --visual         set RA_CHROMIUM to the container's Chromium wrapper
 #   --py V           Python for the dependency venv      (3.13)
-#   --profile NAME   run in a named profile: py311, py312, py313, node or visual. Sent as the
-#                    run2 request; a runner without run2 refuses (intended). Cannot be combined
+#   --profile NAME   run in a named profile: py311, py312, py313, node, visual or gyst-sec. Sent as
+#                    the run2 request; a runner without run2 refuses (intended). Cannot be combined
 #                    with --py or --visual (exit 2). Any other name refuses (exit 2) before any
 #                    connection. --plan prints it; the job log gets one line, profile=NAME.
 #   --wait SECS      wait up to SECS (0..3600) while runners are busy (exit 75)   (0)
@@ -1442,8 +1442,8 @@ while [ $# -gt 0 ]; do
             [ -z "$profile" ] || die "--profile given twice"
             # Exact match against the fixed list; the name is never echoed back.
             case "$2" in
-                py311 | py312 | py313 | node | visual) profile="$2" ;;
-                *) die "--profile must be exactly one of: py311 py312 py313 node visual" ;;
+                py311 | py312 | py313 | node | visual | gyst-sec) profile="$2" ;;
+                *) die "--profile must be exactly one of: py311 py312 py313 node visual gyst-sec" ;;
             esac
             shift 2
             ;;

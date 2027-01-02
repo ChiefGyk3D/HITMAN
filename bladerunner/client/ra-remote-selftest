@@ -2795,7 +2795,7 @@ if [ "$rc" -eq 0 ] && [[ "$(be_req)" =~ ^run\ [a-f0-9]{16}\ 3\.12\ 8\ 32g\ 3600\
 else
     bad "profile: --py, --visual and --no-deps keep the old run request line" "exit $rc, request: $(be_req)"
 fi
-for prof in py311 py312 py313 node visual; do
+for prof in py311 py312 py313 node visual gyst-sec; do
     be_setup
     be_ra --profile "$prof" --cpus 2 --memory 4g --timeout 60 "$repo" -- true >"$work/be-out" 2>"$work/be-err"
     rc=$?
@@ -2823,7 +2823,7 @@ else
     bad "profile: --plan prints the profile and connects nowhere" "exit $rc, calls $(be_calls)"
 fi
 # The plan must not show python= or visual= under --profile: the profile decides them.
-for prof in py311 visual; do
+for prof in py311 visual gyst-sec; do
     be_setup
     be_ra --plan --profile "$prof" "$repo" -- true >"$work/be-out" 2>"$work/be-err"
     rc=$?
@@ -2871,6 +2871,9 @@ be_prof_bad "empty name" --profile ""
 be_prof_bad "upper case near miss" --profile Node
 be_prof_bad "trailing space" --profile "node "
 be_prof_bad "version near miss" --profile py310
+be_prof_bad "gyst-sec upper case near miss" --profile GYST-SEC
+be_prof_bad "gyst-sec underscore near miss" --profile gyst_sec
+be_prof_bad "gyst-sec suffix near miss" --profile gyst-sec2
 be_prof_bad "over-long name" --profile "$(printf 'a%.0s' {1..300})"
 be_prof_bad "path-like name" --profile ../node
 be_prof_bad "slash name" --profile node/x
@@ -3829,7 +3832,7 @@ else
     bad "no-editable: run sends DEPS=2 over the wire protocol" "exit $rc, request: $(be_req)"
 fi
 
-for prof in py311 py312 py313 node visual; do
+for prof in py311 py312 py313 node visual gyst-sec; do
     be_setup
     be_ra --profile "$prof" --no-editable --cpus 2 --memory 4g --timeout 60 "$repo" -- true >"$work/be-out" 2>"$work/be-err"
     rc=$?

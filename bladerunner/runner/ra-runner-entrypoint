@@ -19,8 +19,8 @@
 #                                    skip editable install unconditionally in phase 2)
 #   run2   ID PROFILE CPUS MEM SECS DEPS B64
 #                                    the same two phases in a per-profile image (DEPS is 0, 1, or 2).
-#                                    PROFILE is exactly one of py311 py312 py313 node visual, matched
-#                                    by exact string; the image comes from the root-owned
+#                                    PROFILE is exactly one of py311 py312 py313 node visual gyst-sec,
+#                                    matched by exact string; the image comes from the root-owned
 #                                    /etc/ra-runner/profile-images, never from the caller
 #   get    ID RELPATH...             tar the named result files to stdout
 #   canary ID | canary-rm ID         selftest only: plant or remove two empty marker files named
@@ -270,7 +270,7 @@ load_admission_config() {
 
 # resolve_profile NAME: sets PROFILE_PY (interpreter version or empty), PROFILE_VIS (0 or 1), PROFILE_KIND
 # (python, node or full) and PROFILE_IMAGE: the full image ID (64 hex) the installer recorded when it built the image.
-# The job runs that ID, never the tag (a tag is a mutable name in the runner's image store). The name is matched as an exact string against the five profiles;
+# The job runs that ID, never the tag (a tag is a mutable name in the runner's image store). The name is matched as an exact string against the six profiles;
 # the image is read from the root-owned mapping file, which is checked as a whole (every line, no duplicate,
 # no unknown profile, image name tied to its own profile, a 16 hex content tag). Any doubt refuses.
 resolve_profile() {
@@ -282,23 +282,24 @@ resolve_profile() {
     py313) PROFILE_PY=3.13 PROFILE_VIS=0 PROFILE_KIND=python ;;
     node) PROFILE_PY="" PROFILE_VIS=0 PROFILE_KIND=node ;;
     visual) PROFILE_PY=3.13 PROFILE_VIS=1 PROFILE_KIND=full ;;
+    gyst-sec) PROFILE_PY=3.13 PROFILE_VIS=0 PROFILE_KIND=python ;;
     *) die "refused: unknown profile" ;;
     esac
     validate_trusted_file "$PROFILE_IMAGES" "refused: profile images are not installed or not trusted"
     PROFILE_IMAGE=""
     while IFS= read -r line || [ -n "$line" ]; do
         n=$((n + 1))
-        [ "$n" -le 5 ] || die "refused: invalid profile image list"
-        [[ $line =~ ^([a-z0-9]+)=(localhost/ra-runner-[a-z0-9]+):([0-9a-f]{16})\ ([0-9a-f]{64})$ ]] || die "refused: invalid profile image list"
+        [ "$n" -le 6 ] || die "refused: invalid profile image list"
+        [[ $line =~ ^([a-z0-9-]+)=(localhost/ra-runner-[a-z0-9-]+):([0-9a-f]{16})\ ([0-9a-f]{64})$ ]] || die "refused: invalid profile image list"
         key="${BASH_REMATCH[1]}" value="${BASH_REMATCH[2]}" hex="${BASH_REMATCH[3]}" iid="${BASH_REMATCH[4]}"
-        case "$key" in py311 | py312 | py313 | node | visual) ;; *) die "refused: invalid profile image list" ;; esac
+        case "$key" in py311 | py312 | py313 | node | visual | gyst-sec) ;; *) die "refused: invalid profile image list" ;; esac
         [ -z "${seen[$key]:-}" ] || die "refused: invalid profile image list"
         seen[$key]=1
         want="localhost/ra-runner-$key"
         [ "$value" = "$want" ] || die "refused: invalid profile image list"
         if [ "$key" = "$name" ]; then PROFILE_IMAGE="$iid"; fi
     done <"$PROFILE_IMAGES"
-    [ "$n" -eq 5 ] && [ -n "$PROFILE_IMAGE" ] || die "refused: invalid profile image list"
+    [ "$n" -eq 6 ] && [ -n "$PROFILE_IMAGE" ] || die "refused: invalid profile image list"
 }
 
 # The only two modes the installer writes (step 04). Anything else would reach --network unchecked.

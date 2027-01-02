@@ -121,7 +121,7 @@ value (older runners accepting only `0|1` likewise fail closed with exit 2 when 
 | `laptop/99-uninstall.sh` | exact-path removal |
 | `laptop/setup-all.sh` | the whole series, one confirmation |
 | `ra-runner-entrypoint`, `ra-runner-sweep`, `Containerfile.runner` | the forced command, the sweeper, the image |
-| `profiles/Containerfile.*`, `laptop/11-install-profiles.sh` | the five `run2` profile images and the script that builds, installs and proves them |
+| `profiles/Containerfile.*`, `laptop/11-install-profiles.sh` | the six `run2` profile images and the script that builds, installs and proves them |
 | `DESIGN.md` | threat model and failure modes |
 | `../../docs/architecture/runner-install-phase.md` | implemented Option A interim and Option B target for dependency installation |
 | `../../tests/runner/run.sh` | tests (plain bash; stubs `sudo`; changes nothing); it also runs `profiles.sh` and `install-profiles.sh` |
@@ -130,7 +130,7 @@ value (older runners accepting only `0|1` likewise fail closed with exit 2 when 
 
 `run2 ID PROFILE CPUS MEM SECS DEPS B64` runs the same two phases as `run` (phase 1 with the network and no job
 command, phase 2 with no network) in a per-profile image. `PROFILE` is exactly one of `py311 py312 py313 node
-visual`; the entrypoint matches it as an exact string, refuses anything else with exit 2 before it looks at the
+visual gyst-sec`; the entrypoint matches it as an exact string, refuses anything else with exit 2 before it looks at the
 job, takes a lock, writes a file or calls podman, and never trusts the client's choice beyond that. The old `run`
 verb is unchanged (a golden test pins its podman arguments).
 
@@ -139,6 +139,7 @@ verb is unchanged (a golden test pins its podman arguments).
 | `py311`, `py312`, `py313` | that one uv Python and the CI tools of `tools.toml` | `requirements-dev.txt` with hashes, wheels only, and build requirements | the project install, then the command |
 | `node` | Node from the pinned node image, no Python | `npm ci --ignore-scripts` | the command |
 | `visual` | Python 3.13, Node, Chromium and the `ra-chromium` wrapper (what `--visual` used) | both of the above | the command, with `RA_CHROMIUM` set |
+| `gyst-sec` | Python 3.13 and the offline GYST security and lint toolset (`gitleaks`, `zizmor` with `ZIZMOR_OFFLINE=true`, `actionlint`, `shellcheck`, `shfmt`, `hadolint`, `yamllint`, `ruff`, `mypy`, `opa`, `tofu`, `tflint`); no Node or Chromium | `requirements-dev.txt` with hashes, wheels only, and build requirements (or skipped with `DEPS=0`; no editable install with `DEPS=2`) | the command under `--network none` |
 
 The image of a profile is never named by the caller. `profiles/Containerfile.PROFILE` pins every base image by
 digest (from `tools.toml`, checked in the build). `laptop/11-install-profiles.sh` copies the sources into a fresh
@@ -147,7 +148,7 @@ root-owned stage and builds each image from the stage AS ROOT into a root-owned 
 `localhost/ra-runner-PROFILE:<16 hex of the hash of its Containerfile, tools.toml, ra-tools and ra-build-requires>`
 and records tag AND the full image ID the build reported in the root-owned `/etc/ra-runner/profile-images` (one
 `profile=tag <64 hex image ID>` line per profile). The installer refuses the tag if it resolves to a different ID
-than its own build made. The entrypoint checks that file as a whole on every `run2` (trusted owner and mode, five
+than its own build made. The entrypoint checks that file as a whole on every `run2` (trusted owner and mode, six
 lines, no duplicate, each image name tied to its own profile, a 16 hex tag, a 64 hex ID) and runs the image BY ID
 with `--pull=never`. A runner without that file refuses `run2` and keeps serving `run`.
 

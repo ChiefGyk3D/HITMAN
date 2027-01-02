@@ -279,6 +279,9 @@ if [ "\${STUB_BAD_NODE:-}" = "\${STUB_PHASE:-}" ]; then echo "v0.0.1"; else echo
 EOF
 printf '#!/bin/sh\necho "Chromium 1"\n' >"$SHIMS/chromium"
 printf '#!/bin/sh\nexit 0\n' >"$SHIMS/ra-chromium"
+for sec_tool in gitleaks zizmor actionlint shellcheck shfmt hadolint yamllint ruff mypy opa; do
+    printf '#!/bin/sh\necho "%s ok"\n' "$sec_tool" >"$SHIMS/$sec_tool"
+done
 cat >"$SHIMS/ls" <<'EOF'
 #!/bin/sh
 if [ "$1" = /sys/class/net ]; then echo lo; exit 0; fi
@@ -335,7 +338,7 @@ check "refuse: none of those changed the copy" old_state_intact
 # ======================= dry run =============================================================================
 rc_is "dry run: exit 0" 0 run_script
 case "$OUT" in *"DRY RUN: nothing was changed"*) ok "dry run: says nothing was changed" ;; *) bad "dry run: says nothing was changed" ;; esac
-for pr in py311 py312 py313 node visual; do
+for pr in py311 py312 py313 node visual gyst-sec; do
     case "$OUT" in *"localhost/ra-runner-$pr:"*) ok "dry run: plans an image for $pr" ;; *) bad "dry run: plans an image for $pr" ;; esac
 done
 check "dry run: old files intact" old_state_intact
@@ -380,19 +383,19 @@ check "build failure: no residue" residue
 rc_is "good run: exit 0" 0 run_script --apply
 GOOD_OUT="$OUT"
 case "$GOOD_OUT" in *"DONE and verified"*) ok "good run: reports DONE and verified" ;; *) bad "good run: reports DONE and verified" ;; esac
-for pr in py311 py312 py313 node visual; do
+for pr in py311 py312 py313 node visual gyst-sec; do
     case "$GOOD_OUT" in *"ok: run2 $pr exit 0"*) ok "good run: live check for $pr passed" ;; *) bad "good run: live check for $pr passed" ;; esac
 done
 case "$GOOD_OUT" in *"tag existed before: rebuilt, not trusted"*) ok "good run: a tag that already existed was rebuilt, not trusted" ;; *) bad "good run: a tag that already existed was rebuilt, not trusted" ;; esac
 case "$GOOD_OUT" in *"store check: "*"writable entries: 0"*"sticky or world-writable directories: 0"*) ok "good run: the live check prints the store check (zero writable entries, zero sticky or world-writable directories)" ;; *) bad "good run: the live check prints the store check (zero writable entries, zero sticky or world-writable directories)" ;; esac
-check "store mode: the store root was 0700 at every build and every harden step (and there were five of each)" bash -c \
-    '[ "$(grep -c "^build 700\$" "$1")" -ge 5 ] && [ "$(grep -c "^harden 700\$" "$1")" -ge 1 ] && ! grep -E "^(build|harden) " "$1" | grep -vqE "^(build|harden) 700\$"' _ "$PSTATE/modes.log"
+check "store mode: the store root was 0700 at every build and every harden step (and there were six of each)" bash -c \
+    '[ "$(grep -c "^build 700\$" "$1")" -ge 6 ] && [ "$(grep -c "^harden 700\$" "$1")" -ge 1 ] && ! grep -E "^(build|harden) " "$1" | grep -vqE "^(build|harden) 700\$"' _ "$PSTATE/modes.log"
 check "store mode: every call by the runner saw the published 0755 store, never 0700" bash -c \
-    '[ "$(grep -c "^runner 755\$" "$1")" -ge 5 ] && ! grep "^runner " "$1" | grep -vq "^runner 755\$"' _ "$PSTATE/modes.log"
+    '[ "$(grep -c "^runner 755\$" "$1")" -ge 6 ] && ! grep "^runner " "$1" | grep -vq "^runner 755\$"' _ "$PSTATE/modes.log"
 check "store mode: the store is 0755 after the run" bash -c '[ "$(stat -c %a "$1")" = 755 ]' _ "$STORE"
 case "$GOOD_OUT" in *"old-verb-ok"*) ok "good run: the old run verb still works through the installed entrypoint" ;; *) bad "good run: old verb check" ;; esac
-check "good run: the list has five lines, one per profile, content-hash tags" bash -c \
-    '[ "$(grep -Ec "^(py311|py312|py313|node|visual)=localhost/ra-runner-(py311|py312|py313|node|visual):[0-9a-f]{16} [0-9a-f]{64}$" "$1")" -eq 5 ] && [ "$(wc -l <"$1")" -eq 5 ]' _ "$ETC/ra-runner/profile-images"
+check "good run: the list has six lines, one per profile, content-hash tags" bash -c \
+    '[ "$(grep -Ec "^(py311|py312|py313|node|visual|gyst-sec)=localhost/ra-runner-(py311|py312|py313|node|visual|gyst-sec):[0-9a-f]{16} [0-9a-f]{64}$" "$1")" -eq 6 ] && [ "$(wc -l <"$1")" -eq 6 ]' _ "$ETC/ra-runner/profile-images"
 check "good run: the list is root-style 0644" bash -c '[ "$(stat -c %a "$1")" = 644 ]' _ "$ETC/ra-runner/profile-images"
 check "good run: the installed entrypoint is the new one (has run2) and is 0755" bash -c 'grep -q "run | run2)" "$1" && [ "$(stat -c %a "$1")" = 755 ]' _ "$LIB/ra-runner-entrypoint"
 check "good run: the installed entrypoint names the copy's list, not /etc" bash -c '! grep -q "^PROFILE_IMAGES=/etc/" "$1" && grep -q "^PROFILE_IMAGES=$2/ra-runner/profile-images" "$1"' _ "$LIB/ra-runner-entrypoint" "$ETC"
@@ -404,7 +407,7 @@ check "good run: no temp file, backup or test job left" residue
 check "good run: images were built with only the arguments each Containerfile declares" bash -c \
     '! grep "^build.*-t localhost/ra-runner-node:" "$1" | grep -q -- "--build-arg UV_" && grep "^build.*py312" "$1" | grep -q -- "--build-arg PY312_VERSION=" && ! grep "^build.*py312" "$1" | grep -q PY311_VERSION' _ "$PSTATE/calls.log"
 check "good run: every smoke check ran with no network, read-only, no capabilities" bash -c \
-    '[ "$(grep -c -E "^run --rm --pull=never --network none --read-only --cap-drop ALL [0-9a-f]{64} " "$1")" -ge 5 ]' _ "$PSTATE/calls.log"
+    '[ "$(grep -c -E "^run --rm --pull=never --network none --read-only --cap-drop ALL [0-9a-f]{64} " "$1")" -ge 6 ]' _ "$PSTATE/calls.log"
 check "identity: the image that already existed (py311) was built again, not skipped" bash -c 'grep -q "^build.* -t $1 " "$2"' _ "$PREEXISTING" "$PSTATE/calls.log"
 check "good run: no run call names an image by tag" bash -c '! grep "^run " "$1" | grep -v "localhost/ra-runner:2" | grep -q "localhost/ra-runner"' _ "$PSTATE/calls.log"
 check "good run: the live check hostile names started no container (no run call names them)" bash -c \
@@ -416,7 +419,7 @@ cp -p "$ETC/ra-runner/profile-images" "$T/good-list"
 cp -p "$ETC/ra-runner/storage.conf" "$T/good-conf"
 : >"$PSTATE/calls.log"
 rc_is "second run: exit 0" 0 run_script --apply
-check "second run: every profile was built again (a tag match never skips the build): five podman build calls" bash -c '[ "$(grep -c "^build " "$1")" -eq 5 ]' _ "$PSTATE/calls.log"
+check "second run: every profile was built again (a tag match never skips the build): six podman build calls" bash -c '[ "$(grep -c "^build " "$1")" -eq 6 ]' _ "$PSTATE/calls.log"
 check "second run: the build is deterministic here, so the recorded list is the same" cmp -s "$T/good-list" "$ETC/ra-runner/profile-images"
 check "second run: same entrypoint" cmp -s "$T/good-entrypoint" "$LIB/ra-runner-entrypoint"
 check "second run: no residue" residue
@@ -425,7 +428,7 @@ check "second run: no residue" residue
 printf '# changed\n' >>"$SRC/profiles/Containerfile.node"
 rc_is "changed input: exit 0" 0 run_script --apply
 check "changed input: the node tag in the list changed, the others did not" bash -c \
-    '[ "$(grep -c "" "$1")" -eq 5 ] && ! cmp -s "$1" "$2" && [ "$(diff "$1" "$2" | grep -c "^>")" -eq 1 ]' _ "$ETC/ra-runner/profile-images" "$T/good-list"
+    '[ "$(grep -c "" "$1")" -eq 6 ] && ! cmp -s "$1" "$2" && [ "$(diff "$1" "$2" | grep -c "^>")" -eq 1 ]' _ "$ETC/ra-runner/profile-images" "$T/good-list"
 
 # ======================= round 2 (Daybreak 1): source trust, rollback proof, image identity ======================
 reset_good() { # a known good installed state to run the failure scenarios from

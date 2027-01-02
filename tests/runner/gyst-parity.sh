@@ -50,6 +50,7 @@ REQUIRED_OFFLINE_TOOLS=(
     zizmor
     shellcheck
     shfmt
+    hadolint
     gitleaks
     opa
     ruff
@@ -76,7 +77,7 @@ LISTED_TOOLS="$(dump_tool_names "$DUMP_FILE")"
 for t in "${REQUIRED_OFFLINE_TOOLS[@]}"; do
     check "gyst-parity: manifest includes offline parity tool $t" bash -c 'grep -Fxq -- "$1" <<<"$2"' _ "$t" "$LISTED_TOOLS"
 done
-check "gyst-parity: all 15 required offline GYST parity tools are present" dump_has_all_parity_tools "$DUMP_FILE"
+check "gyst-parity: all 16 required offline GYST parity tools are present" dump_has_all_parity_tools "$DUMP_FILE"
 
 # negative controls: verify each mutation applies cleanly before asserting the guard bites
 mutate_manifest() { # OUT_NAME SED_EXPR -> writes mutated manifest and dump
@@ -87,7 +88,7 @@ mutate_manifest() { # OUT_NAME SED_EXPR -> writes mutated manifest and dump
     [ -s "$out_dump" ]
 }
 
-for removed in gitleaks opa rsync; do
+for removed in gitleaks opa hadolint rsync; do
     check "gyst-parity: mutation removes $removed cleanly" mutate_manifest "mf-no-$removed" "s/^name = \"$removed\"\$/name = \"$removed-missing\"/"
     check_not "gyst-parity: guard bites when $removed is removed" dump_has_all_parity_tools "$T/mf-no-$removed.dump"
 done
@@ -128,6 +129,11 @@ check "gyst-parity: opa 1.22.0 matches GYST tofu-ci.yml static binary and sha256
     check_download_pin "$DUMP_FILE" opa 1.22.0 \
     791790254c598a942eb140959bcec9a47f844535a632fd01d11d870ba2a47047 \
     raw "" opa "opa_linux_amd64_static" "Version: 1.22.0"
+
+check "gyst-parity: hadolint 2.15.1 matches GYST container-release.yml static binary and sha256" \
+    check_download_pin "$DUMP_FILE" hadolint 2.15.1 \
+    c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507 \
+    raw "" hadolint "hadolint-linux-x86_64" "2.15.1"
 
 check "gyst-parity: shellcheck 0.11.0 matches GYST bash-ci.yml sha256" \
     check_download_pin "$DUMP_FILE" shellcheck 0.11.0 \
@@ -180,18 +186,26 @@ check "gyst-parity: install-downloads dry-run fetches and installs opa raw binar
     grep -Fq "opa_linux_amd64_static" <<<"$1" &&
     grep -Fq "791790254c598a942eb140959bcec9a47f844535a632fd01d11d870ba2a47047" <<<"$1" &&
     grep -Fq "/opa" <<<"$1"' _ "$OUT"
+check "gyst-parity: install-downloads dry-run fetches and installs hadolint raw binary" bash -c '
+    grep -Fq "hadolint-linux-x86_64" <<<"$1" &&
+    grep -Fq "c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507" <<<"$1" &&
+    grep -Fq "/hadolint" <<<"$1"' _ "$OUT"
 
 rc_is "gyst-parity: install-apt dry-run includes rsync at pinned version" 0 env RA_TOOLS_DRY=1 "$RT" install-apt "$MF"
 check "gyst-parity: install-apt dry-run names rsync=3.5.0+ds1-0+deb13u2" bash -c 'grep -Fq " rsync=3.5.0+ds1-0+deb13u2" <<<"$1"' _ "$OUT"
 
 # ======================= 4. Containerfile profile coverage =================================================
-for p in py311 py312 py313; do
+for p in py311 py312 py313 gyst-sec; do
     cf="$PDIR/Containerfile.$p"
     check "gyst-parity: $p profile installs jq, openssh-client and rsync" bash -c '
         line="$(grep "^RUN ra-tools install-apt " "$1")"
         grep -qw jq <<<"$line" && grep -qw openssh-client <<<"$line" && grep -qw rsync <<<"$line"' _ "$cf"
-    check "gyst-parity: $p profile installs manifest downloads (gitleaks, opa, ...)" grep -Fq "ra-tools install-downloads /usr/share/ra-runner/tools.toml /usr/local/bin" "$cf"
+    check "gyst-parity: $p profile installs manifest downloads (gitleaks, opa, hadolint, ...)" grep -Fq "ra-tools install-downloads /usr/share/ra-runner/tools.toml /usr/local/bin" "$cf"
 done
+check "gyst-parity: gyst-sec profile installs manifest pip tools and defaults ZIZMOR_OFFLINE=true without Node or Chromium" bash -c '
+    grep -Fq "ra-tools install-pip /usr/share/ra-runner/tools.toml /opt/ra-tools /usr/local/bin" "$1" &&
+    grep -Fq "ZIZMOR_OFFLINE=true" "$1" &&
+    ! grep -Eqi "NODE_IMAGE|chromium|fonts-" "$1"' _ "$PDIR/Containerfile.gyst-sec"
 
 check "gyst-parity: node profile installs jq, openssh-client and rsync without Python or Chromium" bash -c '
     line="$(grep "^RUN ra-tools install-apt " "$1")"
@@ -205,8 +219,8 @@ for cf in "$RUNNER_DIR/Containerfile.runner" "$PDIR/Containerfile.visual"; do
 done
 
 # ======================= 5. docs cover parity additions and two-tier boundary ==============================
-check "gyst-parity: docs/runner-tools.md documents gitleaks, opa, rsync and the two-tier boundary" bash -c '
-    for token in gitleaks 8.30.1 opa 1.22.0 rsync trivy 0.76.1 semgrep 1.183.0 pip-audit 2.10.1 "--network none"; do
+check "gyst-parity: docs/runner-tools.md documents gitleaks, opa, hadolint, rsync, gyst-sec and the two-tier boundary" bash -c '
+    for token in gitleaks 8.30.1 opa 1.22.0 hadolint 2.15.1 rsync gyst-sec trivy 0.76.1 semgrep 1.190.0 pip-audit 2.10.1 "--network none"; do
         grep -Fq -- "$token" "$1" || { echo "missing doc token: $token"; exit 1; }
     done' _ "$DOC"
 
@@ -216,7 +230,7 @@ if [ -n "${GYST_DIR:-}" ]; then
         bad "gyst-live: GYST_DIR ($GYST_DIR) is missing .github/workflows directory"
     else
         gyst_wf_ok=1
-        for req_wf in security.yml tofu-ci.yml bash-ci.yml ci.yml; do
+        for req_wf in security.yml tofu-ci.yml bash-ci.yml container-release.yml ci.yml; do
             wf_path="$GYST_DIR/.github/workflows/$req_wf"
             if [ -f "$wf_path" ] && [ -r "$wf_path" ]; then
                 ok "gyst-live: required workflow $req_wf is present and readable"
@@ -243,6 +257,7 @@ if [ -n "${GYST_DIR:-}" ]; then
                 "tofu-ci.yml:opa-version:opa-sha256:opa" \
                 "bash-ci.yml:shellcheck-version:shellcheck-sha256:shellcheck" \
                 "bash-ci.yml:shfmt-version:shfmt-sha256:shfmt" \
+                "container-release.yml:hadolint-version:hadolint-sha256-amd64:hadolint" \
                 "tofu-ci.yml:tofu-version:tofu-sha256:tofu" \
                 "tofu-ci.yml:tflint-version:tflint-sha256:tflint"; do
                 IFS=: read -r wf ver_key sha_key tool_name <<<"$spec"

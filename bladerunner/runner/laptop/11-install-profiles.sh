@@ -1,7 +1,7 @@
 #!/bin/bash -p
 # SPDX-License-Identifier: Apache-2.0
 #
-# 11-install-profiles: build the five run2 profile images (py311 py312 py313 node visual) as the unprivileged
+# 11-install-profiles: build the six run2 profile images (py311 py312 py313 node visual gyst-sec) as the unprivileged
 # runner user, install the run2-aware ra-runner-entrypoint and the root-owned profile image list, then PROVE the
 # change through the installed entrypoint, and undo everything by itself when any step fails (agent-47#60).
 #
@@ -75,7 +75,7 @@ case "${BASH_SOURCE[0]}" in */*) SELF_DIR="${BASH_SOURCE[0]%/*}" ;; *) SELF_DIR=
 SELF_DIR="$(builtin cd -- "$SELF_DIR" && builtin pwd)"
 RA_USER="" SRC="" APPLY=0 REHEARSAL=0 ENV_CHECKED=0 PODMAN=""
 BASE=/srv/ra-runner LIB=/usr/local/lib/ra-runner ETC=/etc STORE=/var/lib/ra-runner/images
-PROFILES=(py311 py312 py313 node visual)
+PROFILES=(py311 py312 py313 node visual gyst-sec)
 CHECK_PATH=/usr/local/bin:/usr/bin:/bin
 
 say() { printf '%s\n' "$*"; }
@@ -439,7 +439,7 @@ rollback() {
     exit 1
 }
 # Free space first, before anything is made: the lib and etc directories need room for the backup, the stage and the
-# new files; the filesystem that actually holds the IMAGE STORE needs room for five images (and the build context is the
+# new files; the filesystem that actually holds the IMAGE STORE needs room for six images (and the build context is the
 # stage under LIB, checked above).
 avail_kb() { # DIR: free kilobytes of the nearest existing parent
     local d="$1"
@@ -570,7 +570,7 @@ expect_for() { # PROFILE: the line the smoke check must print first
     case "$1" in
     py311 | py312 | py313) printf 'Python %s\n' "$(manifest_version "python3.${1#py3}")" ;;
     node) printf 'v%s\n' "$(manifest_version node)" ;;
-    visual) printf 'Python %s\n' "$(manifest_version python3.13)" ;;
+    visual | gyst-sec) printf 'Python %s\n' "$(manifest_version python3.13)" ;;
     esac
 }
 smoke_cmd_for() {
@@ -578,6 +578,7 @@ smoke_cmd_for() {
     py311 | py312 | py313) printf '/usr/local/bin/python3.%s --version' "${1#py3}" ;;
     node) printf 'node --version' ;;
     visual) printf '/usr/local/bin/python3.13 --version && node --version && command -v ra-chromium >/dev/null && chromium --version' ;;
+    gyst-sec) printf '/usr/local/bin/python3.13 --version && gitleaks version && zizmor --version && actionlint -version && shellcheck --version && shfmt --version && hadolint --version && yamllint --version && ruff --version && mypy --version && opa version' ;;
     esac
 }
 
