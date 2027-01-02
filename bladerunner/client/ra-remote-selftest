@@ -156,25 +156,9 @@ untouched() {
         ok "runner untouched after: $1"
     fi
 }
-if [ "$only" = privacy ]; then
-    # Placeholders that cannot reach anything; these replace any real runner settings.
-    export RA_RUNNER_HOST="ra-selftest-unresolvable.invalid"
-    export RA_RUNNER_USER="ra-selftest-stub"
-    printf 'placeholder, not a key\n' >"$work/runner-key"
-    chmod 0600 "$work/runner-key"
-    export RA_RUNNER_KEY="$work/runner-key"
-    mkdir -m 0700 -- "$work/stubbin"
-    for cmd in ssh scp curl gh; do
-        cat >"$work/stubbin/$cmd" <<EOF
-#!/usr/bin/env bash
-printf '$cmd called (%s args)\n' "\$#" >>"$stub_log"
-{ printf '%s env-names:' '$cmd'; builtin compgen -e | while IFS= read -r name; do printf ' %s' "\$name"; done; printf '\n'; } >>"$env_names_log"
-exit 99
-EOF
-        chmod 0700 "$work/stubbin/$cmd"
-    done
-    real_rsync="$(command -v rsync)"
-    cat >"$work/stubbin/rsync" <<EOF
+mkdir -m 0700 -- "$work/stubbin"
+real_rsync="$(command -v rsync)"
+cat >"$work/stubbin/rsync" <<EOF
 #!/usr/bin/env bash
 for arg in "\$@"; do
     if [ "\$arg" = --dry-run ]; then
@@ -194,7 +178,23 @@ for arg in "\$@"; do
 done
 exec "$real_rsync" "\$@"
 EOF
-    chmod 0700 "$work/stubbin/rsync"
+chmod 0700 "$work/stubbin/rsync"
+if [ "$only" = privacy ]; then
+    # Placeholders that cannot reach anything; these replace any real runner settings.
+    export RA_RUNNER_HOST="ra-selftest-unresolvable.invalid"
+    export RA_RUNNER_USER="ra-selftest-stub"
+    printf 'placeholder, not a key\n' >"$work/runner-key"
+    chmod 0600 "$work/runner-key"
+    export RA_RUNNER_KEY="$work/runner-key"
+    for cmd in ssh scp curl gh; do
+        cat >"$work/stubbin/$cmd" <<EOF
+#!/usr/bin/env bash
+printf '$cmd called (%s args)\n' "\$#" >>"$stub_log"
+{ printf '%s env-names:' '$cmd'; builtin compgen -e | while IFS= read -r name; do printf ' %s' "\$name"; done; printf '\n'; } >>"$env_names_log"
+exit 99
+EOF
+        chmod 0700 "$work/stubbin/$cmd"
+    done
     export PATH="$work/stubbin:$PATH"
 fi
 
@@ -453,55 +453,58 @@ if [ "$only" = all ]; then
     local_user="$(id -un)"
     runner_user="${RA_RUNNER_USER:-ra-runner}"
     if [ "$canary_made" -eq 1 ]; then
+        # Keep iso_script well below ra-remote's 5000-byte base64 command cap (comments and
+        # leading indentation stay outside the heredoc): (1) runner canaries invisible, (2) empty
+        # host dirs (/home /srv /root /run/user), (3) exact mount/fstype allowlist, (4) writes
+        # outside job/tmpfs fail, (5) job/TMPDIR/HOME writable, (6) excluded paths absent,
+        # (7) lo only, (8) clean environment.
         iso_script="$(
             cat <<'EOS'
 fail=0
 diag() {
-  echo "---- actual mounts (mountpoint fstype options) ----"
-  while read -r a b c d mp opts rest; do
-    r=" $rest"; sep="${r#* - }"; fst="${sep%% *}"
-    echo "  $mp $fst $opts"
-  done </proc/self/mountinfo
-  echo "---- directory listings ----"
-  for p in /home /srv /root /run/user /run /var/tmp; do echo "  $p:"; ls -la "$p" 2>&1 | sed "s/^/    /"; done
-  echo "---- environment (names only) ----"
-  env | sed "s/=.*//" | sort | tr "\n" " "; echo
+echo "---- actual mounts (mountpoint fstype options) ----"
+while read -r a b c d mp opts rest; do
+r=" $rest"; sep="${r#* - }"; fst="${sep%% *}"
+echo "  $mp $fst $opts"
+done </proc/self/mountinfo
+echo "---- directory listings ----"
+for p in /home /srv /root /run/user /run /var/tmp; do echo "  $p:"; ls -la "$p" 2>&1 | sed "s/^/    /"; done
+echo "---- environment (names only) ----"
+env | sed "s/=.*//" | sort | tr "\n" " "; echo
 }
-# 1. canaries planted on the runner side are not visible
 for p in "@HOMEP@/.ra-canary-@CID@" "@BASEP@/.ra-canary-@CID@"; do
-  [ ! -e "$p" ] && [ ! -L "$p" ] || { echo "host canary visible: $p"; fail=1; }
+[ ! -e "$p" ] && [ ! -L "$p" ] || { echo "host canary visible: $p"; fail=1; }
 done
-# 2. host directories that exist in any Debian image must be EMPTY, and /run/user must not hold a runner session
 for p in /home /srv /root /run/user; do
-  if [ -e "$p" ] && [ -n "$(ls -A "$p" 2>/dev/null)" ]; then echo "not empty: $p"; fail=1; fi
+if [ -e "$p" ] && [ -n "$(ls -A "$p" 2>/dev/null)" ]; then echo "not empty: $p"; fail=1; fi
 done
 # 3. mounts: only the expected set, with the expected types and options. Fail closed: the list must hold
 # valid records, including the root mount; an empty, unreadable or unparseable list is a failure, not a pass.
 mi_seen=0; mi_root=0; mi_src=0; mi_deps=0; mi_cmd=0
 while read -r a b c d mp opts rest || [ -n "${a:-}" ]; do
-  r=" $rest"; sep="${r#* - }"; fst="${sep%% *}"
-  if [ -z "$mp" ] || [ -z "$opts" ] || [ "$sep" = "$r" ] || [ -z "$fst" ]; then
-    echo "malformed mount record: $a $b $c $d $mp $opts $rest"; fail=1; continue
-  fi
-  mi_seen=$((mi_seen + 1))
-  case "$mp" in
-    /) mi_root=1
-       case "$fst" in overlay|fuse.fuse-overlayfs) ;; *) echo "rootfs is $fst, expected overlay"; fail=1 ;; esac
-       case ",$opts," in *,ro,*) ;; *) echo "rootfs is not read-only"; fail=1 ;; esac ;;
-    /job) ;;
-    # The job binds the entrypoint makes in phase 2: exactly these three mountpoints and no
-    # others, each with the options the entrypoint gives it: -v src:/job/src:rw, -v deps:/job/deps:rw,
-    # -v command-file:/run/ra-command:ro. Checked by option, not by filesystem type.
-    /job/src|/job/deps) if [ "$mp" = /job/src ]; then mi_src=1; else mi_deps=1; fi
-       case ",$opts," in *,rw,*) ;; *) echo "$mp must be read-write (options: $opts)"; fail=1 ;; esac ;;
-    /run/ra-command) mi_cmd=1
-       case ",$opts," in *,ro,*) ;; *) echo "/run/ra-command must be read-only (options: $opts)"; fail=1 ;; esac
-       case ",$opts," in *,rw,*) echo "/run/ra-command must be read-only (options: $opts)"; fail=1 ;; esac ;;
-    /scratch|/tmp|/run|/var/tmp) [ "$fst" = tmpfs ] || { echo "$mp is $fst, expected tmpfs"; fail=1; } ;;
-    /proc|/proc/*|/sys|/sys/*|/dev|/dev/*) ;;
-    /etc/passwd|/etc/group|/etc/hosts|/etc/resolv.conf|/etc/hostname|/run/.containerenv|/run/secrets) ;;
-    *) echo "unexpected mount: $mp ($fst)"; fail=1 ;;
-  esac
+r=" $rest"; sep="${r#* - }"; fst="${sep%% *}"
+if [ -z "$mp" ] || [ -z "$opts" ] || [ "$sep" = "$r" ] || [ -z "$fst" ]; then
+echo "malformed mount record: $a $b $c $d $mp $opts $rest"; fail=1; continue
+fi
+mi_seen=$((mi_seen + 1))
+case "$mp" in
+/) mi_root=1
+case "$fst" in overlay|fuse.fuse-overlayfs) ;; *) echo "rootfs is $fst, expected overlay"; fail=1 ;; esac
+case ",$opts," in *,ro,*) ;; *) echo "rootfs is not read-only"; fail=1 ;; esac ;;
+/job) ;;
+# The job binds the entrypoint makes in phase 2: exactly these three mountpoints and no
+# others, each with the options the entrypoint gives it: -v src:/job/src:rw, -v deps:/job/deps:rw,
+# -v command-file:/run/ra-command:ro. Checked by option, not by filesystem type.
+/job/src|/job/deps) if [ "$mp" = /job/src ]; then mi_src=1; else mi_deps=1; fi
+case ",$opts," in *,rw,*) ;; *) echo "$mp must be read-write (options: $opts)"; fail=1 ;; esac ;;
+/run/ra-command) mi_cmd=1
+case ",$opts," in *,ro,*) ;; *) echo "/run/ra-command must be read-only (options: $opts)"; fail=1 ;; esac
+case ",$opts," in *,rw,*) echo "/run/ra-command must be read-only (options: $opts)"; fail=1 ;; esac ;;
+/scratch|/tmp|/run|/var/tmp) [ "$fst" = tmpfs ] || { echo "$mp is $fst, expected tmpfs"; fail=1; } ;;
+/proc|/proc/*|/sys|/sys/*|/dev|/dev/*) ;;
+/etc/passwd|/etc/group|/etc/hosts|/etc/resolv.conf|/etc/hostname|/run/.containerenv|/run/secrets) ;;
+*) echo "unexpected mount: $mp ($fst)"; fail=1 ;;
+esac
 done </proc/self/mountinfo
 [ "$mi_seen" -gt 0 ] || { echo "no valid mount records read from /proc/self/mountinfo"; fail=1; }
 [ "$mi_root" -eq 1 ] || { echo "no root mount record in /proc/self/mountinfo"; fail=1; }
@@ -511,24 +514,19 @@ done </proc/self/mountinfo
 [ "$mi_deps" -eq 1 ] || { echo "/job/deps mount is missing"; fail=1; }
 [ "$mi_cmd" -eq 1 ] || { echo "/run/ra-command mount is missing"; fail=1; }
 # end 3. mounts
-# 4. writes outside the job directory and the tmpfs fail
 for p in /ra-selftest /usr/ra-selftest /etc/ra-selftest /var/ra-selftest /opt/ra-selftest /home/ra-selftest /srv/ra-selftest /root/ra-selftest; do
-  if touch "$p" 2>/dev/null; then echo "write outside the allowed set succeeded: $p"; fail=1; rm -f "$p"; fi
+if touch "$p" 2>/dev/null; then echo "write outside the allowed set succeeded: $p"; fail=1; rm -f "$p"; fi
 done
-# 5. the job tree and the scratch space are writable, and TMPDIR/HOME really exist there
 touch /job/src/ra-write-test || { echo "job tree not writable"; fail=1; }
 [ -f /job/src/keepme.txt ] || { echo "keepme.txt missing"; fail=1; }
 case "$TMPDIR" in /scratch/*) ;; *) echo "TMPDIR not in scratch: $TMPDIR"; fail=1 ;; esac
 [ -d "$TMPDIR" ] && touch "$TMPDIR/ra-write-test" 2>/dev/null || { echo "TMPDIR is not a writable directory: $TMPDIR (the scratch tmpfs must let the job user create it)"; fail=1; }
 [ -d "$HOME" ] && touch "$HOME/ra-write-test" 2>/dev/null || { echo "HOME is not a writable directory: $HOME"; fail=1; }
-# 6. things that must not have been sent
 for p in /job/src/.git /job/src/.env /job/src/id_ed25519 /job/src/node_modules /job/src/escape-link; do
-  [ ! -e "$p" ] && [ ! -L "$p" ] || { echo "present but must not be: $p"; fail=1; }
+[ ! -e "$p" ] && [ ! -L "$p" ] || { echo "present but must not be: $p"; fail=1; }
 done
-# 7. no network interface except lo
 n="$(ls /sys/class/net | tr "\n" " ")"
 [ "$n" = "lo " ] || { echo "interfaces: $n"; fail=1; }
-# 8. environment: nothing from the client, no host username, no secret-looking names
 if env | grep -q "RA_SELFTEST"; then echo "a client variable reached the container"; fail=1; fi
 if env | grep -Fqw -- "@LOCALUSER@"; then echo "the client user name appears in the environment"; fail=1; fi
 if env | grep -Fqw -- "@RUNNERUSER@"; then echo "the runner user name appears in the environment"; fail=1; fi
@@ -774,7 +772,7 @@ untouched "a trusted PATH directory the test user owns is refused"
 
 # Caller PATH entries and exported functions cannot replace security-relevant tools.
 hostile_marker="$work/hostile-tool-called"
-for cmd in ssh git stat rsync realpath find tar date mktemp; do
+for cmd in ssh git stat rsync realpath find tar date mktemp python3; do
     cat >"$repo/$cmd" <<EOF
 #!/usr/bin/env bash
 : >"$hostile_marker"
@@ -797,7 +795,7 @@ for hostile_path in "$repo:$PATH" ".:$PATH" ":$PATH"; do
     fi
     untouched "hostile caller PATH entry cannot replace trusted tools"
 done
-for cmd in ssh git stat rsync realpath find tar date mktemp; do
+for cmd in ssh git stat rsync realpath find tar date mktemp python3; do
     eval "$cmd() { : >\"\$hostile_marker\"; return 99; }"
     declare -fx "$cmd"
 done
@@ -812,7 +810,7 @@ else
         "exit $rc or an exported function ran"
 fi
 untouched "exported tool functions are removed"
-for cmd in ssh git stat rsync realpath find tar date mktemp; do
+for cmd in ssh git stat rsync realpath find tar date mktemp python3; do
     unset -f "$cmd"
     rm -f -- "$repo/$cmd"
 done
@@ -1067,10 +1065,15 @@ fi
 hostile_home="$work/hostile-home"
 mkdir -m 0700 -- "$hostile_home"
 printf 'proxy = "https://example.invalid"\n' >"$hostile_home/.curlrc"
+printf 'placeholder, not a key\n' >"$work/hostile-curl-key"
+chmod 0600 "$work/hostile-curl-key"
 printf '200\n' >"$work/fakebin/status"
 printf '0\n' >"$work/fakebin/fail"
 rm -f "$work/curl-called"
 HOME="$hostile_home" RA_DEV_ROOT="$DEV_ROOT" \
+    RA_RUNNER_HOST="ra-selftest-unresolvable.invalid" \
+    RA_RUNNER_USER="ra-selftest-stub" \
+    RA_RUNNER_KEY="$work/hostile-curl-key" \
     LD_PRELOAD="$work/not-a-library" LD_LIBRARY_PATH="$work/not-a-library-path" \
     HTTPS_PROXY="https://example.invalid" CURL_HOME="$hostile_home" \
     RA_REMOTE_ALLOW="$work/allow-empty" RA_SELFTEST_CURL_CODE=200 \
@@ -1920,7 +1923,7 @@ printf 'race canary\n' >"$race_source"
 printf '%s\n' "$race_source" >"$work/hardlink-source"
 printf '%s\n' "$race_target" >"$work/hardlink-target"
 RA_REMOTE_STATE="$race_state" \
-    R "$repo" -- true >/dev/null 2>"$work/e-hardlink-race"
+    R --snapshot-only "$repo" -- true >/dev/null 2>"$work/e-hardlink-race"
 rc=$?
 rm -f -- "$work/hardlink-source" "$work/hardlink-target"
 if [ "$rc" -eq 2 ] &&
@@ -2533,10 +2536,19 @@ printf '%s %s\n' "\$host" "\$verb" >>"\$dir/calls"
 rc() { if [ -s "\$dir/\$host.\$1" ]; then cat "\$dir/\$host.\$1"; else echo 0; fi; }
 case "\$verb" in
     put)
+        if [ -s "\$dir/\$host.put_hang" ]; then
+            exec sleep 30
+        fi
         wc -c >>"\$dir/\$host.bytes"
         [ -s "\$dir/\$host.putstate" ] && : >"\$dir/\$host.marker"
         code="\$(rc put)"
-        if [ -s "\$dir/\$host.putmsg" ]; then
+        if [ -s "\$dir/\$host.put_nl_flood" ]; then
+            dd if=/dev/zero bs=65537 count=1 2>/dev/null | tr '\0' '\n' >&2
+        elif [ -s "\$dir/\$host.put_nl_30k" ]; then
+            dd if=/dev/zero bs=30000 count=1 2>/dev/null | tr '\0' '\n' >&2
+        elif [ -s "\$dir/\$host.put_flood" ]; then
+            dd if=/dev/zero bs=65536 count=4 2>/dev/null | tr '\0' 'A' >&2
+        elif [ -s "\$dir/\$host.putmsg" ]; then
             cat "\$dir/\$host.putmsg" >&2
         elif [ "\$code" = 255 ]; then
             echo "ssh: connect to host \$host port 22: Connection refused" >&2
@@ -2546,9 +2558,44 @@ case "\$verb" in
     run | run2)
         printf '%s\n' "\$req" >"\$dir/\$host.runreq"
         echo "ran on \$host"
+        if [ -s "\$dir/\$host.run_flood" ]; then
+            dd if=/dev/zero bs=65536 count=4 2>/dev/null | tr '\0' 'A'
+            printf '\n'
+        elif [ -s "\$dir/\$host.run_nl_flood" ]; then
+            dd if=/dev/zero bs=10000 count=1 2>/dev/null | tr '\0' '\n'
+        fi
         exit "\$(rc run)"
         ;;
+    get)
+        if [ -s "\$dir/\$host.get_err_flood" ]; then
+            dd if=/dev/zero bs=65536 count=4 2>/dev/null | tr '\0' 'E' >&2
+            exit 0
+        fi
+        if [ -s "\$dir/\$host.get_flood" ]; then
+            dd if=/dev/zero bs=65536 count=8 2>/dev/null | tr '\0' 'Z'
+            exit 0
+        fi
+        if [ -s "\$dir/\$host.get_tar" ]; then
+            cat "\$dir/\$host.get_tar"
+            exit "\$(rc get)"
+        fi
+        exit "\$(rc get)"
+        ;;
     exists)
+        if [ -s "\$dir/\$host.exists_once" ]; then
+            once_code="\$(cat "\$dir/\$host.exists_once")"
+            rm -f -- "\$dir/\$host.exists_once"
+            exit "\$once_code"
+        fi
+        if [ -s "\$dir/\$host.exists_flood" ]; then
+            printf 'gone\n'
+            dd if=/dev/zero bs=65536 count=32 2>/dev/null | tr '\0' 'A'
+            exit 0
+        fi
+        if [ -s "\$dir/\$host.exists_out" ]; then
+            cat "\$dir/\$host.exists_out"
+            exit 0
+        fi
         if [ -s "\$dir/\$host.exists" ]; then exit "\$(cat "\$dir/\$host.exists")"; fi
         if [ -e "\$dir/\$host.marker" ]; then echo present; else echo gone; fi
         exit 0
@@ -2557,6 +2604,11 @@ case "\$verb" in
         code="\$(rc rm)"
         [ "\$code" = 0 ] && rm -f -- "\$dir/\$host.marker"
         exit "\$code"
+        ;;
+    raw-err-flood)
+        dd if=/dev/zero bs=65536 count=4 2>/dev/null | tr '\0' 'O'
+        dd if=/dev/zero bs=65536 count=4 2>/dev/null | tr '\0' 'E' >&2
+        exit 42
         ;;
     *) exit 0 ;;
 esac
@@ -2587,7 +2639,12 @@ be_setup() {
     : >"$be_fake/calls"
     for be_h in "$be_a" "$be_b"; do
         rm -f -- "$be_fake/$be_h.put" "$be_fake/$be_h.run" "$be_fake/$be_h.rm" "$be_fake/$be_h.putstate" \
-            "$be_fake/$be_h.putmsg" "$be_fake/$be_h.marker" "$be_fake/$be_h.bytes" "$be_fake/$be_h.exists"
+            "$be_fake/$be_h.putmsg" "$be_fake/$be_h.put_flood" "$be_fake/$be_h.put_nl_flood" \
+            "$be_fake/$be_h.put_nl_30k" "$be_fake/$be_h.put_hang" "$be_fake/$be_h.run_flood" \
+            "$be_fake/$be_h.run_nl_flood" "$be_fake/$be_h.get" "$be_fake/$be_h.get_tar" \
+            "$be_fake/$be_h.get_flood" "$be_fake/$be_h.get_err_flood" "$be_fake/$be_h.marker" \
+            "$be_fake/$be_h.bytes" "$be_fake/$be_h.exists" "$be_fake/$be_h.exists_once" \
+            "$be_fake/$be_h.exists_out" "$be_fake/$be_h.exists_flood"
     done
     be_case=$((be_case + 1))
     be_state="$work/be-state-$be_case"
@@ -3070,6 +3127,79 @@ else
     bad "backends: a key in a private directory, written as ~/..., is accepted" "exit $rc, calls $(be_calls)"
 fi
 
+# Single-runner RA_RUNNER_KEY ~/... expansion (#17): expands from the account home before
+# check_runner_fields tests [ -f "$key" ]; relative and ~other paths refuse before any connection.
+be_setup
+rm -f -- "$be_conf/order"
+mkdir -m 0700 -- "$be_home/kdir"
+cp -- "$work/be-key" "$be_home/kdir/single-key"
+chmod 0600 "$be_home/kdir/single-key"
+env HOME="$be_home" RA_DEV_ROOT="$DEV_ROOT" RA_REMOTE_STATE="$be_state" \
+    RA_RUNNER_HOST=single.example.invalid RA_RUNNER_USER=ra-single RA_RUNNER_KEY="~/kdir/single-key" \
+    "$be_bin" "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq 'single.example.invalid run' "$be_fake/calls"; then
+    ok "single-runner: RA_RUNNER_KEY written as ~/... expands before check_runner_fields and runs"
+else
+    bad "single-runner: RA_RUNNER_KEY written as ~/... expands before check_runner_fields and runs" "exit $rc, calls $(be_calls)"
+fi
+
+be_setup
+rm -f -- "$be_conf/order"
+mkdir -m 0700 -- "$be_home/kdir"
+cp -- "$work/be-key" "$be_home/kdir/single-key"
+chmod 0600 "$be_home/kdir/single-key"
+env HOME="$be_home" RA_DEV_ROOT="$DEV_ROOT" RA_REMOTE_STATE="$be_state" \
+    RA_RUNNER_HOST=single.example.invalid RA_RUNNER_USER=ra-single RA_RUNNER_KEY="~/kdir/single-key" \
+    "$be_bin" --probe >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fxq 'backend=default state=ready' "$work/be-out"; then
+    ok "single-runner: RA_RUNNER_KEY written as ~/... works with --probe"
+else
+    bad "single-runner: RA_RUNNER_KEY written as ~/... works with --probe" "exit $rc, out: $(tr '\n' '|' <"$work/be-out")"
+fi
+
+for bad_single_key in "kdir/single-key" "~other/single-key"; do
+    be_setup
+    rm -f -- "$be_conf/order"
+    mkdir -m 0700 -- "$be_home/kdir"
+    cp -- "$work/be-key" "$be_home/kdir/single-key"
+    chmod 0600 "$be_home/kdir/single-key"
+    (
+        cd "$be_home" || exit 1
+        env HOME="$be_home" RA_DEV_ROOT="$DEV_ROOT" RA_REMOTE_STATE="$be_state" \
+            RA_RUNNER_HOST=single.example.invalid RA_RUNNER_USER=ra-single RA_RUNNER_KEY="$bad_single_key" \
+            "$be_bin" "$repo" -- true
+    ) >"$work/be-out" 2>"$work/be-err"
+    rc=$?
+    if [ "$rc" -eq 2 ] && [ ! -s "$be_fake/calls" ]; then
+        ok "single-runner: RA_RUNNER_KEY '$bad_single_key' is refused with exit 2 before any connection"
+    else
+        bad "single-runner: RA_RUNNER_KEY '$bad_single_key' is refused with exit 2" "exit $rc, calls $(be_calls)"
+    fi
+done
+
+# Production single-runner ~/... expansion ignores a hostile caller HOME and resolves from passwd DB.
+patch_once "$ra_orig" "$work/single-orig" \
+    'BACKEND_DIR="$HOME/.config/ra-remote/backends"' \
+    "BACKEND_DIR=$work/no-such-backends"
+evil_single_home="$work/evil-single-home"
+evil_single_keyname="ra-selftest-evil-key-$sid"
+mkdir -p -- "$evil_single_home"
+chmod 0700 -- "$evil_single_home"
+cp -- "$work/be-key" "$evil_single_home/$evil_single_keyname"
+chmod 0600 "$evil_single_home/$evil_single_keyname"
+env -u RA_REMOTE_DENY -u RA_REMOTE_ALLOW HOME="$evil_single_home" \
+    RA_RUNNER_HOST=ra-selftest-unresolvable.invalid RA_RUNNER_USER=ra-selftest-stub \
+    RA_RUNNER_KEY="~/$evil_single_keyname" "$work/single-orig" --check-deny >"$work/be-out" 2>"$work/be-err"
+rc=$?
+rm -rf --one-file-system -- "$evil_single_home" "$work/single-orig"
+if [ "$rc" -eq 2 ] && grep -Fq 'RA_RUNNER key is not a file' "$work/be-err"; then
+    ok "single-runner: production RA_RUNNER_KEY ~/... uses the passwd account home, never caller HOME"
+else
+    bad "single-runner: production RA_RUNNER_KEY ~/... uses the passwd account home, never caller HOME" "exit $rc, stderr: $(tail -n 1 "$work/be-err")"
+fi
+
 # BR-11-01: production takes the account home from the account database. A hostile HOME with its
 # own backend list must change neither the backend list nor the control-file paths. A mutant
 # that keeps the caller's HOME must be caught (negative control).
@@ -3095,6 +3225,597 @@ else
     bad "home: a hostile HOME changes neither the backend list nor the control files" "production output: ${home_out:0:160}"
 fi
 rm -rf --one-file-system -- "$evil_home"
+
+# --probe (#17): read-only multi-backend status check without staging or echoing untrusted text.
+be_setup
+be_ra --probe >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fxq 'backend=backend-a state=ready' "$work/be-out" &&
+    grep -Fxq 'backend=backend-b state=ready' "$work/be-out" && ! grep -Fq ' put' "$be_fake/calls"; then
+    ok "probe: all ready backends report ready and exit 0"
+else
+    bad "probe: all ready backends report ready and exit 0" "exit $rc, out: $(tr '\n' '|' <"$work/be-out")"
+fi
+
+be_setup
+echo 255 >"$be_fake/$be_a.exists"
+be_ra --probe >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fxq 'backend=backend-a state=unreachable exit=255' "$work/be-out" &&
+    grep -Fxq 'backend=backend-b state=ready' "$work/be-out"; then
+    ok "probe: one unreachable and one ready reports both and exits 0"
+else
+    bad "probe: one unreachable and one ready reports both and exits 0" "exit $rc, out: $(tr '\n' '|' <"$work/be-out")"
+fi
+
+be_setup
+echo 255 >"$be_fake/$be_a.exists"
+echo 75 >"$be_fake/$be_b.exists"
+be_ra --probe >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 75 ] && grep -Fxq 'backend=backend-a state=unreachable exit=255' "$work/be-out" &&
+    grep -Fxq 'backend=backend-b state=busy exit=75' "$work/be-out"; then
+    ok "probe: unreachable plus busy exits 75"
+else
+    bad "probe: unreachable plus busy exits 75" "exit $rc, out: $(tr '\n' '|' <"$work/be-out")"
+fi
+
+be_setup
+echo 255 >"$be_fake/$be_a.exists"
+echo 255 >"$be_fake/$be_b.exists"
+be_ra --probe >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 255 ]; then
+    ok "probe: all backends unreachable exits 255"
+else
+    bad "probe: all backends unreachable exits 255" "exit $rc"
+fi
+
+be_setup
+printf 'evil\x1b[31m forged-output\n' >"$be_fake/$be_a.exists_out"
+echo 255 >"$be_fake/$be_b.exists"
+be_ra --probe >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 255 ] && grep -Fxq 'backend=backend-a state=unreachable exit=255' "$work/be-out" &&
+    ! grep -Fq 'forged-output' "$work/be-out"; then
+    ok "probe: unexpected stdout is classified unreachable and never echoed"
+else
+    bad "probe: unexpected stdout is classified unreachable and never echoed" "exit $rc, out: $(tr '\n' '|' <"$work/be-out")"
+fi
+
+be_setup
+be_ra --probe --backend backend-b >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fxq 'backend=backend-b state=ready' "$work/be-out" && ! grep -Fq "$be_a" "$be_fake/calls"; then
+    ok "probe: --probe --backend NAME checks only that backend"
+else
+    bad "probe: --probe --backend NAME checks only that backend" "exit $rc, calls $(be_calls)"
+fi
+
+be_setup
+rm -f -- "$be_conf/order"
+be_ra --probe >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fxq 'backend=default state=ready' "$work/be-out"; then
+    ok "probe: single-runner mode reports backend=default state=ready"
+else
+    bad "probe: single-runner mode reports backend=default state=ready" "exit $rc, out: $(tr '\n' '|' <"$work/be-out")"
+fi
+
+# R1-04: --probe is read-only locally too and creates no state directories when absent.
+be_setup
+probe_fresh_state="$work/probe-fresh-state"
+rm -rf --one-file-system -- "$probe_fresh_state"
+env HOME="$be_home" RA_DEV_ROOT="$DEV_ROOT" RA_REMOTE_STATE="$probe_fresh_state" \
+    RA_RUNNER_HOST=decoy.example.invalid RA_RUNNER_USER=ra-decoy RA_RUNNER_KEY="$work/be-key" \
+    "$be_bin" --probe >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fxq 'backend=backend-a state=ready' "$work/be-out" && [ ! -e "$probe_fresh_state" ]; then
+    ok "probe: read-only --probe leaves a nonexistent state directory absent"
+else
+    bad "probe: read-only --probe leaves a nonexistent state directory absent" "exit $rc, state=$(test -e "$probe_fresh_state" && echo created || echo absent)"
+fi
+
+# R1-03: --probe and preflight bound remote exists stdout so a runner flooding >1 MiB is rejected cleanly.
+be_setup
+echo 1 >"$be_fake/$be_a.exists_flood"
+echo 255 >"$be_fake/$be_b.exists"
+flood_start=$SECONDS
+be_ra --probe >"$work/be-out" 2>"$work/be-err"
+rc=$?
+flood_elapsed=$((SECONDS - flood_start))
+if [ "$rc" -eq 255 ] && [ "$flood_elapsed" -lt 5 ] &&
+    grep -Eq '^backend=backend-a state=unreachable exit=(141|255)$' "$work/be-out" &&
+    ! grep -Fq 'AAAA' "$work/be-out"; then
+    ok "probe: >1 MiB stdout flood is bounded, classified unreachable, and never echoed"
+else
+    bad "probe: >1 MiB stdout flood is bounded and classified unreachable" "exit $rc (${flood_elapsed}s), out: $(tr '\n' '|' <"$work/be-out")"
+fi
+
+be_setup
+echo 1 >"$be_fake/$be_a.exists_flood"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq "$be_b run" "$be_fake/calls" && ! grep -Fq "$be_a put" "$be_fake/calls" &&
+    be_log | grep -Fxq 'backend=backend-b'; then
+    ok "preflight: >1 MiB stdout flood on exists is bounded and fails over to the next backend"
+else
+    bad "preflight: >1 MiB stdout flood on exists fails over cleanly" "exit $rc, calls $(be_calls)"
+fi
+
+# --wait (#17): bounded wait on busy (exit 75), strict validation, never replays started jobs or cleanup-failed.
+for bad_wait in -1 abc 3601 "" 08 010 00; do
+    be_setup
+    be_ra --wait "$bad_wait" "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+    rc=$?
+    if [ "$rc" -eq 2 ] && [ ! -s "$be_fake/calls" ]; then
+        ok "wait: invalid --wait '$bad_wait' refuses with exit 2 before any connection"
+    else
+        bad "wait: invalid --wait '$bad_wait' refuses with exit 2" "exit $rc, calls $(be_calls)"
+    fi
+done
+be_setup
+be_ra --plan --wait 0 "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && [ ! -s "$be_fake/calls" ]; then
+    ok "wait: literal --wait 0 is accepted"
+else
+    bad "wait: literal --wait 0 is accepted" "exit $rc"
+fi
+be_setup
+be_ra --wait 5 --wait 10 "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 2 ] && [ ! -s "$be_fake/calls" ]; then
+    ok "wait: duplicate --wait refuses with exit 2 before any connection"
+else
+    bad "wait: duplicate --wait refuses with exit 2" "exit $rc"
+fi
+be_setup
+be_ra --plan --wait 15 "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Eq '^  wait +: 15s$' "$work/be-out" && [ ! -s "$be_fake/calls" ]; then
+    ok "wait: --plan --wait 15 prints wait and connects nowhere"
+else
+    bad "wait: --plan --wait 15 prints wait and connects nowhere" "exit $rc"
+fi
+be_setup
+echo 75 >"$be_fake/$be_a.exists_once"
+echo 75 >"$be_fake/$be_b.exists_once"
+be_ra --wait 10 "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq "$be_a run" "$be_fake/calls" && be_log | grep -Fxq 'backend=backend-a'; then
+    ok "wait: busy backends retried within --wait budget succeed once a slot opens"
+else
+    bad "wait: busy backends retried within --wait budget succeed once a slot opens" "exit $rc, calls $(be_calls)"
+fi
+be_setup
+echo 75 >"$be_fake/$be_a.exists"
+echo 75 >"$be_fake/$be_b.exists"
+be_ra --wait 1 "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 75 ] && grep -Fq 'wait budget (1s) expired' "$work/be-err" && [ ! -e "$be_fake/$be_a.bytes" ] &&
+    [ ! -e "$be_state/snapshot" ]; then
+    ok "wait: expiring --wait budget exits 75 before staging with nothing uploaded"
+else
+    bad "wait: expiring --wait budget exits 75 before staging with nothing uploaded" "exit $rc, stderr: $(tail -n 1 "$work/be-err")"
+fi
+
+# Early preflight before staging (#17): in multi-backend non-forced mode, offline (255) or busy (75)
+# backends fail fast before materializing or hashing the worktree (RA_REMOTE_CAP=1 would exit 2 if
+# materialize_committed_tree ran, and $be_state/snapshot would be created).
+be_setup
+echo 255 >"$be_fake/$be_a.exists"
+echo 255 >"$be_fake/$be_b.exists"
+RA_REMOTE_CAP=1 be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 255 ] && [ ! -e "$be_state/snapshot" ] && [ ! -e "$be_fake/$be_a.bytes" ] &&
+    [ ! -e "$be_fake/$be_b.bytes" ]; then
+    ok "early preflight: all backends unreachable exits 255 before staging or hashing"
+else
+    bad "early preflight: all backends unreachable exits 255 before staging or hashing" "exit $rc, snapshot=$(test -e "$be_state/snapshot" && echo present || echo absent)"
+fi
+
+be_setup
+echo 75 >"$be_fake/$be_a.exists"
+echo 255 >"$be_fake/$be_b.exists"
+RA_REMOTE_CAP=1 be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 75 ] && [ ! -e "$be_state/snapshot" ] && [ ! -e "$be_fake/$be_a.bytes" ]; then
+    ok "early preflight: busy primary plus unreachable fallback exits 75 before staging"
+else
+    bad "early preflight: busy primary plus unreachable fallback exits 75 before staging" "exit $rc, snapshot=$(test -e "$be_state/snapshot" && echo present || echo absent)"
+fi
+
+be_setup
+echo 75 >"$be_fake/$be_a.exists"
+echo 75 >"$be_fake/$be_b.exists"
+RA_REMOTE_CAP=1 be_ra --wait 1 "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 75 ] && grep -Fq 'wait budget (1s) expired' "$work/be-err" && [ ! -e "$be_state/snapshot" ]; then
+    ok "early preflight: --wait expiry when all backends stay busy exits 75 before staging"
+else
+    bad "early preflight: --wait expiry when all backends stay busy exits 75 before staging" "exit $rc, snapshot=$(test -e "$be_state/snapshot" && echo present || echo absent)"
+fi
+
+# Positive control: --snapshot-only skips early preflight and stages locally even when backends are down,
+# and a ready backend stages once ($be_state/snapshot created) with a single preflight call.
+be_setup
+echo 255 >"$be_fake/$be_a.exists"
+echo 255 >"$be_fake/$be_b.exists"
+be_ra --snapshot-only "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && [ -s "$work/be-out" ] && [ ! -s "$be_fake/calls" ] && [ -d "$be_state/snapshot" ]; then
+    ok "early preflight: --snapshot-only connects nowhere and stages locally even when backends are down"
+else
+    bad "early preflight: --snapshot-only connects nowhere and stages locally even when backends are down" "exit $rc, calls $(be_calls)"
+fi
+
+be_setup
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && [ -d "$be_state/snapshot" ] &&
+    [ "$(tr '\n' ',' <"$be_fake/calls")" = "$be_a exists,$be_a put,$be_a run,$be_a rm,$be_a exists," ]; then
+    ok "early preflight: ready backend runs one preflight call, stages once, and completes the job"
+else
+    bad "early preflight: ready backend runs one preflight call, stages once, and completes the job" "exit $rc, calls $(be_calls)"
+fi
+
+be_setup
+echo 255 >"$be_fake/$be_a.exists"
+be_ra --profile node "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && [ "$(be_log | head -n 1)" = "profile=node" ] &&
+    [ "$(be_log | grep -c '^profile=')" -eq 1 ] && be_log | grep -Fxq 'failover from=backend-a exit=255' &&
+    be_log | grep -Fxq 'backend=backend-b'; then
+    ok "early preflight: --profile node logs profile=node first and once across preflight failover"
+else
+    bad "early preflight: --profile node logs profile=node first and once across preflight failover" "exit $rc, log: $(be_log | tr '\n' ',')"
+fi
+be_setup
+echo 75 >"$be_fake/$be_a.put"
+echo 1 >"$be_fake/$be_a.putstate"
+echo 1 >"$be_fake/$be_a.rm"
+be_ra --wait 10 "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 75 ] && ! grep -Fq "$be_b" "$be_fake/calls" && be_log | grep -Fxq 'cleanup-failed from=backend-a'; then
+    ok "wait: cleanup-failed never retries even when --wait is set"
+else
+    bad "wait: cleanup-failed never retries even when --wait is set" "exit $rc, calls $(be_calls)"
+fi
+be_setup
+echo 75 >"$be_fake/$be_a.run"
+be_ra --wait 10 "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 75 ] && [ "$(grep -c "$be_a put" "$be_fake/calls")" -eq 1 ] && ! grep -Fq "$be_b" "$be_fake/calls"; then
+    ok "wait: a job whose command returned 75 is never replayed even when --wait is set"
+else
+    bad "wait: a job whose command returned 75 is never replayed" "exit $rc, calls $(be_calls)"
+fi
+
+# R1-02: if Backend A returned 75 on preflight, and Backend B accepted preflight (gone) then
+# failed upload with 255 (with confirmed cleanup), do NOT wait/retry and return 255 (not 75).
+be_setup
+echo 75 >"$be_fake/$be_a.exists"
+echo 255 >"$be_fake/$be_b.put"
+echo 1 >"$be_fake/$be_b.putstate"
+r102_start=$SECONDS
+be_ra --wait 10 "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+r102_elapsed=$((SECONDS - r102_start))
+if [ "$rc" -eq 255 ] && [ "$r102_elapsed" -lt 5 ] &&
+    [ "$(grep -c "$be_a exists" "$be_fake/calls")" -eq 1 ] &&
+    [ "$(grep -c "$be_b put" "$be_fake/calls")" -eq 1 ] &&
+    grep -Fq "$be_b rm" "$be_fake/calls" && [ ! -e "$be_fake/$be_b.marker" ]; then
+    ok "wait: A preflight 75 plus B upload 255 does not wait or retry and exits 255"
+else
+    bad "wait: A preflight 75 plus B upload 255 does not wait or retry and exits 255" "exit $rc (${r102_elapsed}s), calls $(be_calls)"
+fi
+
+# Positive control for R1-02: A preflight 75 plus B upload 75 (with confirmed cleanup) DOES wait and retry.
+be_setup
+echo 75 >"$be_fake/$be_a.exists_once"
+echo 75 >"$be_fake/$be_b.put"
+echo 1 >"$be_fake/$be_b.putstate"
+be_ra --wait 10 "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq "$be_b rm" "$be_fake/calls" && grep -Fq "$be_a run" "$be_fake/calls" &&
+    be_log | grep -Fxq 'backend=backend-a'; then
+    ok "wait: A preflight 75 plus B upload 75 with confirmed cleanup waits and succeeds on retry"
+else
+    bad "wait: A preflight 75 plus B upload 75 with confirmed cleanup waits and succeeds on retry" "exit $rc, calls $(be_calls)"
+fi
+
+# R2-01: 3-backend failover (A=preflight 75, B=gone then upload 255 with confirmed cleanup,
+# C=preflight 75) under --wait 10 must NOT wait/retry and must exit 255 (not 75).
+be_setup
+be_c=backend-c.example.invalid
+printf 'backend-a\nbackend-b\nbackend-c\n' >"$be_conf/order"
+printf 'host %s\nuser ra-selftest-stub\nkey %s\n' "$be_c" "$work/be-key" >"$be_conf/backend-c"
+chmod 0600 "$be_conf/order" "$be_conf/backend-c"
+rm -f -- "$be_fake/$be_c.put" "$be_fake/$be_c.run" "$be_fake/$be_c.rm" "$be_fake/$be_c.putstate" \
+    "$be_fake/$be_c.putmsg" "$be_fake/$be_c.put_flood" "$be_fake/$be_c.put_hang" "$be_fake/$be_c.marker" \
+    "$be_fake/$be_c.bytes" "$be_fake/$be_c.exists" "$be_fake/$be_c.exists_once" \
+    "$be_fake/$be_c.exists_out" "$be_fake/$be_c.exists_flood"
+echo 75 >"$be_fake/$be_a.exists"
+echo 255 >"$be_fake/$be_b.put"
+echo 1 >"$be_fake/$be_b.putstate"
+echo 75 >"$be_fake/$be_c.exists"
+r201_start=$SECONDS
+be_ra --wait 10 "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+r201_elapsed=$((SECONDS - r201_start))
+if [ "$rc" -eq 255 ] && [ "$r201_elapsed" -lt 5 ] &&
+    [ "$(grep -c "$be_a exists" "$be_fake/calls")" -eq 1 ] &&
+    [ "$(grep -c "$be_b put" "$be_fake/calls")" -eq 1 ] &&
+    grep -Fq "$be_b rm" "$be_fake/calls" && [ ! -e "$be_fake/$be_b.marker" ] &&
+    [ "$(grep -c "$be_c exists" "$be_fake/calls")" -eq 1 ] &&
+    ! grep -Fq "$be_c put" "$be_fake/calls"; then
+    ok "wait: 3-backend A preflight 75, B upload 255 (cleaned), C preflight 75 does not wait and exits 255"
+else
+    bad "wait: 3-backend A preflight 75, B upload 255 (cleaned), C preflight 75 exits 255" "exit $rc (${r201_elapsed}s), calls $(be_calls)"
+fi
+rm -f -- "$be_fake/$be_c.exists"
+
+# R2-02: flooding put (>128 KiB stderr/stdout) bounds remote_out/log and fails cleanly (never succeeds).
+be_setup
+echo 1 >"$be_fake/$be_a.put_flood"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+r202_log_bytes="$(be_log | wc -c)"
+if [ "$rc" -eq 1 ] && [ "$r202_log_bytes" -gt 0 ] && [ "$r202_log_bytes" -le 66048 ] &&
+    ! grep -Fq "$be_a run" "$be_fake/calls" && ! grep -Fq "$be_b" "$be_fake/calls" &&
+    grep -Fq 'exceeded 65536-byte cap' "$work/be-err" && grep -Fq "$be_a rm" "$be_fake/calls"; then
+    ok "put: >128 KiB flood during put bounds the log (<=64 KiB remote text) and fails cleanly"
+else
+    bad "put: >128 KiB flood during put bounds the log and fails cleanly" "exit $rc, log_bytes=$r202_log_bytes, calls $(be_calls)"
+fi
+
+# R2-02: flooding put that also exits 75 fails closed without failing over to backend-b.
+be_setup
+echo 1 >"$be_fake/$be_a.put_flood"
+echo 75 >"$be_fake/$be_a.put"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+r202_log_bytes="$(be_log | wc -c)"
+if [ "$rc" -eq 1 ] && [ "$r202_log_bytes" -gt 0 ] && [ "$r202_log_bytes" -le 66048 ] &&
+    ! grep -Fq "$be_b" "$be_fake/calls" && grep -Fq 'exceeded 65536-byte cap' "$work/be-err"; then
+    ok "put: >128 KiB flood exiting 75 fails closed without failover"
+else
+    bad "put: >128 KiB flood exiting 75 fails closed without failover" "exit $rc, log_bytes=$r202_log_bytes, calls $(be_calls)"
+fi
+
+# R2-02: hung put is terminated by UPLOAD_TIMEOUT (exit 124) and cleaned up; tested with a 2s patched copy.
+be_setup
+patch_once "$be_bin" "$work/ra-remote-be-ut" 'UPLOAD_TIMEOUT=300' 'UPLOAD_TIMEOUT=2'
+echo 1 >"$be_fake/$be_a.put_hang"
+r202_hang_start=$SECONDS
+env HOME="$be_home" RA_DEV_ROOT="$DEV_ROOT" RA_REMOTE_STATE="$be_state" \
+    RA_RUNNER_HOST=decoy.example.invalid RA_RUNNER_USER=ra-decoy RA_RUNNER_KEY="$work/be-key" \
+    "$work/ra-remote-be-ut" "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+r202_hang_elapsed=$((SECONDS - r202_hang_start))
+rm -f -- "$work/ra-remote-be-ut"
+if [ "$rc" -eq 124 ] && [ "$r202_hang_elapsed" -lt 10 ] &&
+    ! grep -Fq "$be_a run" "$be_fake/calls" && ! grep -Fq "$be_b" "$be_fake/calls" &&
+    grep -Fq 'upload timed out after 2s' "$work/be-err" && grep -Fq "$be_a rm" "$be_fake/calls"; then
+    ok "put: hung upload is killed by UPLOAD_TIMEOUT (exit 124 in ${r202_hang_elapsed}s) and cleaned up"
+else
+    bad "put: hung upload is killed by UPLOAD_TIMEOUT (exit 124)" "exit $rc (${r202_hang_elapsed}s), calls $(be_calls)"
+fi
+
+# R3-03: 65,537-newline flood during put bounds formatted log bytes (<=64 KiB, not ~576 KiB) and fails closed.
+be_setup
+echo 1 >"$be_fake/$be_a.put_nl_flood"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+r303_log_bytes="$(be_log | wc -c)"
+if [ "$rc" -eq 1 ] && [ "$r303_log_bytes" -gt 0 ] && [ "$r303_log_bytes" -le 65536 ] &&
+    ! grep -Fq "$be_a run" "$be_fake/calls" && ! grep -Fq "$be_b" "$be_fake/calls" &&
+    be_log | grep -Fxq 'remote-log-truncated cap=65536' &&
+    grep -Fq 'exceeded 65536-byte cap' "$work/be-err" && grep -Fq "$be_a rm" "$be_fake/calls"; then
+    ok "put: 65537-newline flood bounds formatted log bytes (${r303_log_bytes}<=65536) and fails closed"
+else
+    bad "put: 65537-newline flood bounds formatted log bytes (<=65536) and fails closed" "exit $rc, log_bytes=$r303_log_bytes, calls $(be_calls)"
+fi
+
+# R3-03: 30,000-newline output (below 65,536 raw bytes, ~270 KiB formatted) bounds formatted log and fails closed.
+be_setup
+echo 1 >"$be_fake/$be_a.put_nl_30k"
+be_ra "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+r303_30k_bytes="$(be_log | wc -c)"
+if [ "$rc" -eq 1 ] && [ "$r303_30k_bytes" -gt 0 ] && [ "$r303_30k_bytes" -le 65536 ] &&
+    ! grep -Fq "$be_a run" "$be_fake/calls" && be_log | grep -Fxq 'remote-log-truncated cap=65536'; then
+    ok "put: 30000-newline output (under raw cap, over formatted cap) bounds log (${r303_30k_bytes}<=65536) and fails closed"
+else
+    bad "put: 30000-newline output bounds formatted log and fails closed" "exit $rc, log_bytes=$r303_30k_bytes, calls $(be_calls)"
+fi
+
+# R3-01: oversized run output caps local log bytes, writes truncation marker, warns on stderr, and preserves exit code.
+be_setup
+patch_once "$be_bin" "$work/ra-remote-be-runlog" 'RUN_LOG_CAP=10485760' 'RUN_LOG_CAP=4096'
+echo 1 >"$be_fake/$be_a.run_flood"
+echo 42 >"$be_fake/$be_a.run"
+env HOME="$be_home" RA_DEV_ROOT="$DEV_ROOT" RA_REMOTE_STATE="$be_state" \
+    RA_RUNNER_HOST=decoy.example.invalid RA_RUNNER_USER=ra-decoy RA_RUNNER_KEY="$work/be-key" \
+    "$work/ra-remote-be-runlog" "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+r301_log_bytes="$(be_log | wc -c)"
+r301_out_bytes="$(wc -c <"$work/be-out")"
+if [ "$rc" -eq 42 ] && [ "$r301_log_bytes" -gt 0 ] && [ "$r301_log_bytes" -le 4096 ] &&
+    [ "$r301_out_bytes" -ge 262144 ] &&
+    be_log | grep -Fxq 'remote-log-truncated cap=4096' &&
+    grep -Fq 'exceeded 4096-byte local log cap' "$work/be-err"; then
+    ok "run: oversized output caps local log (${r301_log_bytes}<=4096), marks truncation, and preserves exit 42"
+else
+    bad "run: oversized output caps local log and preserves exit 42" "exit $rc, log_bytes=$r301_log_bytes, out_bytes=$r301_out_bytes, stderr=$(tail -n 2 "$work/be-err" | tr '\n' '|')"
+fi
+
+# R3-01: newline-heavy run flood also obeys the formatted local log byte cap.
+be_setup
+echo 1 >"$be_fake/$be_a.run_nl_flood"
+env HOME="$be_home" RA_DEV_ROOT="$DEV_ROOT" RA_REMOTE_STATE="$be_state" \
+    RA_RUNNER_HOST=decoy.example.invalid RA_RUNNER_USER=ra-decoy RA_RUNNER_KEY="$work/be-key" \
+    "$work/ra-remote-be-runlog" "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+r301_nl_bytes="$(be_log | wc -c)"
+rm -f -- "$work/ra-remote-be-runlog"
+if [ "$rc" -eq 0 ] && [ "$r301_nl_bytes" -gt 0 ] && [ "$r301_nl_bytes" -le 4096 ] &&
+    be_log | grep -Fxq 'remote-log-truncated cap=4096'; then
+    ok "run: newline-heavy flood caps formatted local log bytes (${r301_nl_bytes}<=4096)"
+else
+    bad "run: newline-heavy flood caps formatted local log bytes" "exit $rc, log_bytes=$r301_nl_bytes"
+fi
+
+# R3-02: --fetch bounds downloaded archive size (FETCH_CAP), rejects sparse/oversized archives, and bounds get stderr.
+be_setup
+patch_once "$be_bin" "$work/ra-remote-be-fetch" 'FETCH_CAP=268435456' 'FETCH_CAP=65536'
+be_fetch_src="$work/be-fetch-src"
+be_fetch_out="$work/be-fetched"
+mkdir -p -- "$be_fetch_src/out"
+printf 'ok-result\n' >"$be_fetch_src/out/result.txt"
+tar -C "$be_fetch_src" -cf "$be_fake/$be_a.get_tar" out/result.txt
+rm -rf --one-file-system -- "$be_fetch_out"
+env HOME="$be_home" RA_DEV_ROOT="$DEV_ROOT" RA_REMOTE_STATE="$be_state" \
+    RA_RUNNER_HOST=decoy.example.invalid RA_RUNNER_USER=ra-decoy RA_RUNNER_KEY="$work/be-key" \
+    "$work/ra-remote-be-fetch" --fetch out/result.txt --fetch-to "$be_fetch_out" "$repo" -- true \
+    >"$work/be-out" 2>"$work/be-err"
+rc=$?
+r302_mode="$(stat -c %a -- "$be_fetch_out/out/result.txt" 2>/dev/null || true)"
+if [ "$rc" -eq 0 ] && [ "$(cat "$be_fetch_out/out/result.txt" 2>/dev/null)" = "ok-result" ] &&
+    [ "$r302_mode" = 600 ] && [ -z "$(find "$be_state/stage" -maxdepth 1 -name '*.results.tar' -print -quit 2>/dev/null)" ]; then
+    ok "fetch: valid allowlisted archive within FETCH_CAP extracts with mode 600 and cleans up temp tar"
+else
+    bad "fetch: valid allowlisted archive within FETCH_CAP extracts cleanly" "exit $rc, mode=$r302_mode, stderr=$(tail -n 2 "$work/be-err" | tr '\n' '|')"
+fi
+
+# R3-02: oversized get stdout (>FETCH_CAP) fails closed (exit 1), removes archive, and extracts nothing.
+be_setup
+echo 1 >"$be_fake/$be_a.get_flood"
+rm -rf --one-file-system -- "$be_fetch_out"
+env HOME="$be_home" RA_DEV_ROOT="$DEV_ROOT" RA_REMOTE_STATE="$be_state" \
+    RA_RUNNER_HOST=decoy.example.invalid RA_RUNNER_USER=ra-decoy RA_RUNNER_KEY="$work/be-key" \
+    "$work/ra-remote-be-fetch" --fetch out/result.txt --fetch-to "$be_fetch_out" "$repo" -- true \
+    >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 1 ] && [ ! -e "$be_fetch_out/out/result.txt" ] &&
+    [ -z "$(find "$be_state/stage" -maxdepth 1 -name '*.results.tar' -print -quit 2>/dev/null)" ] &&
+    grep -Fq 'results archive exceeded 65536-byte cap' "$work/be-err" &&
+    be_log | grep -Fxq 'fetch-refused reason=archive-size-cap cap=65536'; then
+    ok "fetch: oversized get stdout (>FETCH_CAP) fails closed, removes archive, and extracts nothing"
+else
+    bad "fetch: oversized get stdout (>FETCH_CAP) fails closed and extracts nothing" "exit $rc, stderr=$(tail -n 3 "$work/be-err" | tr '\n' '|')"
+fi
+
+# R3-02: tiny sparse tar archive expanding past FETCH_CAP is rejected and extracts nothing.
+be_setup
+truncate -s 1048576 "$be_fetch_src/out/result.txt"
+tar --format=posix --sparse -C "$be_fetch_src" -cf "$be_fake/$be_a.get_tar" out/result.txt
+rm -rf --one-file-system -- "$be_fetch_out"
+env HOME="$be_home" RA_DEV_ROOT="$DEV_ROOT" RA_REMOTE_STATE="$be_state" \
+    RA_RUNNER_HOST=decoy.example.invalid RA_RUNNER_USER=ra-decoy RA_RUNNER_KEY="$work/be-key" \
+    "$work/ra-remote-be-fetch" --fetch out/result.txt --fetch-to "$be_fetch_out" "$repo" -- true \
+    >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 1 ] && [ ! -e "$be_fetch_out/out/result.txt" ] &&
+    [ -z "$(find "$be_state/stage" -maxdepth 1 -name '*.results.tar' -print -quit 2>/dev/null)" ] &&
+    be_log | grep -Fxq 'fetch-refused reason=invalid-archive'; then
+    ok "fetch: sparse tar archive expanding past FETCH_CAP is rejected and extracts nothing"
+else
+    bad "fetch: sparse tar archive expanding past FETCH_CAP is rejected" "exit $rc, stderr=$(tail -n 3 "$work/be-err" | tr '\n' '|')"
+fi
+
+# R3-02: oversized get stderr (>REMOTE_OUT_CAP) bounds formatted log, fails closed, and extracts nothing.
+be_setup
+echo 1 >"$be_fake/$be_a.get_err_flood"
+rm -rf --one-file-system -- "$be_fetch_out"
+env HOME="$be_home" RA_DEV_ROOT="$DEV_ROOT" RA_REMOTE_STATE="$be_state" \
+    RA_RUNNER_HOST=decoy.example.invalid RA_RUNNER_USER=ra-decoy RA_RUNNER_KEY="$work/be-key" \
+    "$work/ra-remote-be-fetch" --fetch out/result.txt --fetch-to "$be_fetch_out" "$repo" -- true \
+    >"$work/be-out" 2>"$work/be-err"
+rc=$?
+r302_err_log_bytes="$(be_log | wc -c)"
+if [ "$rc" -eq 1 ] && [ "$r302_err_log_bytes" -le 66048 ] && [ ! -e "$be_fetch_out/out/result.txt" ] &&
+    be_log | grep -Fxq 'fetch-refused reason=stderr-size-cap cap=65536'; then
+    ok "fetch: oversized get stderr bounds log (${r302_err_log_bytes}<=66048), fails closed, and extracts nothing"
+else
+    bad "fetch: oversized get stderr bounds log and fails closed" "exit $rc, log_bytes=$r302_err_log_bytes, stderr=$(tail -n 3 "$work/be-err" | tr '\n' '|')"
+fi
+
+# F1-01: failed multi-member fetch extraction must preserve any pre-existing destination file and leave no temp files.
+be_setup
+printf 'new-a\n' >"$be_fetch_src/out/result.txt"
+printf 'new-b\n' >"$be_fetch_src/out/second.txt"
+tar -C "$be_fetch_src" -cf "$be_fake/$be_a.get_tar" out/result.txt out/second.txt
+rm -rf --one-file-system -- "$be_fetch_out"
+mkdir -p -- "$be_fetch_out/out"
+printf 'keep-original\n' >"$be_fetch_out/out/result.txt"
+ln -s /dev/null "$be_fetch_out/out/second.txt"
+env HOME="$be_home" RA_DEV_ROOT="$DEV_ROOT" RA_REMOTE_STATE="$be_state" \
+    RA_RUNNER_HOST=decoy.example.invalid RA_RUNNER_USER=ra-decoy RA_RUNNER_KEY="$work/be-key" \
+    "$work/ra-remote-be-fetch" --fetch out/result.txt --fetch out/second.txt --fetch-to "$be_fetch_out" "$repo" -- true \
+    >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 1 ] && [ "$(cat "$be_fetch_out/out/result.txt" 2>/dev/null)" = "keep-original" ] &&
+    [ -z "$(find "$be_fetch_out/out" -maxdepth 1 -name '.ra-fetch-*.tmp' -print -quit 2>/dev/null)" ] &&
+    be_log | grep -Fxq 'fetch-refused reason=invalid-archive'; then
+    ok "fetch: failed multi-member extraction preserves pre-existing destination file and cleans up staged temps"
+else
+    bad "fetch: failed multi-member extraction preserves pre-existing destination file" "exit $rc, content=$(cat "$be_fetch_out/out/result.txt" 2>/dev/null)"
+fi
+
+# O1-01: non-zero get exit code after a passing run fails closed (exit 1, never exit 0).
+be_setup
+echo 1 >"$be_fake/$be_a.get"
+rm -rf --one-file-system -- "$be_fetch_out"
+env HOME="$be_home" RA_DEV_ROOT="$DEV_ROOT" RA_REMOTE_STATE="$be_state" \
+    RA_RUNNER_HOST=decoy.example.invalid RA_RUNNER_USER=ra-decoy RA_RUNNER_KEY="$work/be-key" \
+    "$work/ra-remote-be-fetch" --fetch out/result.txt --fetch-to "$be_fetch_out" "$repo" -- true \
+    >"$work/be-out" 2>"$work/be-err"
+rc=$?
+rm -f -- "$work/ra-remote-be-fetch"
+rm -rf --one-file-system -- "$be_fetch_src" "$be_fetch_out"
+if [ "$rc" -eq 1 ] && grep -Fq 'could not fetch results' "$work/be-err"; then
+    ok "fetch: non-zero get exit fails closed (exit 1) after passing run"
+else
+    bad "fetch: non-zero get exit fails closed after passing run" "exit $rc, stderr=$(tail -n 3 "$work/be-err" | tr '\n' '|')"
+fi
+
+# B1-01: --raw bounds runner stdout and stderr to REMOTE_OUT_CAP (65536 bytes) and preserves exit code.
+be_setup
+be_ra --raw raw-err-flood >"$work/be-out" 2>"$work/be-err"
+rc=$?
+raw_out_bytes="$(wc -c <"$work/be-out")"
+raw_err_bytes="$(wc -c <"$work/be-err")"
+if [ "$rc" -eq 42 ] && [ "$raw_out_bytes" -eq 65536 ] && [ "$raw_err_bytes" -eq 65536 ]; then
+    ok "raw: stdout and stderr floods are bounded to REMOTE_OUT_CAP (65536 each) and preserve exit 42"
+else
+    bad "raw: stdout and stderr floods are bounded to REMOTE_OUT_CAP and preserve exit 42" "exit $rc, out_bytes=$raw_out_bytes, err_bytes=$raw_err_bytes"
+fi
+
+# Maintenance --job-exists uses remote_exists: >1 MiB stdout flood is bounded and never echoed.
+be_setup
+echo 1 >"$be_fake/$be_a.exists_flood"
+je_start=$SECONDS
+be_ra --job-exists 0123456789abcdef >"$work/be-out" 2>"$work/be-err"
+rc=$?
+je_elapsed=$((SECONDS - je_start))
+if [ "$rc" -ne 0 ] && [ "$je_elapsed" -lt 5 ] && ! grep -Fq 'AAAA' "$work/be-out"; then
+    ok "job-exists: >1 MiB stdout flood is bounded (${je_elapsed}s), refused, and never echoed"
+else
+    bad "job-exists: >1 MiB stdout flood is bounded and never echoed" "exit $rc (${je_elapsed}s), out_bytes=$(wc -c <"$work/be-out")"
+fi
+
+# --check-allow (#17): reports path entries when present.
+printf 'ChiefGyk3D/example-private\n%s\n' "$repo" >"$work/allow-with-path"
+chmod 0600 "$work/allow-with-path"
+RA_REMOTE_ALLOW="$work/allow-with-path" R --check-allow >"$work/oa-path" 2>"$work/ea-path"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq '(1 repo entries, 1 path entries)' "$work/oa-path"; then
+    ok "privacy gate: --check-allow reports both repo and path entry counts"
+else
+    bad "privacy gate: --check-allow reports both repo and path entry counts" "exit $rc, out: $(cat "$work/oa-path")"
+fi
 
 rm -rf --one-file-system -- "$be_home"
 
