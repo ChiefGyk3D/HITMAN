@@ -7,6 +7,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
   schedule:
     - cron: '0 6 * * 1'   # weekly, so new advisories surface and the full Python matrix runs
   workflow_dispatch:
@@ -29,7 +30,7 @@ jobs:
       docs-only: ${{ steps.c.outputs.docs-only }}
     steps:
       - id: c
-        uses: ChiefGyk3D/git-your-ship-together/.github/actions/classify-changes@9564b0f9c644483801be38fc774b64358a36245c # v1.46.0
+        uses: ChiefGyk3D/git-your-ship-together/.github/actions/classify-changes@e85dfdb833b891c86bd9c401ff138d365d7cea20 # v1.47.0
         with:
           docs-only-patterns: |
             *.md
@@ -45,22 +46,22 @@ jobs:
   shell:
     needs: classify
     if: needs.classify.outputs.docs-only != 'true'
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/bash-ci.yml@9564b0f9c644483801be38fc774b64358a36245c # v1.46.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/bash-ci.yml@e85dfdb833b891c86bd9c401ff138d365d7cea20 # v1.47.0
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: read    # declared by bash-ci.yml (classify); GitHub requires caller parity
     with:
-      paths: "bladerunner/client"
+      paths: "bladerunner/client"   # intentionally scoped to client; bladerunner/runner shellcheck cleanup tracked separately
       workflow-lint: false   # python-ci already runs actionlint and zizmor over .github/workflows
       egress-policy: block
 
   python:
     needs: classify
     if: needs.classify.outputs.docs-only != 'true'
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@9564b0f9c644483801be38fc774b64358a36245c # v1.46.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@e85dfdb833b891c86bd9c401ff138d365d7cea20 # v1.47.0
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: read    # declared by python-ci.yml (classify); GitHub requires caller parity
       id-token: write        # declared by python-ci.yml (OIDC); GitHub requires caller parity
     with:
       python-versions: '["3.12", "3.13", "3.14"]'
@@ -72,12 +73,12 @@ jobs:
       egress-policy: block
 
   security:
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/security.yml@9564b0f9c644483801be38fc774b64358a36245c # v1.46.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/security.yml@e85dfdb833b891c86bd9c401ff138d365d7cea20 # v1.47.0
     permissions:
       contents: read
-      security-events: write
-      pull-requests: write
-      id-token: write
+      security-events: write # CodeQL, gitleaks, and Semgrep SARIF uploads
+      pull-requests: write   # dependency-review PR failure summary comment (also satisfies classify read)
+      id-token: write        # declared by security.yml (OIDC); GitHub requires caller parity
     with:
       advanced-security: "true"
       gitleaks-upload-sarif: true
@@ -90,7 +91,7 @@ jobs:
     name: CI green
     if: always()
     needs: [classify, shell, python, security]
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/ci-gate.yml@9564b0f9c644483801be38fc774b64358a36245c # v1.46.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/ci-gate.yml@e85dfdb833b891c86bd9c401ff138d365d7cea20 # v1.47.0
     permissions: {}
     with:
       needs-json: ${{ toJSON(needs) }}

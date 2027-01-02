@@ -1,0 +1,20 @@
+name: Require linked issue
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+  merge_group:
+
+permissions: {}
+
+concurrency:
+  group: require-linked-issue-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linked-issue:
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/require-linked-issue.yml@e85dfdb833b891c86bd9c401ff138d365d7cea20 # v1.47.0
+    permissions: {}
+    with:
+      exempt-authors: "dependabot[bot]"
+      egress-policy: block

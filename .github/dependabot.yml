@@ -10,8 +10,15 @@ updates:
     cooldown:
       default-days: 7
     groups:
+      gyst:
+        patterns:
+          - "ChiefGyk3D/git-your-ship-together"
+          - "ChiefGyk3D/git-your-ship-together/*"
       actions:
         patterns: ["*"]
+        exclude-patterns:
+          - "ChiefGyk3D/git-your-ship-together"
+          - "ChiefGyk3D/git-your-ship-together/*"
     labels: [dependencies, github-actions]
   - package-ecosystem: pip
     directory: /
