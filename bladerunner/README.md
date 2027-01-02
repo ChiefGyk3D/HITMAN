@@ -25,7 +25,8 @@ bladerunner/client/ra-remote [OPTIONS] WORKTREE -- COMMAND [ARG...]
 | `--profile NAME` | *(none)* | Run via the `run2` verb in a fixed allowlisted profile (`py311`, `py312`, `py313`, `node`, or `visual`). Cannot be combined with `--py` or `--visual`. |
 | `--py V` | `3.13` | Python version (`3.11`, `3.12`, or `3.13`) for the legacy `run` verb. |
 | `--visual` | off | Expose the container's Chromium wrapper (`RA_CHROMIUM`) on the legacy `run` verb. |
-| `--no-deps` | off | Skip Phase 1 dependency installation. |
+| `--no-deps` | off | Skip Phase 1 dependency installation (`DEPS=0`). Cannot be combined with `--no-editable`. |
+| `--no-editable` | off | Install dependencies in Phase 1 without an editable project install (`DEPS=2`). Allowed with `--profile` (including `--profile node`). Cannot be combined with `--no-deps` or repeated (exit `2`). Older runners that only accept `DEPS` in `0\|1` fail closed with exit `2` (no retry, failover, or fallback to `DEPS=1`). |
 | `--with-uncommitted` | off | Include dirty and untracked files (verified by inode, device, size, mtime, and SHA-256) in addition to committed `HEAD` blobs. |
 | `--snapshot-only` | off | Stage locally, print the `.ra-remote-manifest`, and make no network connection. |
 | `--plan` | off | Print what would be staged and executed without connecting. |
@@ -74,7 +75,7 @@ bladerunner/client/ra-remote [OPTIONS] WORKTREE -- COMMAND [ARG...]
 
 Every Bladerunner job runs inside rootless Podman in two distinct phases:
 
-1. **Phase 1 (Networked Dependency Install):** Has network access (constrained by host nftables egress rules) and mounts the source tree read-only. Installs hash-pinned Python wheels or runs `npm ci --ignore-scripts` into the job's dependency directory. Never executes the user's job command.
+1. **Phase 1 (Networked Dependency Install):** Has network access (constrained by host nftables egress rules) and mounts the source tree read-only. Installs hash-pinned Python wheels or runs `npm ci --ignore-scripts` into the job's dependency directory. Never executes the user's job command. Over the forced-command wire protocol (`run` and `run2`), `DEPS=1` is the default full dependency install, `DEPS=0` (`--no-deps`) skips Phase 1, and `DEPS=2` (`--no-editable`) installs dependencies without an editable install of the project itself (older runners that only accept `0|1` reject `DEPS=2` fail-closed with exit `2`).
 2. **Phase 2 (Offline Execution):** Runs the job command with `--network none`, `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--userns=keep-id`, and configured CPU, memory, PID, and tmpfs limits.
 
 The `run2` verb selects one of five root-built, digest-pinned profile images (`py311`, `py312`, `py313`, `node`, `visual`) built by `bladerunner/runner/laptop/11-install-profiles.sh` from `bladerunner/runner/profiles/Containerfile.*` and `bladerunner/runner/tools.toml`.

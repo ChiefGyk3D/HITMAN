@@ -854,5 +854,134 @@ check "phase2: dangling symlink pyproject.toml did not run the job command" test
 rc_is "phase2: missing ra-build-requires helper fails closed (exit 127)" 127 p2_run d200000000000009 p2_tool_only P2_HELPER="$T/no-such-helper"
 check "phase2: missing helper did not run the job command" test ! -e "$T/p2-cmd-ran"
 
+# ======================= 6. DEPS=2 (--no-editable) on run (HITMAN#19) ========================================
+BASE13="$(new_base deps2)"
+D2STUB="$T/d2-stub"
+mkdir -p "$D2STUB"
+cat >"$D2STUB/timeout" <<'EOF'
+#!/bin/sh
+while [ "${1#--}" != "$1" ]; do shift; done
+shift
+exec "$@"
+EOF
+cat >"$D2STUB/uv" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >>"$T/d2-uv.log"
+if [ "\$1" = venv ]; then
+    venv_dir=""
+    for arg in "\$@"; do venv_dir="\$arg"; done
+    mkdir -p "\$venv_dir/bin"
+    printf '#!/bin/sh\nexit 0\n' >"\$venv_dir/bin/python"
+    chmod +x "\$venv_dir/bin/python"
+fi
+exit 0
+EOF
+cat >"$D2STUB/ra-build-requires" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >>"$T/d2-br.log"
+exec "$RUNNER_DIR/ra-build-requires" "\$@"
+EOF
+cat >"$D2STUB/podman" <<EOF
+#!/bin/sh
+if [ "\$1" = rm ]; then exit 0; fi
+printf '%s\n' "\$*" >>"$T/d2-podman.log"
+job_src="" job_deps="" cmd_file="" script="" ra_py=""
+while [ "\$#" -gt 0 ]; do
+    case "\$1" in
+    -v)
+        case "\$2" in
+        *:/job/src:ro) job_src="\${2%:/job/src:ro}" ;;
+        *:/job/src:rw) job_src="\${2%:/job/src:rw}" ;;
+        *:/job/deps:rw) job_deps="\${2%:/job/deps:rw}" ;;
+        *:/run/ra-command:ro) cmd_file="\${2%:/run/ra-command:ro}" ;;
+        esac
+        shift 2
+        ;;
+    -e)
+        case "\$2" in
+        RA_PY=*) ra_py="\${2#RA_PY=}" ;;
+        esac
+        shift 2
+        ;;
+    -c)
+        script="\$2"
+        shift 2
+        ;;
+    *)
+        shift
+        ;;
+    esac
+done
+[ -n "\$script" ] || { echo "d2-stub: missing bash -c script" >&2; exit 99; }
+scratch="$T/d2-scratch"
+rm -rf -- "\$scratch"
+mkdir -p -- "\$scratch"
+rewritten="\$(printf '%s' "\$script" | sed \
+    -e "s|/job/src|\$job_src|g" \
+    -e "s|/job/deps|\$job_deps|g" \
+    -e "s|/scratch|\$scratch|g" \
+    -e "s|/run/ra-command|\$cmd_file|g" \
+    -e "s|/usr/local/bin/ra-build-requires|$D2STUB/ra-build-requires|g" \
+    -e "s|/usr/local/bin/uv|$D2STUB/uv|g")"
+RA_PY="\$ra_py" exec bash -c "\$rewritten"
+EOF
+chmod +x "$D2STUB/timeout" "$D2STUB/uv" "$D2STUB/ra-build-requires" "$D2STUB/podman"
+
+d2_pkg_setup() {
+    cat >"$1/pyproject.toml" <<'EOF'
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sample-pkg"
+version = "0.1.0"
+EOF
+    printf 'from setuptools import setup\nsetup()\n' >"$1/setup.py"
+    printf 'pytest==8.3.5 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000\n' >"$1/requirements-dev.txt"
+}
+
+d2_run() { # id deps_flag
+    local id="$1" dflag="$2" b64
+    new_job "$BASE13" "$id"
+    d2_pkg_setup "$BASE13/jobs/$id/src"
+    rm -f "$T/d2-uv.log" "$T/d2-br.log" "$T/d2-podman.log" "$T/d2-cmd-ran"
+    : >"$T/d2-uv.log"
+    : >"$T/d2-br.log"
+    : >"$T/d2-podman.log"
+    b64="$(printf 'touch "%s/d2-cmd-ran"\n' "$T" | base64 -w0)"
+    env PATH="$D2STUB:$STUB:$PATH" RA_BASE="$BASE13" RA_ADMISSION_CONFIG="$NOCONFIG" \
+        SSH_ORIGINAL_COMMAND="run $id 3.12 1 1g 30 0 $dflag $b64" bash "$EP"
+}
+
+# Positive control: DEPS=1 invokes ra-build-requires in phase 1 and editable install in phase 2.
+rc_is "deps=1 control: package repo runs both phases and exits 0" 0 d2_run d300000000000001 1
+check "deps=1 control: phase 1 created venv" grep -Fq -- "venv --no-config" "$T/d2-uv.log"
+check "deps=1 control: phase 1 installed requirements-dev.txt" grep -Fq -- "--require-hashes --only-binary :all: -r" "$T/d2-uv.log"
+check "deps=1 control: ra-build-requires ran in phase 1 and phase 2" bash -c '[ "$(wc -l <"$1")" -eq 2 ]' _ "$T/d2-br.log"
+check "deps=1 control: phase 2 ran editable install" grep -Fq -- "--no-build-isolation --no-deps --no-index -e ." "$T/d2-uv.log"
+check "deps=1 control: job command ran" test -e "$T/d2-cmd-ran"
+
+# DEPS=2 on run: phase 1 installs requirements-dev.txt and skips ra-build-requires; phase 2 skips -e . even on a package repo.
+rc_is "deps=2: package repo runs both phases and exits 0" 0 d2_run d300000000000002 2
+check "deps=2: phase 1 ran with network and phase 2 ran without network" bash -c \
+    'grep -q -- "--network pasta" "$1" && grep -q -- "--network none" "$1"' _ "$T/d2-podman.log"
+check "deps=2: phase 1 created venv" grep -Fq -- "venv --no-config" "$T/d2-uv.log"
+check "deps=2: phase 1 installed requirements-dev.txt with hashes" grep -Fq -- "--require-hashes --only-binary :all: -r" "$T/d2-uv.log"
+check "deps=2: phase 1 did not install build-requirements.txt" bash -c '! grep -Fq -- "build-requirements.txt" "$1"' _ "$T/d2-uv.log"
+check "deps=2: neither phase 1 nor phase 2 invoked ra-build-requires" test ! -s "$T/d2-br.log"
+check "deps=2: phase 2 skipped editable install even on a package repo" bash -c '! grep -Fq -- " -e ." "$1"' _ "$T/d2-uv.log"
+check "deps=2: job command ran" test -e "$T/d2-cmd-ran"
+
+# Negative / fail-closed tests for invalid DEPS values on run.
+for bad_deps in 3 -1 abc 02 20; do
+    rc_is "deps=$bad_deps on run: refused with exit 2" 2 d2_run d300000000000003 "$bad_deps"
+    outcase "deps=$bad_deps on run: refusal message names deps flag" "refused: deps flag"
+    check "deps=$bad_deps on run: podman was never called" test ! -s "$T/d2-podman.log"
+    check "deps=$bad_deps on run: job command did not run" test ! -e "$T/d2-cmd-ran"
+done
+new_job "$BASE13" d300000000000004
+rc_is "deps empty on run: refused with exit 2" 2 ep "$BASE13" "run d300000000000004 3.12 1 1g 30 0  $(printf 'exit 0\n' | base64 -w0)"
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

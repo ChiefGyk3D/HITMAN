@@ -3817,6 +3817,103 @@ else
     bad "privacy gate: --check-allow reports both repo and path entry counts" "exit $rc, out: $(cat "$work/oa-path")"
 fi
 
+# --no-editable (#19): sends DEPS=2 over run and run2, reflects deps=2 in --plan,
+# rejects --no-deps combinations and duplicates fail-closed before any connection,
+# and fails closed when an older runner rejects DEPS=2 with exit 2.
+be_setup
+be_ra --no-editable "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && [[ "$(be_req)" =~ ^run\ [a-f0-9]{16}\ 3\.13\ 8\ 32g\ 3600\ 0\ 2\ ${want_b64}$ ]]; then
+    ok "no-editable: run sends DEPS=2 over the wire protocol"
+else
+    bad "no-editable: run sends DEPS=2 over the wire protocol" "exit $rc, request: $(be_req)"
+fi
+
+for prof in py311 py312 py313 node visual; do
+    be_setup
+    be_ra --profile "$prof" --no-editable --cpus 2 --memory 4g --timeout 60 "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+    rc=$?
+    if [ "$rc" -eq 0 ] && [[ "$(be_req)" =~ ^run2\ [a-f0-9]{16}\ ${prof}\ 2\ 4g\ 60\ 2\ ${want_b64}$ ]] &&
+        be_log | grep -Fxq "profile=$prof"; then
+        ok "no-editable: --profile $prof --no-editable sends run2 with DEPS=2"
+    else
+        bad "no-editable: --profile $prof --no-editable sends run2 with DEPS=2" "exit $rc, request: $(be_req)"
+    fi
+done
+
+be_setup
+be_ra --plan --no-editable "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] &&
+    grep -Fxq '  limits      : cpus=8 memory=32g timeout=3600s python=3.13 deps=2 visual=0' "$work/be-out" &&
+    grep -Fxq '  deps mode   : no-editable (DEPS=2)' "$work/be-out" && [ ! -s "$be_fake/calls" ]; then
+    ok "no-editable: --plan reflects deps=2 and no-editable mode without connecting"
+else
+    bad "no-editable: --plan reflects deps=2 and no-editable mode without connecting" "exit $rc, out: $(tr '\n' '|' <"$work/be-out")"
+fi
+
+be_setup
+be_ra --plan --profile node --no-editable "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] &&
+    grep -Fxq '  limits      : cpus=8 memory=32g timeout=3600s deps=2 profile=node' "$work/be-out" &&
+    grep -Fxq '  deps mode   : no-editable (DEPS=2)' "$work/be-out" && [ ! -s "$be_fake/calls" ]; then
+    ok "no-editable: --plan --profile node --no-editable reflects deps=2 without connecting"
+else
+    bad "no-editable: --plan --profile node --no-editable reflects deps=2 without connecting" "exit $rc, out: $(tr '\n' '|' <"$work/be-out")"
+fi
+
+be_setup
+be_ra --help >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq -- '--no-editable' "$work/be-out" && grep -Fq 'DEPS=2' "$work/be-out"; then
+    ok "no-editable: --help documents --no-editable and DEPS=2"
+else
+    bad "no-editable: --help documents --no-editable and DEPS=2" "exit $rc"
+fi
+
+be_setup
+be_ra --no-editable --no-deps "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 2 ] && [ ! -s "$be_fake/calls" ] && grep -Fq 'cannot be combined with --no-deps' "$work/be-err"; then
+    ok "no-editable: --no-editable --no-deps refuses with exit 2 before any connection"
+else
+    bad "no-editable: --no-editable --no-deps refuses with exit 2 before any connection" "exit $rc, calls $(be_calls), err: $(cat "$work/be-err")"
+fi
+
+be_setup
+be_ra --no-deps --no-editable "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 2 ] && [ ! -s "$be_fake/calls" ] && grep -Fq 'cannot be combined with --no-deps' "$work/be-err"; then
+    ok "no-editable: --no-deps --no-editable refuses with exit 2 before any connection"
+else
+    bad "no-editable: --no-deps --no-editable refuses with exit 2 before any connection" "exit $rc, calls $(be_calls), err: $(cat "$work/be-err")"
+fi
+
+be_setup
+be_ra --no-editable --no-editable "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 2 ] && [ ! -s "$be_fake/calls" ] && grep -Fq -- '--no-editable given twice' "$work/be-err"; then
+    ok "no-editable: duplicate --no-editable refuses with exit 2 before any connection"
+else
+    bad "no-editable: duplicate --no-editable refuses with exit 2 before any connection" "exit $rc, calls $(be_calls), err: $(cat "$work/be-err")"
+fi
+
+# Negative: an older runner that only accepts DEPS in 0|1 returns exit 2 on DEPS=2;
+# ra-remote fails closed with exit 2, never retries as busy, never fails over, and never falls back to DEPS=1.
+be_setup
+echo 2 >"$be_fake/$be_a.run"
+be_ra --wait 10 --no-editable "$repo" -- true >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 2 ] &&
+    [[ "$(be_req)" =~ ^run\ [a-f0-9]{16}\ 3\.13\ 8\ 32g\ 3600\ 0\ 2\ ${want_b64}$ ]] &&
+    [ "$(grep -c "$be_a run" "$be_fake/calls")" -eq 1 ] &&
+    ! grep -Fq "$be_b" "$be_fake/calls" && grep -Fq "$be_a rm" "$be_fake/calls"; then
+    ok "no-editable: older runner rejecting DEPS=2 with exit 2 fails closed without retry, failover, or fallback"
+else
+    bad "no-editable: older runner rejecting DEPS=2 with exit 2 fails closed" "exit $rc, calls $(be_calls), req $(be_req)"
+fi
+
 rm -rf --one-file-system -- "$be_home"
 
 # 8. cleanup: every job directory this run made is gone on the runner

@@ -12,11 +12,16 @@
 #                                    twice that size plus a fixed overhead instead of the ceiling
 #   run    ID PY CPUS MEM SECS VIS DEPS B64
 #                                    install deps (network, optional) then run the command
-#                                    (no network) in the rootless container
+#                                    (no network) in the rootless container. DEPS is 0 (no install),
+#                                    1 (install requirements-dev.txt, build-requires, npm lockfiles,
+#                                    and editable install in phase 2 when package), or 2 (install
+#                                    requirements-dev.txt and npm lockfiles without build-requires;
+#                                    skip editable install unconditionally in phase 2)
 #   run2   ID PROFILE CPUS MEM SECS DEPS B64
-#                                    the same two phases in a per-profile image. PROFILE is exactly one of
-#                                    py311 py312 py313 node visual, matched by exact string; the image comes
-#                                    from the root-owned /etc/ra-runner/profile-images, never from the caller
+#                                    the same two phases in a per-profile image (DEPS is 0, 1, or 2).
+#                                    PROFILE is exactly one of py311 py312 py313 node visual, matched
+#                                    by exact string; the image comes from the root-owned
+#                                    /etc/ra-runner/profile-images, never from the caller
 #   get    ID RELPATH...             tar the named result files to stdout
 #   canary ID | canary-rm ID         selftest only: plant or remove two empty marker files named
 #                                    .ra-canary-ID in the runner's home and base directory
@@ -723,7 +728,7 @@ run | run2)
     [[ $mem =~ ^([1-9]|[1-5][0-9]|6[0-4])g$ ]] || die "refused: memory 1g..64g"
     [[ $secs =~ ^[0-9]{1,4}$ ]] && [ "$secs" -ge 5 ] && [ "$secs" -le 7200 ] || die "refused: timeout 5..7200"
     [[ $vis =~ ^[01]$ ]] || die "refused: visual flag"
-    [[ $deps =~ ^[01]$ ]] || die "refused: deps flag"
+    [[ $deps =~ ^[012]$ ]] || die "refused: deps flag"
     # Length first, then a class with no counted repetition (see re_chars above).
     { [ "${#b64}" -ge 4 ] && [ "${#b64}" -le 6000 ] && [[ $b64 =~ ^[A-Za-z0-9+/=]+$ ]]; } || die "refused: bad command encoding"
     [ "$(free_gb)" -ge "$MIN_FREE_GB" ] || die "disk low: less than ${MIN_FREE_GB} GB free" 75
@@ -836,11 +841,15 @@ run | run2)
     phase2_args=(-v "$job/src:/job/src:rw" -v "$job/deps:/job/deps:rw"
         -v "$command_file:/run/ra-command:ro" --workdir /job/src)
 
-    if [ "$deps" -eq 1 ]; then
+    if [ "$deps" -eq 1 ] || [ "$deps" -eq 2 ]; then
         [ ! -L "$job/deps" ] || die "refused: unsafe deps directory"
         rm -rf --one-file-system -- "$job/deps"
         mkdir -m 0700 -- "$job/deps"
-        echo "ra-runner: phase 1 (dependencies, network on, wheels only)" >&2
+        if [ "$deps" -eq 2 ]; then
+            echo "ra-runner: phase 1 (dependencies, network on, wheels only, no editable)" >&2
+        else
+            echo "ra-runner: phase 1 (dependencies, network on, wheels only)" >&2
+        fi
         deps_pre='set -euo pipefail
 /usr/bin/mkdir -p /scratch/home /scratch/tmp /scratch/manifests'
         deps_py='if [ -f /job/src/requirements-dev.txt ] || [ -f /job/src/pyproject.toml ]; then
@@ -849,13 +858,16 @@ fi
 if [ -f /job/src/requirements-dev.txt ]; then
   /usr/bin/cp /job/src/requirements-dev.txt /scratch/manifests/requirements-dev.txt
   /usr/local/bin/uv pip install --no-config --python /job/deps/venv/bin/python --require-hashes --only-binary :all: -r /scratch/manifests/requirements-dev.txt
-fi
+fi'
+        if [ "$deps" -eq 1 ]; then
+            deps_py+='
 if [ -f /job/src/pyproject.toml ]; then
   /usr/local/bin/ra-build-requires /job/src/pyproject.toml > /scratch/manifests/build-requirements.txt
   if [ -s /scratch/manifests/build-requirements.txt ]; then
     /usr/local/bin/uv pip install --no-config --python /job/deps/venv/bin/python --only-binary :all: -r /scratch/manifests/build-requirements.txt
   fi
 fi'
+        fi
         deps_npm='if [ -f /job/src/package-lock.json ]; then
   /usr/bin/mkdir -p /job/deps/root
   /usr/bin/cp /job/src/package.json /job/src/package-lock.json /job/deps/root/
@@ -907,7 +919,7 @@ if { [ -e /job/src/pyproject.toml ] || [ -L /job/src/pyproject.toml ]; } && [ -x
   fi
 fi
 exec bash /run/ra-command'
-    if [ "$kind" = node ]; then
+    if [ "$kind" = node ] || [ "$deps" -eq 2 ]; then
         phase2_setup='set -euo pipefail
 mkdir -p /scratch/home /scratch/tmp
 cd /job/src
