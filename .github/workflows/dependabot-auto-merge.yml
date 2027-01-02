@@ -5,14 +5,14 @@ permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   auto-merge:
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/dependabot-auto-merge.yml@9564b0f9c644483801be38fc774b64358a36245c # v1.46.0
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/dependabot-auto-merge.yml@e85dfdb833b891c86bd9c401ff138d365d7cea20 # v1.47.0
     permissions:
-      contents: write
-      pull-requests: write
+      contents: write        # enable auto-merge on verified Dependabot PRs
+      pull-requests: write   # read Dependabot metadata and manage PR auto-merge state
     with:
       egress-policy: block
