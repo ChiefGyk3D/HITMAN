@@ -232,6 +232,33 @@ new_job
 : >"$T/podman.log"
 rc_is "run2 py312 deps=0: exits 0" 0 ep "run2 $JOB_ID py312 1 1g 5 0 $B64"
 check "run2 py312 deps=0: only the no-network phase ran" bash -c '[ "$(grep -c "^run " "$1")" -eq 1 ] && grep -q -- "--network none" "$1"' _ "$T/podman.log"
+# deps=2: phase 1 installs requirements-dev.txt/npm without ra-build-requires; phase 2 skips editable install
+new_job
+: >"$T/podman.log"
+rc_is "run2 py312 deps=2: exits 0" 0 ep "run2 $JOB_ID py312 2 4g 60 2 $B64"
+check "run2 py312 deps=2: both phases ran with the recorded image ID" bash -c \
+    '[ "$(grep -c -- "$1 /bin/bash -c\|$1 bash -c" "$2")" -eq 2 ]' _ "$I312" "$T/podman.log"
+check "run2 py312 deps=2: phase 1 has network and phase 2 has none" bash -c \
+    'grep -q -- "--network pasta" "$1" && grep -q -- "--network none" "$1"' _ "$T/podman.log"
+check "run2 py312 deps=2: phase 1 creates venv and installs requirements-dev.txt with hashes" bash -c \
+    'grep -Fq -- "uv venv --no-config" "$1" && grep -Fq -- "--require-hashes --only-binary :all:" "$1"' _ "$T/podman.log"
+check "run2 py312 deps=2: no ra-build-requires, no build-requirements.txt, no editable install" bash -c \
+    '! grep -Eq "ra-build-requires|build-requirements\.txt| -e \." "$1"' _ "$T/podman.log"
+check "run2 py312 deps=2: no npm step" bash -c '! grep -q "npm ci" "$1"' _ "$T/podman.log"
+new_job
+: >"$T/podman.log"
+rc_is "run2 node deps=2: exits 0" 0 ep "run2 $JOB_ID node 2 4g 60 2 $B64"
+check "run2 node deps=2: both phases ran with the recorded node image ID" bash -c \
+    '[ "$(grep -c -- "$1 /bin/bash -c\|$1 bash -c" "$2")" -eq 2 ]' _ "$INODE" "$T/podman.log"
+check "run2 node deps=2: phase 1 runs npm ci --ignore-scripts" log_has "npm ci --ignore-scripts"
+check "run2 node deps=2: no uv, Python, ra-build-requires, or editable install" bash -c \
+    '! grep -Eq "uv venv|RA_PY=|uv pip install|ra-build-requires| -e \." "$1"' _ "$T/podman.log"
+new_job
+: >"$T/podman.log"
+rc_is "run2 visual deps=2: exits 0" 0 ep "run2 $JOB_ID visual 2 4g 60 2 $B64"
+check "run2 visual deps=2: phase 1 installs Python hashes and npm ci, skips ra-build-requires" bash -c \
+    'grep -Fq -- "--require-hashes --only-binary :all:" "$1" && grep -Fq -- "npm ci --ignore-scripts" "$1" && ! grep -Eq "ra-build-requires|build-requirements\.txt| -e \." "$1"' _ "$T/podman.log"
+check "run2 visual deps=2: phase 2 sets RA_CHROMIUM" log_has "RA_CHROMIUM=/usr/local/bin/ra-chromium"
 
 # ======================= 2b. the root-owned image store (round 3) ===========================================
 env_all_conf() { # every podman call of the last request carried the root-owned storage configuration
@@ -577,7 +604,10 @@ rc_is "run2: cpus 08 refused" 2 ep "run2 $CID py311 08 1g 5 0 $B64"
 rc_is "run2: memory 65g refused" 2 ep "run2 $CID py311 1 65g 5 0 $B64"
 rc_is "run2: timeout 4 refused" 2 ep "run2 $CID py311 1 1g 4 0 $B64"
 rc_is "run2: timeout 7201 refused" 2 ep "run2 $CID py311 1 1g 7201 0 $B64"
-rc_is "run2: deps flag 2 refused" 2 ep "run2 $CID py311 1 1g 5 2 $B64"
+rc_is "run2: deps flag 3 refused" 2 ep "run2 $CID py311 1 1g 5 3 $B64"
+rc_is "run2: deps flag -1 refused" 2 ep "run2 $CID py311 1 1g 5 -1 $B64"
+rc_is "run2: deps flag abc refused" 2 ep "run2 $CID py311 1 1g 5 abc $B64"
+rc_is "run2: deps flag 02 refused" 2 ep "run2 $CID py311 1 1g 5 02 $B64"
 rc_is "run2: bad command encoding refused" 2 ep "run2 $CID py311 1 1g 5 0 AA-A"
 rc_is "run2: 7 arguments refused (usage)" 2 ep "run2 $CID py311 1 1g 5 $B64"
 rc_is "run2: 9 arguments refused (the old shape)" 2 ep "run2 $CID py311 1 1g 5 0 0 $B64"

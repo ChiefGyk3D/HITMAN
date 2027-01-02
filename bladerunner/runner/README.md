@@ -84,10 +84,22 @@ installer-written `/etc/ra-runner/admission.defaults` marker is present; that ma
 choice to use the compiled values above. The marker path is fixed, not selected from the environment. The
 marker and every directory in its resolved parent chain must be root-owned and not group or other writable.
 
-When dependencies are enabled, phase 1 has network access. If `package-lock.json` exists at the repository
-root or under `worker/`, it runs `npm ci --ignore-scripts` using the matching copied `package.json` and
-lockfile. Phase 2 can then run `npm test` without network access. Lifecycle scripts remain disabled during
-installation.
+When dependencies are enabled (`DEPS=1` or `DEPS=2` on `run` or `run2`), phase 1 has network access. If
+`package-lock.json` exists at the repository root or under `worker/`, it runs `npm ci --ignore-scripts`
+using the matching copied `package.json` and lockfile. Phase 2 can then run `npm test` without network
+access. Lifecycle scripts remain disabled during installation.
+
+The `DEPS` flag on both `run` and `run2` accepts `0`, `1`, or `2` and fails closed with exit 2 on any other
+value (older runners accepting only `0|1` likewise fail closed with exit 2 when sent `2`):
+
+- `DEPS=0`: skip phase 1 and run phase 2 only.
+- `DEPS=1`: phase 1 creates the venv, installs `requirements-dev.txt` (hash-pinned wheels), resolves and
+  installs `[build-system]` requirements via `ra-build-requires`, and installs npm lockfiles where applicable;
+  phase 2 runs an editable install (`uv pip install --no-build-isolation --no-deps --no-index -e .`) when
+  `ra-build-requires --is-package` reports a Python package.
+- `DEPS=2`: phase 1 creates the venv and installs `requirements-dev.txt` (and npm lockfiles where applicable)
+  just like `DEPS=1`, but skips `ra-build-requires`; phase 2 skips the editable install unconditionally, even
+  when the repository has `[build-system]`, `[project]`, or `setup.py`.
 
 ## Layout
 
