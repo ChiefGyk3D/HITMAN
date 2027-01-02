@@ -32,11 +32,13 @@ bladerunner/client/ra-remote [OPTIONS] WORKTREE -- COMMAND [ARG...]
 | `--fetch RELPATH` | *(none)* | Copy a result path (relative to worktree) back after execution; repeatable. |
 | `--fetch-to DIR` | per-job dir | Destination directory for fetched files. |
 | `--backend NAME` | ordered list | Force one backend from `~/.config/ra-remote/backends/` and disable failover. |
+| `--wait SECS` | `0` | Wait up to `SECS` (`0..3600`) in bounded steps and retry from the first backend when every reachable backend answers busy (exit `75`) before a job begins (on preflight or after confirmed upload cleanup). Never retries after an upload succeeds or after `cleanup-failed`. |
 
 ### Maintenance Flags
 
+- `--probe`: Read-only, data-free availability check (`exists 0000000000000000`, 8s timeout) across configured backends in order (or the single runner labeled `default`, or only `NAME` when combined with `--backend NAME`), without creating local state directories, staging files, or echoing remote output. Prints one sanitized line per backend (`backend=NAME state=ready`, `backend=NAME state=busy exit=75`, or `backend=NAME state=unreachable exit=CODE`) and exits `0` if any backend is ready, `75` if none are ready and at least one is busy, or `255` if none are reachable.
 - `--check-deny`: Validate `/etc/ra-remote/deny` (or fallback) and print entry counts.
-- `--check-allow`: Validate `/etc/ra-remote/allow` (or fallback) and print entry counts.
+- `--check-allow`: Validate `/etc/ra-remote/allow` (or fallback) and print entry counts (including `allow_paths`).
 - `--job-exists ID`: Query the runner and print `present` or `gone`.
 - `--raw "REQUEST"`: Send one raw forced-command request with stdin closed.
 

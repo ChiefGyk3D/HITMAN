@@ -5,9 +5,9 @@
 # inside a rootless, no-network container, and bring back the exit code.
 #
 #   ra-remote [--timeout SECS] [--cpus N] [--memory Ng] [--visual]
-#             [--py 3.11|3.12|3.13] [--profile NAME] [--no-deps] [--fetch RELPATH]...
-#             [--fetch-to DIR] [--with-uncommitted] [--snapshot-only] [--plan]
-#             WORKTREE -- COMMAND [ARG...]
+#             [--py 3.11|3.12|3.13] [--profile NAME] [--wait SECS] [--no-deps]
+#             [--fetch RELPATH]... [--fetch-to DIR] [--with-uncommitted]
+#             [--snapshot-only] [--plan] WORKTREE -- COMMAND [ARG...]
 #
 #   ra-remote --timeout 3600 --cpus 8 --memory 32g ~/.local/share/reach-around-dev/agents/NNN-main \
 #       -- scripts/gate.sh
@@ -23,11 +23,13 @@
 #                    run2 request; a runner without run2 refuses (intended). Cannot be combined
 #                    with --py or --visual (exit 2). Any other name refuses (exit 2) before any
 #                    connection. --plan prints it; the job log gets one line, profile=NAME.
+#   --wait SECS      wait up to SECS (0..3600) while runners are busy (exit 75)   (0)
 #   --no-deps        skip phase 1 (the networked, hash-pinned dependency install)
 #   --fetch REL      copy one result file (path relative to the worktree) back; repeatable
 #   --fetch-to DIR   where fetched files land (default: a per-job dir under the state dir)
 #   --plan           print what would be sent and run; connect nowhere
 #   --backend NAME   force one backend from the backend list (unknown NAME: exit 2)
+#   --probe          check configured backends (read-only); exit 0, 75 or 255
 #
 # Environment (required, never stored in this file):
 #   RA_RUNNER_HOST   ssh config alias of the runner, defined by the owner in ~/.ssh/config
@@ -102,7 +104,8 @@
 # it cannot repair a shell whose startup environment has already run. Such a
 # hostile same-user environment is in the same accepted class described above.
 #
-# Maintenance calls used by ra-remote-selftest:
+# Maintenance calls used by ra-remote-selftest and harness probes:
+#   ra-remote --probe               check each configured backend (read-only); exit 0 ready, 75 busy, 255 unreachable
 #   ra-remote --check-deny          validate the deny file and print its entry counts
 #   ra-remote --check-allow         validate the allow file and print its entry count
 #   ra-remote --job-exists ID       print present or gone
@@ -357,13 +360,9 @@ if [ "$list_mode" -eq 0 ]; then
     : "${RA_RUNNER_HOST:?set RA_RUNNER_HOST to the ssh config alias of the runner}"
     : "${RA_RUNNER_KEY:?set RA_RUNNER_KEY to the pinned key path}"
     : "${RA_RUNNER_USER:?set RA_RUNNER_USER to the runner account name}"
-    [[ $RA_RUNNER_HOST =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "RA_RUNNER_HOST must be an ssh alias"
-    [[ $RA_RUNNER_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "RA_RUNNER_USER is not a valid account name"
-    [ -f "$RA_RUNNER_KEY" ] || die "RA_RUNNER_KEY is not a file"
-    case "$(stat -c %a "$RA_RUNNER_KEY")" in
-        400 | 600) ;;
-        *) die "RA_RUNNER_KEY must be mode 600 or 400" ;;
-    esac
+    case "$RA_RUNNER_KEY" in \~/*) RA_RUNNER_KEY="$HOME/${RA_RUNNER_KEY#\~/}" ;; esac
+    [[ $RA_RUNNER_KEY == /* ]] || die "RA_RUNNER key must be an absolute path or start with ~/"
+    check_runner_fields "$RA_RUNNER_HOST" "$RA_RUNNER_USER" "$RA_RUNNER_KEY" "RA_RUNNER"
 fi
 
 # The dev folders are fixed (no environment input). Each that exists is resolved; a worktree
@@ -417,16 +416,18 @@ state_chain_check() {
         [ -n "$p" ] || p=/
     done
 }
-STATE_IN="${RA_REMOTE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/ra-remote}"
-state_chain_check "$STATE_IN"
-mkdir -p -- "$STATE_IN"
-state_chain_check "$STATE_IN"
-exec {STATE_FD}<"$STATE_IN" || die "state directory missing"
-# The descriptor must be the directory the chain check named (same device and inode).
-[ "$(stat -Lc '%d:%i' -- "/proc/$$/fd/$STATE_FD")" = "$(stat -c '%d:%i' -- "$STATE_IN")" ] ||
-    die "refused: the state directory was replaced while it was opened"
-STATE="/proc/$$/fd/$STATE_FD"
-mkdir -p -- "$STATE/stage" "$STATE/logs" "$STATE/results"
+init_state_dir() {
+    STATE_IN="${RA_REMOTE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/ra-remote}"
+    state_chain_check "$STATE_IN"
+    mkdir -p -- "$STATE_IN"
+    state_chain_check "$STATE_IN"
+    exec {STATE_FD}<"$STATE_IN" || die "state directory missing"
+    # The descriptor must be the directory the chain check named (same device and inode).
+    [ "$(stat -Lc '%d:%i' -- "/proc/$$/fd/$STATE_FD")" = "$(stat -c '%d:%i' -- "$STATE_IN")" ] ||
+        die "refused: the state directory was replaced while it was opened"
+    STATE="/proc/$$/fd/$STATE_FD"
+    mkdir -p -- "$STATE/stage" "$STATE/logs" "$STATE/results"
+}
 
 # build_ssh: the ssh command line for the runner currently selected (RA_RUNNER_*).
 SSH=()
@@ -440,8 +441,12 @@ build_ssh() {
 }
 [ "$list_mode" -eq 1 ] || build_ssh
 
-# runner REQUEST...: one request to the forced command.
-runner() { "${SSH[@]}" "$RA_RUNNER_HOST" "$*"; }
+# Fixed timeouts and remote-to-local byte caps. No environment override.
+UPLOAD_TIMEOUT=300
+FETCH_TIMEOUT=300
+REMOTE_OUT_CAP=65536
+RUN_LOG_CAP=10485760
+FETCH_CAP=268435456
 
 # ---- privacy gate: private repos and private folders never go ------------
 # Threat model: this gate defends against accidental disclosure of private
@@ -785,7 +790,7 @@ be_cur=-1 be_forced=0 be_count=0
 backend_file_ok() {
     local fd="$1" path="$2" uid mode dir_mode
     uid="$(stat -Lc %u -- "/proc/self/fd/$fd" 2>/dev/null || true)"
-    [ "$uid" = "$(id -u)" ] || die "backend file is not owned by you: $path"
+    [ "$uid" = "$EUID" ] || die "backend file is not owned by you: $path"
     mode="$(stat -Lc %a -- "/proc/self/fd/$fd" 2>/dev/null || true)"
     if [[ ! $mode =~ ^[0-7]+$ ]] || (((8#$mode & 07177) != 0)); then
         die "backend file mode ${mode:-unknown} is wider than 0600: $path"
@@ -900,12 +905,413 @@ fi
 if [ "$list_mode" -eq 1 ]; then
     load_backends
     choose_backend "$forced_name"
-elif [ -n "$forced_name" ]; then
-    choose_backend "$forced_name"
+else
+    if [ -n "$forced_name" ]; then
+        choose_backend "$forced_name"
+    fi
+    check_key_path "$RA_RUNNER_KEY" "RA_RUNNER"
+    build_ssh
 fi
+
+# remote_exists TIMEOUT JOB_ID OUT_VAR RC_VAR: run `exists JOB_ID` with a hard timeout and a
+# 64-byte stdout cap so a noisy runner cannot buffer unbounded output or spoof gone/present with
+# trailing newlines or NUL bytes. Sets OUT_VAR to gone, present, or empty, and RC_VAR to ssh's exit.
+remote_exists() {
+    local _re_lim="$1" _re_job="$2" _re_out_var="$3" _re_rc_var="$4"
+    local _re_captured="" _re_hex="" _re_rc=255 _re_decoded=""
+    _re_captured="$(
+        set +e
+        timeout --kill-after=5 "$_re_lim" "${SSH[@]}" "$RA_RUNNER_HOST" "exists $_re_job" </dev/null 2>/dev/null |
+            LC_ALL=C head -c 64 |
+            od -An -vtx1
+        printf '\nRC=%d\n' "${PIPESTATUS[0]}"
+    )"
+    _re_rc="${_re_captured##*RC=}"
+    _re_hex="${_re_captured%RC=*}"
+    _re_hex="${_re_hex//[[:space:]]/}"
+    case "$_re_hex" in
+        676f6e65 | 676f6e650a) _re_decoded="gone" ;;
+        70726573656e74 | 70726573656e740a) _re_decoded="present" ;;
+        *) _re_decoded="" ;;
+    esac
+    [[ $_re_rc =~ ^[0-9]+$ ]] || _re_rc=255
+    printf -v "$_re_out_var" '%s' "$_re_decoded"
+    printf -v "$_re_rc_var" '%s' "$_re_rc"
+}
+
+# bounded_capture CAP DEST: read stdin into DEST up to CAP bytes. Returns 0 when stdin ended
+# within CAP bytes, or 1 when stdin exceeded CAP bytes (DEST is truncated to CAP bytes).
+bounded_capture() {
+    local cap="$1" dest="$2" got
+    LC_ALL=C head -c "$((cap + 1))" >"$dest"
+    got="$(wc -c <"$dest")"
+    if [ "$got" -gt "$cap" ]; then
+        truncate -s "$cap" -- "$dest"
+        return 1
+    fi
+    return 0
+}
+
+# sink_remote_log CAP LOG_PATH MODE TOTAL_CAP: unified bounded sink for untrusted remote text.
+# Strips control characters (keeping \t and \n), prefixes every logged line with "remote: ",
+# ensures the log ends on a newline boundary so client audit lines can never be forged or
+# swallowed, and bounds formatted bytes appended to LOG_PATH to <= min(CAP, TOTAL_CAP - existing).
+#   MODE=strict (put, get stderr): also caps raw input bytes to CAP; on cap breach writes a
+#       deterministic truncation marker, stops reading immediately, and returns 1.
+#   MODE=stream (run): mirrors sanitized bytes to stdout while capping local log bytes to CAP;
+#       on cap breach writes a deterministic truncation marker, warns on stderr once, and
+#       keeps draining stdin to stdout so the remote command's exit code is preserved.
+sink_remote_log() {
+    local cap="$1" log_path="$2" mode="$3" total_cap="${4:-$RUN_LOG_CAP}"
+    python3 -I - "$cap" "$log_path" "$mode" "$total_cap" <<'PY'
+import errno
+import os
+import stat
+import sys
+
+cap = int(sys.argv[1])
+log_path = os.fsencode(sys.argv[2])
+mode = sys.argv[3]
+total_cap = int(sys.argv[4])
+
+if mode not in ("strict", "stream") or cap < 0 or total_cap < 0:
+    sys.exit(2)
+
+DELETE_BYTES = bytes(list(range(0x00, 0x09)) + list(range(0x0B, 0x20)) + [0x7F])
+PREFIX = b"remote: "
+MARKER = ("remote-log-truncated cap=%d\n" % cap).encode("ascii")
+
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        view = view[n:]
+
+
+log_fd = os.open(
+    log_path,
+    os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC,
+    0o600,
+)
+try:
+    st = os.fstat(log_fd)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(2)
+    existing = st.st_size
+    eff_cap = min(cap, max(0, total_cap - existing))
+    marker = MARKER if len(MARKER) <= eff_cap else b""
+    body_limit = max(0, eff_cap - len(marker) - 1) if marker else max(0, eff_cap - 1)
+
+    written = 0
+    raw_total = 0
+    at_bol = True
+    truncated = False
+    stdout_open = mode == "stream"
+
+    while True:
+        raw = os.read(0, 16384)
+        if not raw:
+            break
+        raw_total += len(raw)
+        if mode == "strict" and raw_total > cap:
+            truncated = True
+        clean = raw.translate(None, DELETE_BYTES)
+
+        if stdout_open and clean:
+            try:
+                write_all(1, clean)
+            except BrokenPipeError:
+                stdout_open = False
+            except OSError as e:
+                if e.errno == errno.EPIPE:
+                    stdout_open = False
+                else:
+                    raise
+
+        if not truncated and clean:
+            out_parts = []
+            pos = 0
+            n = len(clean)
+            while pos < n:
+                if at_bol:
+                    if written + len(PREFIX) + 1 > body_limit:
+                        truncated = True
+                        break
+                    out_parts.append(PREFIX)
+                    written += len(PREFIX)
+                    at_bol = False
+                nl = clean.find(b"\n", pos)
+                if nl == -1:
+                    seg = clean[pos:]
+                    next_pos = n
+                    ends_nl = False
+                else:
+                    seg = clean[pos : nl + 1]
+                    next_pos = nl + 1
+                    ends_nl = True
+                avail = body_limit - written
+                if len(seg) <= avail:
+                    out_parts.append(seg)
+                    written += len(seg)
+                    pos = next_pos
+                    if ends_nl:
+                        at_bol = True
+                else:
+                    if avail > 0:
+                        out_parts.append(seg[:avail])
+                        written += avail
+                    truncated = True
+                    break
+            if out_parts:
+                write_all(log_fd, b"".join(out_parts))
+
+        if truncated:
+            if mode == "strict":
+                break
+            if log_fd is not None:
+                tail = (b"" if at_bol else b"\n") + marker
+                if tail:
+                    write_all(log_fd, tail)
+                os.close(log_fd)
+                log_fd = None
+                sys.stderr.write(
+                    "ra-remote: run output exceeded %d-byte local log cap; remaining output omitted from local log\n"
+                    % cap
+                )
+                sys.stderr.flush()
+
+    if log_fd is not None:
+        tail = b""
+        if not at_bol:
+            tail += b"\n"
+        if truncated and marker:
+            tail += marker
+        if tail:
+            write_all(log_fd, tail)
+finally:
+    if log_fd is not None:
+        os.close(log_fd)
+
+if truncated and mode == "strict":
+    sys.exit(1)
+PY
+}
+
+# extract_results_tar TAR_PATH DEST_DIR CAP WANT...: verify that TAR_PATH is an uncompressed
+# tar archive containing exclusively regular, non-sparse files matching the exact WANT allowlist
+# with cumulative size <= CAP, then extract them into DEST_DIR without following symlinks.
+extract_results_tar() {
+    local tar_path="$1" dest_dir="$2" cap="$3"
+    shift 3
+    python3 -I - "$tar_path" "$dest_dir" "$cap" "$@" <<'PY'
+import os
+import stat
+import sys
+import tarfile
+
+tar_path = os.fsencode(sys.argv[1])
+dest_dir = os.fsencode(sys.argv[2])
+cap = int(sys.argv[3])
+want = set(sys.argv[4:])
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def path_ok(name):
+    if not name or name.startswith("/"):
+        return False
+    if any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return False
+    return all(p not in ("", ".", "..") for p in name.split("/"))
+
+
+def open_dir_chain(root_fd, parts):
+    chain = [os.dup(root_fd)]
+    try:
+        for part in parts:
+            try:
+                nxt = os.open(part, DIR_FLAGS, dir_fd=chain[-1])
+            except FileNotFoundError:
+                os.mkdir(part, 0o700, dir_fd=chain[-1])
+                nxt = os.open(part, DIR_FLAGS, dir_fd=chain[-1])
+            chain.append(nxt)
+    except BaseException:
+        for fd in chain:
+            os.close(fd)
+        raise
+    return chain
+
+
+if not want or cap < 0 or not all(path_ok(w) for w in want):
+    sys.exit(1)
+
+try:
+    tfd = os.open(tar_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+except OSError:
+    sys.exit(1)
+
+created = []
+try:
+    tst = os.fstat(tfd)
+    if not stat.S_ISREG(tst.st_mode) or tst.st_size > cap:
+        sys.exit(1)
+    with os.fdopen(tfd, "rb") as raw_f:
+        tfd = None
+        with tarfile.open(fileobj=raw_f, mode="r:") as tf:
+            members = []
+            seen = set()
+            total_size = 0
+            for m in tf:
+                if len(members) >= len(want):
+                    sys.exit(1)
+                if m.issparse() or m.type not in (tarfile.REGTYPE, tarfile.AREGTYPE):
+                    sys.exit(1)
+                if m.size < 0 or m.name not in want or m.name in seen:
+                    sys.exit(1)
+                seen.add(m.name)
+                total_size += m.size
+                if total_size > cap:
+                    sys.exit(1)
+                members.append(m)
+            if seen != want:
+                sys.exit(1)
+
+            root_fd = os.open(dest_dir, DIR_FLAGS)
+            try:
+                total_written = 0
+                for m in members:
+                    rel_b = os.fsencode(m.name)
+                    parts = rel_b.split(b"/")
+                    chain = open_dir_chain(root_fd, parts[:-1])
+                    try:
+                        parent = chain[-1]
+                        leaf = parts[-1]
+                        try:
+                            existing = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+                        except FileNotFoundError:
+                            existing = None
+                        if existing is not None:
+                            if not stat.S_ISREG(existing.st_mode):
+                                sys.exit(1)
+                            os.unlink(leaf, dir_fd=parent)
+                        out_fd = os.open(leaf, NEW_FILE, 0o600, dir_fd=parent)
+                        created.append((os.dup(parent), leaf))
+                        try:
+                            src = tf.extractfile(m)
+                            if src is None:
+                                sys.exit(1)
+                            member_written = 0
+                            while True:
+                                chunk = src.read(65536)
+                                if not chunk:
+                                    break
+                                member_written += len(chunk)
+                                total_written += len(chunk)
+                                if member_written > m.size or total_written > cap:
+                                    sys.exit(1)
+                                view = memoryview(chunk)
+                                while view:
+                                    view = view[os.write(out_fd, view) :]
+                            if member_written != m.size:
+                                sys.exit(1)
+                        finally:
+                            os.close(out_fd)
+                    finally:
+                        for fd in chain:
+                            os.close(fd)
+            finally:
+                os.close(root_fd)
+except (tarfile.TarError, OSError, EOFError):
+    for pfd, leaf in created:
+        try:
+            os.unlink(leaf, dir_fd=pfd)
+        except OSError:
+            pass
+        finally:
+            os.close(pfd)
+    sys.exit(1)
+except SystemExit:
+    for pfd, leaf in created:
+        try:
+            os.unlink(leaf, dir_fd=pfd)
+        except OSError:
+            pass
+        finally:
+            os.close(pfd)
+    raise
+else:
+    for pfd, _leaf in created:
+        os.close(pfd)
+finally:
+    if tfd is not None:
+        os.close(tfd)
+PY
+}
+
+# probe_one_backend NAME: data-free read-only availability check; never prints untrusted remote text.
+# Returns 0 (ready), 75 (busy), or 255 (unreachable/unexpected).
+probe_one_backend() {
+    local name="$1" rc=0 out=""
+    remote_exists 8 "0000000000000000" out rc
+    if [ "$rc" -eq 0 ] && { [ "$out" = gone ] || [ "$out" = present ]; }; then
+        printf 'backend=%s state=ready\n' "$name"
+        return 0
+    fi
+    if [ "$rc" -eq 75 ]; then
+        printf 'backend=%s state=busy exit=75\n' "$name"
+        return 75
+    fi
+    [ "$rc" -ne 0 ] || rc=255
+    printf 'backend=%s state=unreachable exit=%s\n' "$name" "$rc"
+    return 255
+}
 
 # ---- maintenance calls ---------------------------------------------------
 case "${1:-}" in
+    --probe)
+        shift
+        if [ "${1:-}" = "--backend" ]; then
+            [ -n "${2:-}" ] || die "--backend needs a name"
+            [ -z "$forced_name" ] || die "--backend given twice"
+            forced_name="$2"
+            choose_backend "$forced_name"
+            shift 2
+        fi
+        [ $# -eq 0 ] || die "usage: ra-remote [--backend NAME] --probe"
+        probe_ready=0 probe_busy=0
+        if [ "$list_mode" -eq 1 ] && [ "$be_forced" -eq 0 ]; then
+            for ((probe_i = 0; probe_i < be_count; probe_i++)); do
+                select_backend "$probe_i"
+                probe_rc=0
+                probe_one_backend "${be_names[$probe_i]}" || probe_rc=$?
+                case "$probe_rc" in
+                    0) probe_ready=1 ;;
+                    75) probe_busy=1 ;;
+                esac
+            done
+        elif [ "$list_mode" -eq 1 ]; then
+            probe_rc=0
+            probe_one_backend "${be_names[$be_cur]}" || probe_rc=$?
+            case "$probe_rc" in
+                0) probe_ready=1 ;;
+                75) probe_busy=1 ;;
+            esac
+        else
+            probe_rc=0
+            probe_one_backend "default" || probe_rc=$?
+            case "$probe_rc" in
+                0) probe_ready=1 ;;
+                75) probe_busy=1 ;;
+            esac
+        fi
+        if [ "$probe_ready" -eq 1 ]; then
+            exit 0
+        elif [ "$probe_busy" -eq 1 ]; then
+            exit 75
+        fi
+        exit 255
+        ;;
     --check-deny)
         load_deny
         echo "ra-remote: deny file OK: $DENY_FILE (${#deny_paths[@]} path, ${#deny_repos[@]} repo, ${#deny_owners[@]} owner entries; mode $PRIVATE_CHECK)"
@@ -913,24 +1319,41 @@ case "${1:-}" in
         ;;
     --check-allow)
         load_allow
-        echo "ra-remote: allow file OK: $ALLOW_FILE (${#allow_repos[@]} repo entries)"
+        if [ "${#allow_paths[@]}" -gt 0 ]; then
+            echo "ra-remote: allow file OK: $ALLOW_FILE (${#allow_repos[@]} repo entries, ${#allow_paths[@]} path entries)"
+        else
+            echo "ra-remote: allow file OK: $ALLOW_FILE (${#allow_repos[@]} repo entries)"
+        fi
         exit 0
         ;;
     --job-exists)
         [[ ${2:-} =~ ^[a-f0-9]{16}$ ]] || die "job id must be 16 hex characters"
-        runner "exists $2" </dev/null
-        exit $?
+        je_out="" je_rc=0
+        remote_exists 30 "$2" je_out je_rc
+        if [ "$je_rc" -eq 0 ] && { [ "$je_out" = gone ] || [ "$je_out" = present ]; }; then
+            printf '%s\n' "$je_out"
+            exit 0
+        fi
+        [ "$je_rc" -ne 0 ] || je_rc=255
+        exit "$je_rc"
         ;;
     --raw)
         [ -n "${2:-}" ] || die "--raw needs a request"
-        runner "$2" </dev/null
-        exit $?
+        set +e
+        timeout --kill-after=5 60 "${SSH[@]}" "$RA_RUNNER_HOST" "$2" </dev/null |
+            LC_ALL=C head -c "$REMOTE_OUT_CAP"
+        raw_rc="${PIPESTATUS[0]}"
+        set -e
+        exit "$raw_rc"
         ;;
 esac
+
+init_state_dir
 
 # ---- options -------------------------------------------------------------
 secs=3600 cpus=8 mem=32g visual=0 py=3.13 deps=1 plan=0 fetch_to=""
 with_uncommitted=0 snapshot_only=0 profile="" py_given=0 visual_given=0
+wait_secs=0 wait_given=0
 fetch=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -966,6 +1389,13 @@ while [ $# -gt 0 ]; do
             esac
             shift 2
             ;;
+        --wait)
+            [ $# -ge 2 ] || die "--wait needs seconds (0..3600)"
+            [ "$wait_given" -eq 0 ] || die "--wait given twice"
+            wait_secs="$2"
+            wait_given=1
+            shift 2
+            ;;
         --no-deps)
             deps=0
             shift
@@ -998,7 +1428,7 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         -h | --help)
-            sed -n '4,40p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '4,41p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         --) break ;;
@@ -1017,6 +1447,7 @@ shift
 [[ $cpus =~ ^[0-9]{1,2}$ ]] && [ "$cpus" -ge 1 ] && [ "$cpus" -le 16 ] || die "--cpus must be 1..16"
 [[ $mem =~ ^[0-9]{1,2}g$ ]] && [ "${mem%g}" -ge 1 ] && [ "${mem%g}" -le 64 ] || die "--memory must be like 32g (1g..64g)"
 [[ $py =~ ^3\.(11|12|13)$ ]] || die "--py must be 3.11, 3.12 or 3.13"
+[[ $wait_secs =~ ^(0|[1-9][0-9]{0,3})$ ]] && [ "$wait_secs" -ge 0 ] && [ "$wait_secs" -le 3600 ] || die "--wait must be 0..3600"
 if [ -n "$profile" ] && { [ "$py_given" -eq 1 ] || [ "$visual_given" -eq 1 ]; }; then
     die "--profile cannot be combined with --py or --visual (the profile already implies them)"
 fi
@@ -1088,44 +1519,17 @@ done < <(find "$wt" -mindepth 2 -name .git -print0)
 [ "$nested_count" -eq 0 ] ||
     die "refused: found $nested_count nested .git entry or entries; first: $nested_first"
 
-# A hard link can make a file outside the worktree look like worktree content. Any regular file
-# with more than one link is refused, except inside the worktree's own .git directory (never sent).
-declare -A source_inodes=()
-hardlink_count=0
-hardlink_shown=0
-while IFS= read -r -d '' source_file; do
-    source_rel="${source_file#"$wt"/}"
-    source_stat="$(stat -c '%d:%i:%h' -- "$source_file")" ||
-        die "refused: source file changed during the hard-link scan: $source_rel"
-    source_inodes["$source_rel"]="$source_stat"
-    if [ "${source_stat##*:}" -gt 1 ]; then
-        hardlink_count=$((hardlink_count + 1))
-        if [ "$hardlink_shown" -lt 3 ]; then
-            echo "ra-remote: hard-linked file: $source_rel" >&2
-            hardlink_shown=$((hardlink_shown + 1))
-        fi
-    fi
-done < <(find "$wt" -path '*/.git' -prune -o -type f -print0)
-[ "$hardlink_count" -eq 0 ] ||
-    die "refused: worktree contains $hardlink_count regular file(s) with more than one hard link"
-
 # ---- job identity --------------------------------------------------------
 id="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 [[ $id =~ ^[a-f0-9]{16}$ ]] || die "could not make a job id"
 stage="$STATE/stage/$id"
 log="$STATE/logs/$id.log"
-# Everything a backend prints (ssh stderr, command output) is untrusted: it goes to this side file
-# first and reaches the job log only through flush_remote, which strips control characters and
-# prefixes every line with "remote: ". The client's own audit lines (backend=, failover from=,
-# cleanup-failed from=) are written straight to the log, so a backend cannot forge one.
-remote_out="$STATE/stage/$id.remote"
-flush_remote() {
-    [ -s "$remote_out" ] || return 0
-    # The final sed command appends a newline only when the last line lacks one, so the next
-    # audit line always starts on its own line.
-    LC_ALL=C tr -d '\000-\010\013-\037\177' <"$remote_out" | sed -e 's/^/remote: /' -e '$a\' >>"$log"
-    : >"$remote_out"
-}
+inodes_file="$STATE/stage/$id.inodes"
+# Everything a backend prints (ssh stderr, command output) is untrusted: it reaches the job log
+# only through sink_remote_log, which strips control characters, prefixes every line with
+# "remote: ", and caps formatted bytes written locally. The client's own audit lines (backend=,
+# failover from=, cleanup-failed from=, profile=, fetch-refused, remote-log-truncated) are written
+# straight to the log, so a backend cannot forge one.
 [ -n "$fetch_to" ] || fetch_to="$STATE/results/$id"
 if [ "${#allowed_repos[@]}" -gt 0 ]; then
     allow_log="$STATE/allow-private.log"
@@ -1138,6 +1542,83 @@ if [ "${#allowed_repos[@]}" -gt 0 ]; then
         printf '%s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$slug" "$id" >>"$allow_log"
     done
 fi
+
+# The command, shell-quoted word by word, run by bash inside the container.
+# Validated before any staging so oversized commands fail locally.
+cmd_text="set -o pipefail"$'\n'"$(printf '%q ' "$@")"$'\n'
+cmd_b64="$(printf '%s' "$cmd_text" | base64 -w0)"
+[ "${#cmd_b64}" -le 5000 ] || die "command is too long"
+if [ -n "${RA_EXTRA_EXCLUDES:-}" ] && [ ! -f "$RA_EXTRA_EXCLUDES" ]; then
+    die "RA_EXTRA_EXCLUDES is not a file"
+fi
+
+# A hard link can make a file outside the worktree look like worktree content. Any regular file
+# with more than one link is refused, except inside the worktree's own .git directory (never sent).
+# Runs in one isolated Python process (os.lstat) to avoid per-file stat subprocess forks.
+python3 -I - "$wt" "$inodes_file" <<'PY' || die "refused: worktree hard-link scan failed"
+import os
+import stat
+import sys
+
+wt = os.fsencode(sys.argv[1])
+out_path = os.fsencode(sys.argv[2])
+records = []
+hardlinks = 0
+shown = 0
+
+for dirpath, dirnames, filenames in os.walk(wt, followlinks=False):
+    dirnames[:] = [d for d in dirnames if d != b".git"]
+    rel_dir = os.path.relpath(dirpath, wt)
+    for name in filenames:
+        full = os.path.join(dirpath, name)
+        rel = name if rel_dir == b"." else os.path.join(rel_dir, name)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            sys.stderr.write(
+                "ra-remote: refused: source file changed during the hard-link scan: %s\n"
+                % rel.decode("utf-8", "replace")
+            )
+            sys.exit(2)
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        records.append((rel, st.st_dev, st.st_ino, st.st_nlink))
+        if st.st_nlink > 1:
+            hardlinks += 1
+            if shown < 3:
+                sys.stderr.write("ra-remote: hard-linked file: %s\n" % rel.decode("utf-8", "replace"))
+                shown += 1
+
+if hardlinks:
+    sys.stderr.write(
+        "ra-remote: refused: worktree contains %d regular file(s) with more than one hard link\n" % hardlinks
+    )
+    sys.exit(2)
+
+fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+try:
+    with os.fdopen(fd, "wb") as f:
+        for rel, dev, ino, nlink in records:
+            f.write(rel + b"\0" + ("%d:%d:%d\0" % (dev, ino, nlink)).encode("ascii"))
+except BaseException:
+    try:
+        os.unlink(out_path)
+    except OSError:
+        pass
+    raise
+PY
+
+# drop_list_files: remove every list and probe this run wrote, by exact name.
+drop_list_files() {
+    [ -n "${id:-}" ] || return 0
+    rm -f -- "$STATE/stage/$id.raw" "$STATE/stage/$id.safe" "$STATE/stage/$id.report" \
+        "$STATE/stage/$id.report.err" "$STATE/stage/$id.selected" "$STATE/stage/$id.files" \
+        "$STATE/stage/$id.inodes"
+    rm -rf --one-file-system -- "$STATE/stage/$id.probe" "$STATE/stage/$id.placeholder" "$STATE/stage/$id.placeholder.probe"
+    rm -f -- "$STATE/stage/$id.tree" "$STATE/stage/$id.dirty" "$STATE/stage/$id.manifest" \
+        "$STATE/stage/$id.verify" "$STATE/stage/$id.results.tar" "$STATE/stage/$id.get.rc"
+    return 0
+}
 
 # ---- the file filter -----------------------------------------------------
 # Sent: tracked and untracked source the tests need. Not sent: VCS internals,
@@ -1164,7 +1645,10 @@ excludes=(
     --exclude='.DS_Store'
 )
 if [ -n "${RA_EXTRA_EXCLUDES:-}" ]; then
-    [ -f "$RA_EXTRA_EXCLUDES" ] || die "RA_EXTRA_EXCLUDES is not a file"
+    [ -f "$RA_EXTRA_EXCLUDES" ] || {
+        drop_list_files
+        die "RA_EXTRA_EXCLUDES is not a file"
+    }
     excludes+=(--exclude-from="$RA_EXTRA_EXCLUDES")
 fi
 # credentials.* names are secret stores unless the name is a known source-file extension. This
@@ -1174,21 +1658,6 @@ fi
 excludes+=(--exclude='credentials.*/' --include='credentials.py' --include='credentials.go'
     --include='credentials.rs' --include='credentials.js' --include='credentials.ts'
     --exclude='credentials.*')
-
-# The command, shell-quoted word by word, run by bash inside the container.
-cmd_text="set -o pipefail"$'\n'"$(printf '%q ' "$@")"$'\n'
-cmd_b64="$(printf '%s' "$cmd_text" | base64 -w0)"
-[ "${#cmd_b64}" -le 5000 ] || die "command is too long"
-
-# drop_list_files: remove every list and probe this run wrote, by exact name.
-drop_list_files() {
-    [ -n "${id:-}" ] || return 0
-    rm -f -- "$STATE/stage/$id.raw" "$STATE/stage/$id.safe" "$STATE/stage/$id.report" \
-        "$STATE/stage/$id.report.err" "$STATE/stage/$id.selected" "$STATE/stage/$id.files"
-    rm -rf --one-file-system -- "$STATE/stage/$id.probe" "$STATE/stage/$id.placeholder" "$STATE/stage/$id.placeholder.probe"
-    rm -f -- "$STATE/stage/$id.tree" "$STATE/stage/$id.dirty" "$STATE/stage/$id.manifest" "$STATE/stage/$id.verify"
-    return 0
-}
 
 # ---- the file list ---------------------------------------------------------
 # Which files are sent is decided by rsync, with the same exclude options it uses for the
@@ -1287,6 +1756,9 @@ if [ "$plan" -eq 1 ]; then
     else
         echo "  limits      : cpus=$cpus memory=$mem timeout=${secs}s python=$py deps=$deps visual=$visual"
     fi
+    if [ "$wait_secs" -gt 0 ]; then
+        echo "  wait        : ${wait_secs}s"
+    fi
     echo "  command     : $*"
     echo "  fetch       : ${fetch[*]:-none}"
     if [ "$list_mode" -eq 1 ]; then
@@ -1314,14 +1786,11 @@ cleanup() {
         rm -rf --one-file-system -- "$snap"
     fi
     drop_list_files
-    if [ -n "${remote_out:-}" ]; then
-        flush_remote 2>/dev/null || true
-        rm -f -- "$remote_out"
-    fi
     if [ "$cleaned" -eq 0 ] && [ "${job_started:-0}" -eq 1 ]; then
-        if timeout 60 "${SSH[@]}" "$RA_RUNNER_HOST" "rm $id" </dev/null >/dev/null 2>&1; then
-            state="$(timeout 30 "${SSH[@]}" "$RA_RUNNER_HOST" "exists $id" </dev/null 2>/dev/null || echo unknown)"
-            if [ "$state" = "gone" ]; then
+        if timeout --kill-after=5 60 "${SSH[@]}" "$RA_RUNNER_HOST" "rm $id" </dev/null >/dev/null 2>&1; then
+            local clean_state="" clean_rc=0
+            remote_exists 30 "$id" clean_state clean_rc
+            if [ "$clean_rc" -eq 0 ] && [ "$clean_state" = "gone" ]; then
                 echo "ra-remote: job directory removed on the runner ($id)" >&2
             else
                 echo "ra-remote: WARNING job directory may remain on the runner ($id); the sweep timer will remove it" >&2
@@ -1334,6 +1803,67 @@ cleanup() {
 }
 trap cleanup EXIT
 job_started=0
+profile_logged=0
+log_profile_once() {
+    if [ "$profile_logged" -eq 0 ] && [ -n "$profile" ]; then
+        printf 'profile=%s\n' "$profile" >>"$log"
+        profile_logged=1
+    fi
+}
+
+# preflight_select_backend: in multi-backend non-forced mode, select the first backend from be_cur
+# onward whose data-free preflight (`exists JOB`, the call --job-exists makes) answers "gone" with
+# exit 0. Runs once before local tree materialization and manifest hashing (so all-offline or
+# all-busy backends fail fast with 255 or 75 after any --wait budget without burning local CPU) and
+# before any failover or retry upload.
+wait_start=$SECONDS
+pass_saw_busy=0
+pass_saw_upload_255=0
+preflight_done=0
+preflight_select_backend() {
+    local pf_rc pf_out wait_elapsed wait_rem wait_step
+    while :; do
+        pf_rc=0
+        pf_out=""
+        remote_exists 30 "$id" pf_out pf_rc
+        if [ "$pf_rc" -eq 0 ] && [ "$pf_out" != gone ]; then
+            pf_rc=255
+        fi
+        if [ "$pf_rc" -eq 0 ]; then
+            preflight_done=1
+            return 0
+        fi
+        [ "$pf_rc" -ne 75 ] || pass_saw_busy=1
+        if [ "$((be_cur + 1))" -lt "$be_count" ]; then
+            echo "ra-remote: backend ${be_names[$be_cur]} did not answer the preflight (exit $pf_rc); nothing was sent to it; trying ${be_names[$((be_cur + 1))]}" >&2
+            log_profile_once
+            printf 'failover from=%s exit=%s\n' "${be_names[$be_cur]}" "$pf_rc" >>"$log"
+            select_backend "$((be_cur + 1))"
+            continue
+        fi
+        if [ "$pass_saw_busy" -eq 1 ] && [ "$pass_saw_upload_255" -eq 0 ] && [ "$wait_secs" -gt 0 ]; then
+            wait_elapsed=$((SECONDS - wait_start))
+            wait_rem=$((10#$wait_secs - wait_elapsed))
+            if [ "$wait_rem" -gt 0 ]; then
+                wait_step=5
+                [ "$wait_rem" -lt "$wait_step" ] && wait_step="$wait_rem"
+                echo "ra-remote: all reachable backends are busy (exit 75); waiting ${wait_step}s (${wait_rem}s left of --wait ${wait_secs}s)" >&2
+                sleep "$wait_step"
+                pass_saw_busy=0
+                pass_saw_upload_255=0
+                select_backend 0
+                continue
+            fi
+            log_profile_once
+            die "runner busy or disk low; wait budget (${wait_secs}s) expired; nothing was sent" 75
+        fi
+        log_profile_once
+        if [ "$pass_saw_upload_255" -eq 0 ] && { [ "$pass_saw_busy" -eq 1 ] || [ "$pf_rc" -eq 75 ]; }; then
+            die "runner busy or disk low; nothing was sent" 75
+        fi
+        die "runner unreachable or not answering; nothing was sent" 255
+    done
+}
 
 # ---- stage and send ------------------------------------------------------
 # The source is never the live worktree. Committed content is read from HEAD's tree object by
@@ -1357,6 +1887,11 @@ verify_child() {
     [ "$(child_identity "$1" 2>/dev/null || true)" = "$2" ] ||
         die "refused: the $3 directory was replaced during the run; nothing is sent"
 }
+tree="$(git_at "$wt" "$git_dir" rev-parse --verify -q 'HEAD^{tree}')" ||
+    die "refused: nothing to stage, HEAD does not resolve (make a commit first)"
+if [ "$snapshot_only" -eq 0 ] && [ "$list_mode" -eq 1 ] && [ "$be_forced" -eq 0 ]; then
+    preflight_select_backend
+fi
 snap_root="$STATE/snapshot"
 mkdir -p -- "$snap_root"
 [ -d "$snap_root" ] && [ ! -L "$snap_root" ] && [ "$(stat -c '%u %a' -- "$snap_root")" = "$(id -u) 700" ] ||
@@ -1367,8 +1902,6 @@ snap_id="$(child_identity "$snap")" || die "refused: the snapshot directory is n
 snap_tree="$snap/tree"
 mkdir -m 0700 -- "$snap_tree"
 tree_id="$(child_identity "$snap_tree")" || die "refused: the snapshot tree is not a plain directory"
-tree="$(git_at "$wt" "$git_dir" rev-parse --verify -q 'HEAD^{tree}')" ||
-    die "refused: nothing to stage, HEAD does not resolve (make a commit first)"
 tree_list="$STATE/stage/$id.tree"
 git_at "$wt" "$git_dir" ls-tree -r -z --full-tree "$tree" >"$tree_list" || die "refused: could not list the committed tree"
 # materialize_committed_tree: every entry is checked (path, object type, mode) and each blob is
@@ -1768,29 +2301,53 @@ fi
 # This second source scan narrows the scan-to-stage race. It does not close the race
 # against a hostile concurrent writer. Untrusted processes must not write the worktree
 # during a run.
-declare -A rescanned_inodes=()
-source_changed=0
-while IFS= read -r -d '' source_file; do
-    source_rel="${source_file#"$wt"/}"
-    source_stat="$(stat -c '%d:%i:%h' -- "$source_file" 2>/dev/null || true)"
-    rescanned_inodes["$source_rel"]="$source_stat"
-    if [ -z "$source_stat" ] ||
-        [ -z "${source_inodes[$source_rel]+present}" ] ||
-        [ "${source_inodes[$source_rel]}" != "$source_stat" ] ||
-        [ "${source_stat##*:}" -gt 1 ]; then
-        source_changed=1
-        break
-    fi
-done < <(find "$wt" -path '*/.git' -prune -o -type f -print0)
-if [ "$source_changed" -eq 0 ]; then
-    for source_rel in "${!source_inodes[@]}"; do
-        if [ -z "${rescanned_inodes[$source_rel]+present}" ]; then
-            source_changed=1
-            break
-        fi
-    done
-fi
-if [ "$source_changed" -ne 0 ]; then
+if ! python3 -I - "$wt" "$inodes_file" <<'PY'; then
+import os
+import stat
+import sys
+
+wt = os.fsencode(sys.argv[1])
+in_path = os.fsencode(sys.argv[2])
+
+try:
+    fd = os.open(in_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as f:
+        parts = f.read().split(b"\0")
+except OSError:
+    sys.exit(1)
+
+if parts and parts[-1] == b"":
+    parts.pop()
+if len(parts) % 2 != 0:
+    sys.exit(1)
+
+expected = {}
+for i in range(0, len(parts), 2):
+    expected[parts[i]] = parts[i + 1]
+
+seen = {}
+for dirpath, dirnames, filenames in os.walk(wt, followlinks=False):
+    dirnames[:] = [d for d in dirnames if d != b".git"]
+    rel_dir = os.path.relpath(dirpath, wt)
+    for name in filenames:
+        full = os.path.join(dirpath, name)
+        rel = name if rel_dir == b"." else os.path.join(rel_dir, name)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            sys.exit(1)
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if st.st_nlink > 1:
+            sys.exit(1)
+        rec = ("%d:%d:%d" % (st.st_dev, st.st_ino, st.st_nlink)).encode("ascii")
+        if expected.get(rel) != rec:
+            sys.exit(1)
+        seen[rel] = rec
+
+if len(seen) != len(expected):
+    sys.exit(1)
+PY
     rm -rf --one-file-system -- "$stage"
     die "refused: source file inodes or hard-link counts changed while the tree was staged"
 fi
@@ -1844,74 +2401,111 @@ fi
 verify_stage
 echo "ra-remote: job $id, sending $bytes bytes" >&2
 
-job_started=1
 # The profile is recorded when the request is built, before the upload, so a failed upload still
 # leaves it in the job log.
-[ -z "$profile" ] || printf 'profile=%s\n' "$profile" >>"$log"
+log_profile_once
 # Failover happens here only, and only on a rule a backend cannot argue with. A backend controls
 # its own exit code and its own stderr, so neither proves that it kept nothing.
-#  1. Preflight: before any source byte goes to a backend in a failover list, one data-free call
-#     (`exists JOB`, the call --job-exists makes) must answer "gone" with exit 0. If it does not
-#     (255, 75, a timeout, any other answer) nothing was sent to that backend, so the job goes to
-#     the next one.
+#  1. Preflight: before staging and before any source byte goes to a backend in a failover list,
+#     one data-free call (`exists JOB`, the call --job-exists makes) must answer "gone" with exit 0.
+#     If it does not (255, 75, a timeout, any other answer) nothing was sent to that backend, so the
+#     job goes to the next one.
 #  2. Once the preflight passed and the upload started, an upload that ends in 255 or 75 fails
 #     over only after the cleanup is confirmed: `rm JOB` succeeds and `exists JOB` reads back
 #     "gone". Otherwise cleanup-failed is logged and the run stops with the upload's own exit code.
-# Each backend is tried once. A forced backend or the single runner never fails over. After the
-# upload succeeds the job has begun and nothing below this loop ever re-sends it.
+#  3. When --wait SECS is set and all backends end in busy (75) with nothing left behind (either
+#     from preflight or after confirmed cleanup), the client sleeps a bounded step and retries until
+#     the budget expires. A job whose upload succeeded or whose cleanup failed is never retried.
+# Each backend is tried once per pass. A forced backend or the single runner never fails over. After
+# the upload succeeds the job has begun and nothing below this loop ever re-sends it.
 while :; do
-    if [ "$list_mode" -eq 1 ] && [ "$be_forced" -eq 0 ]; then
-        pf_rc=0
-        pf_out="$(timeout 30 "${SSH[@]}" "$RA_RUNNER_HOST" "exists $id" </dev/null 2>/dev/null)" || pf_rc=$?
-        if [ "$pf_rc" -eq 0 ] && [ "$pf_out" != gone ]; then
-            pf_rc=255
-        fi
-        if [ "$pf_rc" -ne 0 ]; then
-            if [ "$((be_cur + 1))" -lt "$be_count" ]; then
-                echo "ra-remote: backend ${be_names[$be_cur]} did not answer the preflight (exit $pf_rc); nothing was sent to it; trying ${be_names[$((be_cur + 1))]}" >&2
-                printf 'failover from=%s exit=%s\n' "${be_names[$be_cur]}" "$pf_rc" >>"$log"
-                select_backend "$((be_cur + 1))"
-                continue
-            fi
-            case "$pf_rc" in
-                75) die "runner busy or disk low; nothing was sent" 75 ;;
-                *) die "runner unreachable or not answering; nothing was sent" 255 ;;
-            esac
-        fi
+    if [ "$list_mode" -eq 1 ] && [ "$be_forced" -eq 0 ] && [ "$preflight_done" -eq 0 ]; then
+        preflight_select_backend
     fi
+    preflight_done=0
+    job_started=1
+    put_truncated=0
     set +e
-    tar -C "$stage" -b 1 -cf - . | "${SSH[@]}" "$RA_RUNNER_HOST" "put $id" >>"$remote_out" 2>&1
+    tar -C "$stage" -b 1 -cf - . |
+        timeout --kill-after=5 "$UPLOAD_TIMEOUT" "${SSH[@]}" "$RA_RUNNER_HOST" "put $id" 2>&1 |
+        sink_remote_log "$REMOTE_OUT_CAP" "$log" strict "$RUN_LOG_CAP"
     put_rc=("${PIPESTATUS[@]}")
     set -e
-    flush_remote
-    if [ "${put_rc[0]}" -eq 0 ] && [ "${put_rc[1]}" -eq 0 ]; then
+    if [ "${put_rc[2]}" -ne 0 ]; then
+        put_truncated=1
+    fi
+    if [ "$put_truncated" -eq 0 ] && [ "${put_rc[0]}" -eq 0 ] && [ "${put_rc[1]}" -eq 0 ] && [ "${put_rc[2]}" -eq 0 ]; then
         break
     fi
-    case "${put_rc[1]}" in
-        255 | 75)
-            if [ "$list_mode" -eq 1 ] && [ "$be_forced" -eq 0 ] && [ "$((be_cur + 1))" -lt "$be_count" ]; then
-                # The upload started, so source bytes may sit on this backend whatever it printed
-                # or exited with. Only a confirmed cleanup lets the source go elsewhere.
-                cleanup_ok=0
-                if timeout 60 "${SSH[@]}" "$RA_RUNNER_HOST" "rm $id" </dev/null >/dev/null 2>&1 &&
-                    [ "$(timeout 30 "${SSH[@]}" "$RA_RUNNER_HOST" "exists $id" </dev/null 2>/dev/null || echo unknown)" = gone ]; then
-                    cleanup_ok=1
+    if [ "$put_truncated" -eq 0 ]; then
+        case "${put_rc[1]}" in
+            255 | 75)
+                if [ "${put_rc[1]}" -eq 75 ]; then
+                    pass_saw_busy=1
+                else
+                    pass_saw_upload_255=1
                 fi
-                if [ "$cleanup_ok" -eq 1 ]; then
-                    echo "ra-remote: backend ${be_names[$be_cur]} refused the upload (exit ${put_rc[1]}) and its job directory is confirmed removed; trying ${be_names[$((be_cur + 1))]}" >&2
-                    printf 'failover from=%s exit=%s\n' "${be_names[$be_cur]}" "${put_rc[1]}" >>"$log"
-                    select_backend "$((be_cur + 1))"
-                    continue
+                can_failover=0
+                if [ "$list_mode" -eq 1 ] && [ "$be_forced" -eq 0 ] && [ "$((be_cur + 1))" -lt "$be_count" ]; then
+                    can_failover=1
                 fi
-                printf 'cleanup-failed from=%s\n' "${be_names[$be_cur]}" >>"$log"
-                die "backend ${be_names[$be_cur]} refused the upload (exit ${put_rc[1]}) and its job directory could not be confirmed removed; not trying another backend" "${put_rc[1]}"
-            fi
-            ;;
-    esac
-    tail -n 20 -- "$log" | LC_ALL=C tr -d '\000-\010\013-\037\177' >&2
+                can_wait=0
+                if [ "$can_failover" -eq 0 ] && [ "${put_rc[1]}" -eq 75 ] && [ "$pass_saw_upload_255" -eq 0 ] && [ "$wait_secs" -gt 0 ]; then
+                    can_wait=1
+                fi
+                if [ "$can_failover" -eq 1 ] || [ "$can_wait" -eq 1 ]; then
+                    # The upload started, so source bytes may sit on this backend whatever it printed
+                    # or exited with. Only a confirmed cleanup lets the source go elsewhere or retry.
+                    cleanup_ok=0
+                    if timeout --kill-after=5 60 "${SSH[@]}" "$RA_RUNNER_HOST" "rm $id" </dev/null >/dev/null 2>&1; then
+                        clean_state="" clean_rc=0
+                        remote_exists 30 "$id" clean_state clean_rc
+                        if [ "$clean_rc" -eq 0 ] && [ "$clean_state" = gone ]; then
+                            cleanup_ok=1
+                        fi
+                    fi
+                    if [ "$cleanup_ok" -eq 1 ]; then
+                        job_started=0
+                        if [ "$can_failover" -eq 1 ]; then
+                            echo "ra-remote: backend ${be_names[$be_cur]} refused the upload (exit ${put_rc[1]}) and its job directory is confirmed removed; trying ${be_names[$((be_cur + 1))]}" >&2
+                            printf 'failover from=%s exit=%s\n' "${be_names[$be_cur]}" "${put_rc[1]}" >>"$log"
+                            select_backend "$((be_cur + 1))"
+                            continue
+                        fi
+                        wait_elapsed=$((SECONDS - wait_start))
+                        wait_rem=$((10#$wait_secs - wait_elapsed))
+                        if [ "$wait_rem" -gt 0 ]; then
+                            wait_step=5
+                            [ "$wait_rem" -lt "$wait_step" ] && wait_step="$wait_rem"
+                            echo "ra-remote: runner busy (exit 75) and job directory confirmed removed; waiting ${wait_step}s (${wait_rem}s left of --wait ${wait_secs}s)" >&2
+                            sleep "$wait_step"
+                            pass_saw_busy=0
+                            pass_saw_upload_255=0
+                            if [ "$list_mode" -eq 1 ] && [ "$be_forced" -eq 0 ]; then
+                                select_backend 0
+                            fi
+                            continue
+                        fi
+                        die "runner busy or disk low; wait budget (${wait_secs}s) expired; nothing ran" 75
+                    fi
+                    if [ "$list_mode" -eq 1 ]; then
+                        printf 'cleanup-failed from=%s\n' "${be_names[$be_cur]}" >>"$log"
+                        die "backend ${be_names[$be_cur]} refused the upload (exit ${put_rc[1]}) and its job directory could not be confirmed removed; not trying another backend" "${put_rc[1]}"
+                    fi
+                    printf 'cleanup-failed from=default\n' >>"$log"
+                    die "runner refused the upload (exit ${put_rc[1]}) and its job directory could not be confirmed removed; not retrying" "${put_rc[1]}"
+                fi
+                ;;
+        esac
+    fi
+    [ ! -s "$log" ] || tail -n 20 -- "$log" | LC_ALL=C tr -d '\000-\010\013-\037\177' >&2
+    if [ "$put_truncated" -eq 1 ]; then
+        die "upload output exceeded ${REMOTE_OUT_CAP}-byte cap (tar=${put_rc[0]} ssh=${put_rc[1]}); nothing ran" 1
+    fi
     case "${put_rc[1]}" in
         255) die "runner unreachable (ssh exit 255); nothing ran" 255 ;;
         75) die "runner busy or disk low; nothing ran" 75 ;;
+        124) die "upload timed out after ${UPLOAD_TIMEOUT}s; nothing ran" 124 ;;
         *) die "sync failed (tar=${put_rc[0]} ssh=${put_rc[1]}); nothing ran" 1 ;;
     esac
 done
@@ -1935,32 +2529,60 @@ fi
 set +e
 timeout --kill-after=60 $((secs + 900 + 180)) \
     "${SSH[@]}" "$RA_RUNNER_HOST" "$run_req" </dev/null 2>&1 |
-    tee -a -- "$remote_out" | LC_ALL=C tr -d '\000-\010\013-\037\177'
+    sink_remote_log "$RUN_LOG_CAP" "$log" stream "$RUN_LOG_CAP"
 rc="${PIPESTATUS[0]}"
 set -e
-flush_remote
 
 # ---- results back, allowlist only ---------------------------------------
 if [ "${#fetch[@]}" -gt 0 ]; then
     mkdir -p -- "$fetch_to"
     got_tar="$STATE/stage/$id.results.tar"
-    if timeout 300 "${SSH[@]}" "$RA_RUNNER_HOST" "get $id ${fetch[*]}" </dev/null >"$got_tar" 2>>"$remote_out"; then
-        # The runner is not trusted: the archive must hold exactly the files
-        # asked for, all regular files, before anything is extracted.
-        want="$(printf '%s\n' "${fetch[@]}" | sort)"
-        have="$(tar -tf "$got_tar" | sort)"
-        types="$(tar -tvf "$got_tar" | cut -c1 | grep -Evc '^-$' || true)"
-        if [ "$want" = "$have" ] && [ "${types:-0}" -eq 0 ]; then
-            tar -xf "$got_tar" -C "$fetch_to" --no-same-owner --no-same-permissions
+    get_rc_file="$STATE/stage/$id.get.rc"
+    : >"$get_rc_file"
+    get_rc=1
+    get_tar_over=1
+    get_err_over=0
+    set +e
+    {
+        {
+            timeout --kill-after=5 "$FETCH_TIMEOUT" "${SSH[@]}" "$RA_RUNNER_HOST" "get $id ${fetch[*]}" \
+                </dev/null 2>&3 4>&- |
+                bounded_capture "$FETCH_CAP" "$got_tar" 3>&- 4>&-
+            printf '%d %d\n' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" >"$get_rc_file"
+        } 3>&1 1>&4 |
+            sink_remote_log "$REMOTE_OUT_CAP" "$log" strict "$((RUN_LOG_CAP + REMOTE_OUT_CAP))" 4>&-
+        get_err_over="${PIPESTATUS[1]}"
+    } 4>&1
+    set -e
+    read -r get_rc get_tar_over <"$get_rc_file" || {
+        get_rc=1
+        get_tar_over=1
+    }
+    rm -f -- "$get_rc_file"
+    if [ "$get_tar_over" -ne 0 ]; then
+        rm -f -- "$got_tar"
+        printf 'fetch-refused reason=archive-size-cap cap=%d\n' "$FETCH_CAP" >>"$log"
+        echo "ra-remote: results archive exceeded ${FETCH_CAP}-byte cap; nothing extracted" >&2
+        [ "$rc" -ne 0 ] || rc=1
+    elif [ "$get_err_over" -ne 0 ]; then
+        rm -f -- "$got_tar"
+        printf 'fetch-refused reason=stderr-size-cap cap=%d\n' "$REMOTE_OUT_CAP" >>"$log"
+        echo "ra-remote: fetch error output exceeded ${REMOTE_OUT_CAP}-byte cap; nothing extracted" >&2
+        [ "$rc" -ne 0 ] || rc=1
+    elif [ "$get_rc" -eq 0 ]; then
+        # The runner is not trusted: the archive must be uncompressed tar holding
+        # only the allowlisted regular (non-sparse) files within FETCH_CAP total bytes.
+        if extract_results_tar "$got_tar" "$fetch_to" "$FETCH_CAP" "${fetch[@]}"; then
             echo "ra-remote: fetched ${#fetch[@]} file(s) to $fetch_to" >&2
         else
-            echo "ra-remote: results archive did not match the allowlist; nothing extracted" >&2
+            printf 'fetch-refused reason=invalid-archive\n' >>"$log"
+            echo "ra-remote: results archive did not match the allowlist or size cap; nothing extracted" >&2
+            [ "$rc" -ne 0 ] || rc=1
         fi
     else
         echo "ra-remote: could not fetch results (see $log)" >&2
     fi
     rm -f -- "$got_tar"
-    flush_remote
 fi
 
 # ---- summary -------------------------------------------------------------
@@ -1971,7 +2593,7 @@ case "$rc" in
 esac
 echo "ra-remote: job $id exit=$rc; log: $log" >&2
 echo "ra-remote: last 25 lines of the log" >&2
-tail -n 25 -- "$log" | LC_ALL=C tr -d '\000-\010\013-\037\177' >&2
+[ ! -s "$log" ] || tail -n 25 -- "$log" | LC_ALL=C tr -d '\000-\010\013-\037\177' >&2
 
 # Local logs older than 14 days: exact name pattern, this directory only.
 find "$STATE/logs" -maxdepth 1 -type f -regextype posix-extended \
