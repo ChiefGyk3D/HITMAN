@@ -1106,6 +1106,7 @@ extract_results_tar() {
     shift 3
     python3 -I - "$tar_path" "$dest_dir" "$cap" "$@" <<'PY'
 import os
+import secrets
 import stat
 import sys
 import tarfile
@@ -1151,7 +1152,7 @@ try:
 except OSError:
     sys.exit(1)
 
-created = []
+staged = []
 try:
     tst = os.fstat(tfd)
     if not stat.S_ISREG(tst.st_mode) or tst.st_size > cap:
@@ -1191,12 +1192,13 @@ try:
                             existing = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
                         except FileNotFoundError:
                             existing = None
-                        if existing is not None:
-                            if not stat.S_ISREG(existing.st_mode):
-                                sys.exit(1)
-                            os.unlink(leaf, dir_fd=parent)
-                        out_fd = os.open(leaf, NEW_FILE, 0o600, dir_fd=parent)
-                        created.append((os.dup(parent), leaf))
+                        if existing is not None and not stat.S_ISREG(existing.st_mode):
+                            sys.exit(1)
+                        tmp_name = (
+                            ".ra-fetch-%d-%s.tmp" % (os.getpid(), secrets.token_hex(8))
+                        ).encode("ascii")
+                        out_fd = os.open(tmp_name, NEW_FILE, 0o600, dir_fd=parent)
+                        staged.append([os.dup(parent), tmp_name, leaf, False])
                         try:
                             src = tf.extractfile(m)
                             if src is None:
@@ -1220,28 +1222,41 @@ try:
                     finally:
                         for fd in chain:
                             os.close(fd)
+                for pfd, _tmp_name, leaf, _committed in staged:
+                    try:
+                        existing = os.stat(leaf, dir_fd=pfd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        existing = None
+                    if existing is not None and not stat.S_ISREG(existing.st_mode):
+                        sys.exit(1)
+                for entry in staged:
+                    pfd, tmp_name, leaf, _committed = entry
+                    os.replace(tmp_name, leaf, src_dir_fd=pfd, dst_dir_fd=pfd)
+                    entry[3] = True
             finally:
                 os.close(root_fd)
 except (tarfile.TarError, OSError, EOFError):
-    for pfd, leaf in created:
+    for pfd, tmp_name, _leaf, committed in staged:
         try:
-            os.unlink(leaf, dir_fd=pfd)
+            if not committed:
+                os.unlink(tmp_name, dir_fd=pfd)
         except OSError:
             pass
         finally:
             os.close(pfd)
     sys.exit(1)
 except SystemExit:
-    for pfd, leaf in created:
+    for pfd, tmp_name, _leaf, committed in staged:
         try:
-            os.unlink(leaf, dir_fd=pfd)
+            if not committed:
+                os.unlink(tmp_name, dir_fd=pfd)
         except OSError:
             pass
         finally:
             os.close(pfd)
     raise
 else:
-    for pfd, _leaf in created:
+    for pfd, _tmp_name, _leaf, _committed in staged:
         os.close(pfd)
 finally:
     if tfd is not None:
@@ -1340,9 +1355,13 @@ case "${1:-}" in
     --raw)
         [ -n "${2:-}" ] || die "--raw needs a request"
         set +e
-        timeout --kill-after=5 60 "${SSH[@]}" "$RA_RUNNER_HOST" "$2" </dev/null |
+        exec 3> >(LC_ALL=C head -c "$REMOTE_OUT_CAP" >&2)
+        raw_err_pid=$!
+        timeout --kill-after=5 60 "${SSH[@]}" "$RA_RUNNER_HOST" "$2" </dev/null 2>&3 |
             LC_ALL=C head -c "$REMOTE_OUT_CAP"
         raw_rc="${PIPESTATUS[0]}"
+        exec 3>&-
+        wait "$raw_err_pid" 2>/dev/null || true
         set -e
         exit "$raw_rc"
         ;;
@@ -2581,6 +2600,7 @@ if [ "${#fetch[@]}" -gt 0 ]; then
         fi
     else
         echo "ra-remote: could not fetch results (see $log)" >&2
+        [ "$rc" -ne 0 ] || rc=1
     fi
     rm -f -- "$got_tar"
 fi

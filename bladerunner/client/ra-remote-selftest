@@ -2605,6 +2605,10 @@ case "\$verb" in
         [ "\$code" = 0 ] && rm -f -- "\$dir/\$host.marker"
         exit "\$code"
         ;;
+    raw-err-flood)
+        dd if=/dev/zero bs=65536 count=4 2>/dev/null | tr '\0' 'E' >&2
+        exit 0
+        ;;
     *) exit 0 ;;
 esac
 EOF
@@ -3730,13 +3734,60 @@ env HOME="$be_home" RA_DEV_ROOT="$DEV_ROOT" RA_REMOTE_STATE="$be_state" \
     >"$work/be-out" 2>"$work/be-err"
 rc=$?
 r302_err_log_bytes="$(be_log | wc -c)"
-rm -f -- "$work/ra-remote-be-fetch"
-rm -rf --one-file-system -- "$be_fetch_src" "$be_fetch_out"
 if [ "$rc" -eq 1 ] && [ "$r302_err_log_bytes" -le 66048 ] && [ ! -e "$be_fetch_out/out/result.txt" ] &&
     be_log | grep -Fxq 'fetch-refused reason=stderr-size-cap cap=65536'; then
     ok "fetch: oversized get stderr bounds log (${r302_err_log_bytes}<=66048), fails closed, and extracts nothing"
 else
     bad "fetch: oversized get stderr bounds log and fails closed" "exit $rc, log_bytes=$r302_err_log_bytes, stderr=$(tail -n 3 "$work/be-err" | tr '\n' '|')"
+fi
+
+# F1-01: failed multi-member fetch extraction must preserve any pre-existing destination file and leave no temp files.
+be_setup
+printf 'new-a\n' >"$be_fetch_src/out/result.txt"
+printf 'new-b\n' >"$be_fetch_src/out/second.txt"
+tar -C "$be_fetch_src" -cf "$be_fake/$be_a.get_tar" out/result.txt out/second.txt
+rm -rf --one-file-system -- "$be_fetch_out"
+mkdir -p -- "$be_fetch_out/out"
+printf 'keep-original\n' >"$be_fetch_out/out/result.txt"
+ln -s /dev/null "$be_fetch_out/out/second.txt"
+env HOME="$be_home" RA_DEV_ROOT="$DEV_ROOT" RA_REMOTE_STATE="$be_state" \
+    RA_RUNNER_HOST=decoy.example.invalid RA_RUNNER_USER=ra-decoy RA_RUNNER_KEY="$work/be-key" \
+    "$work/ra-remote-be-fetch" --fetch out/result.txt --fetch out/second.txt --fetch-to "$be_fetch_out" "$repo" -- true \
+    >"$work/be-out" 2>"$work/be-err"
+rc=$?
+if [ "$rc" -eq 1 ] && [ "$(cat "$be_fetch_out/out/result.txt" 2>/dev/null)" = "keep-original" ] &&
+    [ -z "$(find "$be_fetch_out/out" -maxdepth 1 -name '.ra-fetch-*.tmp' -print -quit 2>/dev/null)" ] &&
+    be_log | grep -Fxq 'fetch-refused reason=invalid-archive'; then
+    ok "fetch: failed multi-member extraction preserves pre-existing destination file and cleans up staged temps"
+else
+    bad "fetch: failed multi-member extraction preserves pre-existing destination file" "exit $rc, content=$(cat "$be_fetch_out/out/result.txt" 2>/dev/null)"
+fi
+
+# O1-01: non-zero get exit code after a passing run fails closed (exit 1, never exit 0).
+be_setup
+echo 1 >"$be_fake/$be_a.get"
+rm -rf --one-file-system -- "$be_fetch_out"
+env HOME="$be_home" RA_DEV_ROOT="$DEV_ROOT" RA_REMOTE_STATE="$be_state" \
+    RA_RUNNER_HOST=decoy.example.invalid RA_RUNNER_USER=ra-decoy RA_RUNNER_KEY="$work/be-key" \
+    "$work/ra-remote-be-fetch" --fetch out/result.txt --fetch-to "$be_fetch_out" "$repo" -- true \
+    >"$work/be-out" 2>"$work/be-err"
+rc=$?
+rm -f -- "$work/ra-remote-be-fetch"
+rm -rf --one-file-system -- "$be_fetch_src" "$be_fetch_out"
+if [ "$rc" -eq 1 ] && grep -Fq 'could not fetch results' "$work/be-err"; then
+    ok "fetch: non-zero get exit fails closed (exit 1) after passing run"
+else
+    bad "fetch: non-zero get exit fails closed after passing run" "exit $rc, stderr=$(tail -n 3 "$work/be-err" | tr '\n' '|')"
+fi
+
+# B1-01: --raw bounds runner stderr to REMOTE_OUT_CAP (65536 bytes) as well as stdout.
+be_setup
+be_ra --raw raw-err-flood >"$work/be-out" 2>"$work/be-err"
+raw_err_bytes="$(wc -c <"$work/be-err")"
+if [ "$raw_err_bytes" -gt 0 ] && [ "$raw_err_bytes" -le 65536 ]; then
+    ok "raw: stderr flood is bounded to REMOTE_OUT_CAP (${raw_err_bytes}<=65536)"
+else
+    bad "raw: stderr flood is bounded to REMOTE_OUT_CAP" "err_bytes=$raw_err_bytes"
 fi
 
 # Maintenance --job-exists uses remote_exists: >1 MiB stdout flood is bounded and never echoed.
