@@ -2606,8 +2606,9 @@ case "\$verb" in
         exit "\$code"
         ;;
     raw-err-flood)
+        dd if=/dev/zero bs=65536 count=4 2>/dev/null | tr '\0' 'O'
         dd if=/dev/zero bs=65536 count=4 2>/dev/null | tr '\0' 'E' >&2
-        exit 0
+        exit 42
         ;;
     *) exit 0 ;;
 esac
@@ -3780,14 +3781,16 @@ else
     bad "fetch: non-zero get exit fails closed after passing run" "exit $rc, stderr=$(tail -n 3 "$work/be-err" | tr '\n' '|')"
 fi
 
-# B1-01: --raw bounds runner stderr to REMOTE_OUT_CAP (65536 bytes) as well as stdout.
+# B1-01: --raw bounds runner stdout and stderr to REMOTE_OUT_CAP (65536 bytes) and preserves exit code.
 be_setup
 be_ra --raw raw-err-flood >"$work/be-out" 2>"$work/be-err"
+rc=$?
+raw_out_bytes="$(wc -c <"$work/be-out")"
 raw_err_bytes="$(wc -c <"$work/be-err")"
-if [ "$raw_err_bytes" -gt 0 ] && [ "$raw_err_bytes" -le 65536 ]; then
-    ok "raw: stderr flood is bounded to REMOTE_OUT_CAP (${raw_err_bytes}<=65536)"
+if [ "$rc" -eq 42 ] && [ "$raw_out_bytes" -eq 65536 ] && [ "$raw_err_bytes" -eq 65536 ]; then
+    ok "raw: stdout and stderr floods are bounded to REMOTE_OUT_CAP (65536 each) and preserve exit 42"
 else
-    bad "raw: stderr flood is bounded to REMOTE_OUT_CAP" "err_bytes=$raw_err_bytes"
+    bad "raw: stdout and stderr floods are bounded to REMOTE_OUT_CAP and preserve exit 42" "exit $rc, out_bytes=$raw_out_bytes, err_bytes=$raw_err_bytes"
 fi
 
 # Maintenance --job-exists uses remote_exists: >1 MiB stdout flood is bounded and never echoed.

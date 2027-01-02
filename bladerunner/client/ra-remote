@@ -963,7 +963,7 @@ bounded_capture() {
 #       keeps draining stdin to stdout so the remote command's exit code is preserved.
 sink_remote_log() {
     local cap="$1" log_path="$2" mode="$3" total_cap="${4:-$RUN_LOG_CAP}"
-    python3 -I - "$cap" "$log_path" "$mode" "$total_cap" <<'PY'
+    python3 -I /dev/fd/3 "$cap" "$log_path" "$mode" "$total_cap" 3<<'PY'
 import errno
 import os
 import stat
@@ -1264,6 +1264,43 @@ finally:
 PY
 }
 
+# cap_and_drain CAP: emit up to CAP bytes from stdin to stdout, then drain and discard any
+# remaining bytes so upstream ssh never receives SIGPIPE and its exit status is preserved.
+cap_and_drain() {
+    local cap="$1"
+    python3 -I /dev/fd/3 "$cap" 3<<'PY'
+import errno
+import os
+import sys
+
+cap = int(sys.argv[1])
+if cap < 0:
+    sys.exit(2)
+rem = cap
+out_open = True
+while True:
+    chunk = os.read(0, 16384)
+    if not chunk:
+        break
+    if out_open and rem > 0:
+        piece = chunk[:rem]
+        rem -= len(piece)
+        view = memoryview(piece)
+        while view:
+            try:
+                n = os.write(1, view)
+            except BrokenPipeError:
+                out_open = False
+                break
+            except OSError as e:
+                if e.errno == errno.EPIPE:
+                    out_open = False
+                    break
+                raise
+            view = view[n:]
+PY
+}
+
 # probe_one_backend NAME: data-free read-only availability check; never prints untrusted remote text.
 # Returns 0 (ready), 75 (busy), or 255 (unreachable/unexpected).
 probe_one_backend() {
@@ -1355,10 +1392,10 @@ case "${1:-}" in
     --raw)
         [ -n "${2:-}" ] || die "--raw needs a request"
         set +e
-        exec 3> >(LC_ALL=C head -c "$REMOTE_OUT_CAP" >&2)
+        exec 3> >(cap_and_drain "$REMOTE_OUT_CAP" >&2)
         raw_err_pid=$!
         timeout --kill-after=5 60 "${SSH[@]}" "$RA_RUNNER_HOST" "$2" </dev/null 2>&3 |
-            LC_ALL=C head -c "$REMOTE_OUT_CAP"
+            cap_and_drain "$REMOTE_OUT_CAP"
         raw_rc="${PIPESTATUS[0]}"
         exec 3>&-
         wait "$raw_err_pid" 2>/dev/null || true
@@ -1835,12 +1872,12 @@ log_profile_once() {
 # exit 0. Runs once before local tree materialization and manifest hashing (so all-offline or
 # all-busy backends fail fast with 255 or 75 after any --wait budget without burning local CPU) and
 # before any failover or retry upload.
-wait_start=$SECONDS
+wait_spent=0
 pass_saw_busy=0
 pass_saw_upload_255=0
 preflight_done=0
 preflight_select_backend() {
-    local pf_rc pf_out wait_elapsed wait_rem wait_step
+    local pf_rc pf_out wait_rem wait_step sleep_start slept
     while :; do
         pf_rc=0
         pf_out=""
@@ -1861,13 +1898,16 @@ preflight_select_backend() {
             continue
         fi
         if [ "$pass_saw_busy" -eq 1 ] && [ "$pass_saw_upload_255" -eq 0 ] && [ "$wait_secs" -gt 0 ]; then
-            wait_elapsed=$((SECONDS - wait_start))
-            wait_rem=$((10#$wait_secs - wait_elapsed))
+            wait_rem=$((10#$wait_secs - wait_spent))
             if [ "$wait_rem" -gt 0 ]; then
                 wait_step=5
                 [ "$wait_rem" -lt "$wait_step" ] && wait_step="$wait_rem"
                 echo "ra-remote: all reachable backends are busy (exit 75); waiting ${wait_step}s (${wait_rem}s left of --wait ${wait_secs}s)" >&2
+                sleep_start=$SECONDS
                 sleep "$wait_step"
+                slept=$((SECONDS - sleep_start))
+                [ "$slept" -ge "$wait_step" ] || slept="$wait_step"
+                wait_spent=$((wait_spent + slept))
                 pass_saw_busy=0
                 pass_saw_upload_255=0
                 select_backend 0
@@ -2492,13 +2532,16 @@ while :; do
                             select_backend "$((be_cur + 1))"
                             continue
                         fi
-                        wait_elapsed=$((SECONDS - wait_start))
-                        wait_rem=$((10#$wait_secs - wait_elapsed))
+                        wait_rem=$((10#$wait_secs - wait_spent))
                         if [ "$wait_rem" -gt 0 ]; then
                             wait_step=5
                             [ "$wait_rem" -lt "$wait_step" ] && wait_step="$wait_rem"
                             echo "ra-remote: runner busy (exit 75) and job directory confirmed removed; waiting ${wait_step}s (${wait_rem}s left of --wait ${wait_secs}s)" >&2
+                            sleep_start=$SECONDS
                             sleep "$wait_step"
+                            slept=$((SECONDS - sleep_start))
+                            [ "$slept" -ge "$wait_step" ] || slept="$wait_step"
+                            wait_spent=$((wait_spent + slept))
                             pass_saw_busy=0
                             pass_saw_upload_255=0
                             if [ "$list_mode" -eq 1 ] && [ "$be_forced" -eq 0 ]; then
