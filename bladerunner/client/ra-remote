@@ -2320,7 +2320,7 @@ fi
 # This second source scan narrows the scan-to-stage race. It does not close the race
 # against a hostile concurrent writer. Untrusted processes must not write the worktree
 # during a run.
-if ! python3 -I - "$wt" "$inodes_file" <<'PY'; then
+if ! python3 -I - "$wt" "$inodes_file" <<'PY'
 import os
 import stat
 import sys
@@ -2367,6 +2367,7 @@ for dirpath, dirnames, filenames in os.walk(wt, followlinks=False):
 if len(seen) != len(expected):
     sys.exit(1)
 PY
+then
     rm -rf --one-file-system -- "$stage"
     die "refused: source file inodes or hard-link counts changed while the tree was staged"
 fi
